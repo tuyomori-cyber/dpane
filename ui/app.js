@@ -72,13 +72,16 @@
   const closeShortcutsButton = document.querySelector("#close-shortcuts");
   const initialSettings = window.dpaneInitialViewSettings;
   if (initialSettings) {
-    scaleInput.value = String(initialSettings.scale);
-    scaleValue.textContent = `${initialSettings.scale}%`;
+    scaleInput.value = String(initialSettings.uiScale);
+    scaleValue.textContent = `${initialSettings.uiScale}%`;
     hiddenEntriesInput.checked = initialSettings.showHiddenEntries;
     shortcutHintsInput.checked = initialSettings.showShortcutHints;
     startupPaneCountInput.value = String(initialSettings.startupPaneCount);
   }
   let showHiddenEntries = hiddenEntriesInput.checked;
+  let paneScale = initialSettings?.paneScale ?? 100;
+  document.body.style.setProperty("--ui-scale", String(Number(scaleInput.value) / 100));
+  document.body.style.setProperty("--pane-scale", String(paneScale / 100));
   let showShortcutHints = shortcutHintsInput.checked;
   const startupPaneCount = Number(startupPaneCountInput.value);
   let nextPaneId = 1;
@@ -101,7 +104,7 @@
 
   function saveViewSettings() {
     window.webkit.messageHandlers.saveViewSettings.postMessage({
-      scale: Number(scaleInput.value), showHiddenEntries, showShortcutHints, startupPaneCount: Number(startupPaneCountInput.value)
+      uiScale: Number(scaleInput.value), paneScale, showHiddenEntries, showShortcutHints, startupPaneCount: Number(startupPaneCountInput.value)
     });
   }
 
@@ -199,9 +202,17 @@
   function positionCompletion(pane) {
     const rect = pane.input.getBoundingClientRect();
     const list = pane.completion.list;
-    list.style.left = `${rect.left}px`;
-    list.style.top = `${rect.bottom}px`;
-    list.style.width = `${rect.width}px`;
+    const zoom = Number(scaleInput.value) / 100;
+    list.style.left = `${rect.left / zoom}px`;
+    list.style.top = `${rect.bottom / zoom}px`;
+    list.style.width = `${rect.width / zoom}px`;
+  }
+
+  function positionFixedMenu(element, event) {
+    const zoom = Number(scaleInput.value) / 100;
+    const rect = element.getBoundingClientRect();
+    element.style.left = `${Math.max(0, Math.min(event.clientX, window.innerWidth - rect.width)) / zoom}px`;
+    element.style.top = `${Math.max(0, Math.min(event.clientY, window.innerHeight - rect.height)) / zoom}px`;
   }
 
   function renderCompletion(pane) {
@@ -361,8 +372,7 @@
       button.hidden = action === "rename" ? selected.length !== 1 : !action.startsWith("new_") && !isFile;
     });
     menu.hidden = false;
-    menu.style.left = `${Math.max(0, Math.min(event.clientX, window.innerWidth - menu.offsetWidth))}px`;
-    menu.style.top = `${Math.max(0, Math.min(event.clientY, window.innerHeight - menu.offsetHeight))}px`;
+    positionFixedMenu(menu, event);
   }
 
   function setActivePane(pane) {
@@ -627,10 +637,10 @@
       window.webkit.messageHandlers.bookmarks.postMessage({ action: "remove", path });
     });
     bookmarkContext.hidden = false;
-    bookmarkContext.style.left = `${Math.max(0, Math.min(event.clientX, window.innerWidth - bookmarkContext.offsetWidth))}px`;
-    bookmarkContext.style.top = `${Math.max(0, Math.min(event.clientY, window.innerHeight - bookmarkContext.offsetHeight))}px`;
-    submenu.classList.toggle("opens-left", event.clientX + bookmarkContext.offsetWidth + 170 > window.innerWidth);
-    submenu.classList.toggle("opens-up", event.clientY + panes.size * 35 > window.innerHeight);
+    positionFixedMenu(bookmarkContext, event);
+    const zoom = Number(scaleInput.value) / 100;
+    submenu.classList.toggle("opens-left", event.clientX + bookmarkContext.getBoundingClientRect().width + 170 * zoom > window.innerWidth);
+    submenu.classList.toggle("opens-up", event.clientY + panes.size * 35 * zoom > window.innerHeight);
   }
 
   function renderBookmarks() {
@@ -892,7 +902,7 @@
   function updateEntryColumnCount(pane) {
     const width = pane.list.clientWidth;
     const count = pane.showModified || !Number.isFinite(width) ? 1
-      : Math.max(1, Math.min(3, Math.floor((width + 3) / (ENTRY_COLUMN_MIN_WIDTH + 3))));
+      : Math.max(1, Math.floor((width + 3) / (ENTRY_COLUMN_MIN_WIDTH + 3)));
     pane.list.style.setProperty("--entry-columns", String(count));
   }
 
@@ -1062,6 +1072,18 @@
     pane.timeButton = element.querySelector(".toggle-times");
     pane.timeButton.addEventListener("click", () => toggleModifiedTimes(pane));
     pane.list = element.querySelector(".entry-list");
+    const onScaleWheel = event => {
+      if (!event.ctrlKey || !event.deltaY) return;
+      event.preventDefault();
+      const next = Math.max(70, Math.min(150, paneScale + (event.deltaY < 0 ? 10 : -10)));
+      if (next === paneScale) return;
+      paneScale = next;
+      document.body.style.setProperty("--pane-scale", String(paneScale / 100));
+      panes.forEach(updateEntryColumnCount);
+      saveViewSettings();
+    };
+    pane.list.addEventListener("wheel", onScaleWheel, { passive: false });
+    element.querySelector(".status-row").addEventListener("wheel", onScaleWheel, { passive: false });
     setupBlankSelection(pane);
     pane.searchBox = document.createElement("div");
     pane.searchBox.className = "incremental-search";
@@ -1341,7 +1363,7 @@
   scaleInput.addEventListener("input", () => {
     const percent = Number(scaleInput.value);
     scaleValue.textContent = `${percent}%`;
-    window.webkit.messageHandlers.uiScale.postMessage({ percent });
+    document.body.style.setProperty("--ui-scale", String(percent / 100));
     saveViewSettings();
   });
   startupPaneCountInput.addEventListener("change", saveViewSettings);

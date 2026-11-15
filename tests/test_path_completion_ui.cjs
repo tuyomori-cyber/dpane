@@ -20,7 +20,7 @@ class Element {
   }
   set innerHTML(value) {
     this.parts = {};
-    for (const name of ["path", "status", "entry-list", "up", "back", "close-pane", "minimize-pane", "maximize-pane", "split-horizontal", "split-vertical", "entry-name", "toggle-times", "bookmark-toggle", "pane-title"]) {
+    for (const name of ["path", "status", "status-row", "entry-list", "up", "back", "close-pane", "minimize-pane", "maximize-pane", "split-horizontal", "split-vertical", "entry-name", "toggle-times", "bookmark-toggle", "pane-title"]) {
       if (value.includes(name)) { this.parts[name] = new Element(); this.parts[name].parent = this; }
     }
   }
@@ -139,9 +139,22 @@ pane.querySelector(".up").fire("click");
 assert.equal(directoryCalls.at(-1).path, "/home/test/..");
 ids["#ui-scale"].value = "130";
 ids["#ui-scale"].fire("input");
-assert.equal(scaleCalls.at(-1).percent, 130);
+assert.equal(document.body.style.getPropertyValue("--ui-scale"), "1.3");
 assert.equal(ids["#ui-scale-value"].textContent, "130%");
-assert.equal(settingsCalls.at(-1).scale, 130);
+assert.equal(settingsCalls.at(-1).uiScale, 130);
+const scaleList = pane.querySelector(".entry-list");
+assert.equal(scaleList.fire("wheel", { ctrlKey: false, deltaY: -1 }).prevented, undefined);
+assert.equal(scaleList.fire("wheel", { ctrlKey: true, deltaY: -1 }).prevented, true);
+assert.equal(document.body.style.getPropertyValue("--pane-scale"), "1.1");
+assert.equal(settingsCalls.at(-1).paneScale, 110);
+assert.equal(settingsCalls.at(-1).uiScale, 130);
+const otherPane = find(workspace, node => node.className === "pane" && node !== pane)[0];
+assert.equal(otherPane.querySelector(".status-row").fire("wheel", { ctrlKey: true, deltaY: 1 }).prevented, true);
+assert.equal(settingsCalls.at(-1).paneScale, 100);
+for (let i = 0; i < 10; i++) scaleList.fire("wheel", { ctrlKey: true, deltaY: -1 });
+assert.equal(settingsCalls.at(-1).paneScale, 150);
+for (let i = 0; i < 5; i++) scaleList.fire("wheel", { ctrlKey: true, deltaY: 1 });
+assert.equal(settingsCalls.at(-1).paneScale, 100);
 ids["#startup-pane-count"].value = "4";
 ids["#startup-pane-count"].fire("change");
 assert.equal(settingsCalls.at(-1).startupPaneCount, 4);
@@ -357,6 +370,24 @@ targetedPane.querySelector(".toggle-times").fire("click");
 assert.equal(gridList.style.getPropertyValue("--entry-columns"), "1");
 targetedPane.querySelector(".toggle-times").fire("click");
 assert.equal(gridList.style.getPropertyValue("--entry-columns"), "2");
+for (const [width, columns] of [[968, 3], [969, 4], [1212, 5], [1455, 6], [1698, 7]]) {
+  gridList.clientWidth = width;
+  targetedPane.querySelector(".toggle-times").fire("click");
+  assert.equal(gridList.style.getPropertyValue("--entry-columns"), "1");
+  targetedPane.querySelector(".toggle-times").fire("click");
+  assert.equal(gridList.style.getPropertyValue("--entry-columns"), String(columns));
+}
+gridEntries.forEach((entry, index) => {
+  const left = index * 250;
+  entry.getBoundingClientRect = () => ({ left, right: left + 200, top: 0, bottom: 20 });
+});
+gridEntries[3].fire("click");
+gridKey("ArrowRight");
+assert.strictEqual(selectedGridEntry(), gridEntries[4]);
+gridKey("ArrowRight");
+assert.strictEqual(selectedGridEntry(), gridEntries[5]);
+gridKey("ArrowLeft");
+assert.strictEqual(selectedGridEntry(), gridEntries[4]);
 window.dirGroup.receiveDirectory({ paneId: "1", path: "/home/test", entries: [
   { name: "Docs", directory: true }, { name: "Downloads", directory: true },
   { name: "docs.txt", directory: false }, { name: "日本語.txt", directory: false }
@@ -456,7 +487,7 @@ const pane2 = find(workspace, node => node.className === "pane" && node.dataset.
 pane2.querySelector(".close-pane").fire("click");
 pane.querySelector(".close-pane").fire("click");
 assert.equal(closeCalls.length, 1);
-window.dpaneInitialViewSettings = { scale: 120, showHiddenEntries: false, showShortcutHints: false, startupPaneCount: 3 };
+window.dpaneInitialViewSettings = { uiScale: 120, paneScale: 90, showHiddenEntries: false, showShortcutHints: false, startupPaneCount: 3 };
 window.dpaneStartupTiming = true;
 const perfForTiming = { now: () => performance.now(), getEntriesByType(type) {
   if (type === "resource") return [{ name: "file:///local/ui/style.css", startTime: 1, responseEnd: 3, duration: 2 }, { name: "file:///private/name", startTime: 2, responseEnd: 4, duration: 2 }];
@@ -466,6 +497,7 @@ const perfForTiming = { now: () => performance.now(), getEntriesByType(type) {
 vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), { window, document, performance: perfForTiming, setTimeout, clearTimeout, requestAnimationFrame: fn => fn() });
 assert.equal(ids["#ui-scale"].value, "120");
 assert.equal(ids["#ui-scale-value"].textContent, "120%");
+assert.equal(document.body.style.getPropertyValue("--pane-scale"), "0.9");
 assert.equal(ids["#show-hidden-entries"].checked, false);
 assert.equal(ids["#show-shortcut-hints"].checked, false);
 document.readyState = "interactive";

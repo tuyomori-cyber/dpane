@@ -82,7 +82,7 @@ MINIMAL_UI_FILE = APP_DIR / "ui" / "startup-minimal.html"
 _inline_ui_file = None
 ICON_FILES = tuple(APP_DIR / "icon" / f"window-{size}.png" for size in (16, 32, 48, 64, 128))
 MAX_ENTRIES = 1_000
-DEFAULT_VIEW_SETTINGS = {"scale": 100, "showHiddenEntries": True, "showShortcutHints": True,
+DEFAULT_VIEW_SETTINGS = {"uiScale": 100, "paneScale": 100, "showHiddenEntries": True, "showShortcutHints": True,
                          "startupPaneCount": 3}
 DEFAULT_INITIAL_PANE_IDS = {"1", "2", "3"}
 
@@ -114,9 +114,16 @@ def validate_view_settings(value: object) -> dict[str, object]:
     settings = DEFAULT_VIEW_SETTINGS.copy()
     if not isinstance(value, dict):
         return settings
-    scale = value.get("scale")
-    if type(scale) is int and 70 <= scale <= 150 and scale % 10 == 0:
-        settings["scale"] = scale
+    def valid_scale(scale: object) -> bool:
+        return type(scale) is int and 70 <= scale <= 150 and scale % 10 == 0
+
+    legacy = value.get("scale")
+    for key in ("uiScale", "paneScale"):
+        scale = value.get(key)
+        if valid_scale(scale):
+            settings[key] = scale
+        elif key not in value and valid_scale(legacy):
+            settings[key] = legacy
     for key in ("showHiddenEntries", "showShortcutHints"):
         if type(value.get(key)) is bool:
             settings[key] = value[key]
@@ -338,8 +345,6 @@ class DirGroupWindow(Gtk.ApplicationWindow):
         manager.connect("script-message-received::fileOperation", self.on_file_operation_request)
         manager.register_script_message_handler("pathCompletion")
         manager.connect("script-message-received::pathCompletion", self.on_path_completion_request)
-        manager.register_script_message_handler("uiScale")
-        manager.connect("script-message-received::uiScale", self.on_ui_scale_request)
         manager.register_script_message_handler("saveViewSettings")
         manager.connect("script-message-received::saveViewSettings", self.on_save_view_settings)
         manager.register_script_message_handler("resetKeybindings")
@@ -357,7 +362,6 @@ class DirGroupWindow(Gtk.ApplicationWindow):
         background = Gdk.RGBA()
         background.parse("#171a20")
         self.web_view.set_background_color(background)
-        self.web_view.set_zoom_level(view_settings["scale"] / 100)
         settings = self.web_view.get_settings()
         settings.set_enable_developer_extras(True)
         settings.set_enable_write_console_messages_to_stdout(True)
@@ -508,15 +512,6 @@ class DirGroupWindow(Gtk.ApplicationWindow):
                     return
                 description = f"JS ペイン{pane_id} 一覧反映 {count}件 所要{duration:.1f} ms"
             STARTUP_TIMING.detail(f"{description}（JS開始から{elapsed:.1f} ms、Python受信時刻）")
-        except (TypeError, ValueError, AttributeError):
-            return
-
-    def on_ui_scale_request(self, _manager, result) -> None:
-        try:
-            request = json.loads(result.get_js_value().to_json(0))
-            percent = request.get("percent")
-            if type(percent) is int and 70 <= percent <= 150 and percent % 10 == 0:
-                self.web_view.set_zoom_level(percent / 100)
         except (TypeError, ValueError, AttributeError):
             return
 

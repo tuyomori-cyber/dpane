@@ -10,7 +10,7 @@ class ViewSettingsTests(unittest.TestCase):
     def test_save_and_load_all_settings(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "dpane" / "settings.json"
-            settings = {"scale": 130, "showHiddenEntries": False, "showShortcutHints": False,
+            settings = {"uiScale": 130, "paneScale": 90, "showHiddenEntries": False, "showShortcutHints": False,
                         "startupPaneCount": 4}
             app.save_view_settings(path, settings)
             self.assertEqual(app.load_view_settings(path), settings)
@@ -25,8 +25,15 @@ class ViewSettingsTests(unittest.TestCase):
             path.write_text(json.dumps({"scale": True, "showHiddenEntries": False,
                                         "showShortcutHints": "false", "startupPaneCount": 5}), encoding="utf-8")
             self.assertEqual(app.load_view_settings(path),
-                             {"scale": 100, "showHiddenEntries": False, "showShortcutHints": True,
+                             {"uiScale": 100, "paneScale": 100, "showHiddenEntries": False, "showShortcutHints": True,
                               "startupPaneCount": 3})
+
+    def test_legacy_migration_and_individual_validation(self):
+        self.assertEqual(app.validate_view_settings({"scale": 130})["paneScale"], 130)
+        self.assertEqual(app.validate_view_settings({"scale": 130})["uiScale"], 130)
+        settings = app.validate_view_settings({"scale": 130, "uiScale": 80, "paneScale": True})
+        self.assertEqual(settings["uiScale"], 80)
+        self.assertEqual(settings["paneScale"], 100)
 
 
 if __name__ == "__main__":
