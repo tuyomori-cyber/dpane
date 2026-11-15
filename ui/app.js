@@ -756,6 +756,12 @@
       buttons[pane.selectedIndex].scrollIntoView({ block: "nearest" });
     }
     if (pane.status?.className === "status") pane.status.textContent = defaultStatus(pane);
+    const current = pane.entries[pane.selectedIndex];
+    const selected = current && pane.selectedNames.has(current.name) ? current : pane.entries.find(entry => pane.selectedNames.has(entry.name));
+    const name = selected?.name ?? "";
+    pane.selectedName.textContent = name;
+    pane.selectedName.title = name;
+    pane.element.querySelector(".status-row").classList.toggle("has-selection", !!name);
   }
 
   function selectRange(pane, index, scroll = true) {
@@ -1054,7 +1060,7 @@
         <button class="minimize-pane" title="このペインを最小化" aria-label="このペインを最小化">−</button>
         <button class="maximize-pane" title="このペインを最大化" aria-label="このペインを最大化">□</button>
         <button class="close-pane" title="このペインを閉じる" aria-label="このペインを閉じる">×</button>
-        </div><div class="status-row"><p class="status">準備中…</p>
+        </div><div class="status-row"><p class="status">準備中…</p><span class="selected-name"></span>
         <button class="toggle-times" aria-pressed="false" title="更新日時の表示切替 (${keybindings.toggleTimes})">Update times</button>
         </div><div class="entry-list"></div>`;
     pane.input = element.querySelector(".path");
@@ -1070,6 +1076,7 @@
     });
     setupCompletion(pane);
     pane.status = element.querySelector(".status");
+    pane.selectedName = element.querySelector(".selected-name");
     pane.timeButton = element.querySelector(".toggle-times");
     pane.timeButton.addEventListener("click", () => toggleModifiedTimes(pane));
     pane.list = element.querySelector(".entry-list");
@@ -1173,7 +1180,13 @@
         mark.className = "symlink-mark";
         button.querySelector(".entry-icon").append(mark);
       }
-      button.querySelector(".entry-name").textContent = entry.name;
+      const nameElement = button.querySelector(".entry-name");
+      nameElement.textContent = entry.name;
+      const updateNameTooltip = () => {
+        button.title = nameElement.scrollWidth > nameElement.clientWidth ? entry.name : "";
+      };
+      button.addEventListener("mouseenter", updateNameTooltip);
+      button.addEventListener("mousemove", updateNameTooltip);
       updateEntryTimestamp(button, entry, pane.showModified);
       setupEntryDrag(button, pane, index);
       button.addEventListener("click", event => selectEntry(pane, index, false, event));

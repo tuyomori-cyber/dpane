@@ -20,7 +20,7 @@ class Element {
   }
   set innerHTML(value) {
     this.parts = {};
-    for (const name of ["path", "status", "status-row", "entry-list", "up", "back", "close-pane", "minimize-pane", "maximize-pane", "split-horizontal", "split-vertical", "entry-icon", "entry-name", "toggle-times", "bookmark-toggle", "pane-title"]) {
+    for (const name of ["path", "status", "status-row", "selected-name", "entry-list", "up", "back", "close-pane", "minimize-pane", "maximize-pane", "split-horizontal", "split-vertical", "entry-icon", "entry-name", "toggle-times", "bookmark-toggle", "pane-title"]) {
       if (value.includes(name)) { this.parts[name] = new Element(); this.parts[name].parent = this; }
     }
   }
@@ -82,6 +82,27 @@ window.dirGroup.receiveDirectory({ paneId: "1", path: "/home/test", entries: [
 const iconEntries = pane.querySelector(".entry-list").children;
 assert.equal(iconEntries[0].querySelector(".entry-icon").children[0].className, "symlink-mark");
 assert.equal(iconEntries[1].querySelector(".entry-icon").children.length, 0);
+const firstName = iconEntries[0].querySelector(".entry-name");
+firstName.clientWidth = 40; firstName.scrollWidth = 100;
+iconEntries[0].fire("mouseenter");
+assert.equal(iconEntries[0].title, "link");
+firstName.clientWidth = 100;
+iconEntries[0].fire("mousemove");
+assert.equal(iconEntries[0].title, "");
+iconEntries[0].fire("click");
+assert.equal(pane.querySelector(".selected-name").textContent, "link");
+iconEntries[1].fire("click", { ctrlKey: true });
+assert.equal(pane.querySelector(".selected-name").textContent, "broken");
+assert.equal(pane.querySelector(".selected-name").title, "broken");
+iconEntries[1].fire("click", { ctrlKey: true });
+assert.equal(pane.querySelector(".selected-name").textContent, "link");
+pane.querySelector(".status").className = "status error";
+pane.querySelector(".status").textContent = "error";
+iconEntries[0].fire("click");
+assert.equal(pane.querySelector(".status").textContent, "error");
+pane.querySelector(".status").className = "status";
+pane.querySelector(".entry-list").fire("click", { button: 0 });
+assert.equal(pane.querySelector(".selected-name").textContent, "");
 input.value = "/home/test";
 const firstPathClick = input.fire("pointerdown", { button: 0 });
 assert.equal(firstPathClick.prevented, true);
