@@ -52,6 +52,7 @@
   const workspace = document.querySelector("#workspace");
   const MAX_PANES = 8;
   const ENTRY_COLUMN_MIN_WIDTH = 240;
+  const FILE_ICON_TYPES = new Set(["text", "document", "code", "image", "audio", "video", "archive", "executable", "unknown", "broken-link"]);
   const defaultPaths = ["~", "~/Downloads", "~/Documents", "~/Pictures"];
   const panes = new Map();
   const scaleInput = document.querySelector("#ui-scale");
@@ -1165,7 +1166,13 @@
     pane.list.replaceChildren(...pane.entries.map((entry, index) => {
       const button = document.createElement("button");
       button.className = "entry";
-      button.innerHTML = `<span class="entry-icon ${entry.directory ? "folder-icon" : "file-icon"}" aria-hidden="true"></span><span class="entry-name"></span>`;
+      const iconType = entry.directory ? "folder" : (FILE_ICON_TYPES.has(entry.icon) ? entry.icon : "unknown");
+      button.innerHTML = `<span class="entry-icon ${iconType === "folder" ? "folder-icon" : `type-${iconType}`}" aria-hidden="true"></span><span class="entry-name"></span>`;
+      if (entry.isSymlink && iconType !== "broken-link") {
+        const mark = document.createElement("span");
+        mark.className = "symlink-mark";
+        button.querySelector(".entry-icon").append(mark);
+      }
       button.querySelector(".entry-name").textContent = entry.name;
       updateEntryTimestamp(button, entry, pane.showModified);
       setupEntryDrag(button, pane, index);

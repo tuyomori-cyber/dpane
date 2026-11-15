@@ -20,7 +20,7 @@ class Element {
   }
   set innerHTML(value) {
     this.parts = {};
-    for (const name of ["path", "status", "status-row", "entry-list", "up", "back", "close-pane", "minimize-pane", "maximize-pane", "split-horizontal", "split-vertical", "entry-name", "toggle-times", "bookmark-toggle", "pane-title"]) {
+    for (const name of ["path", "status", "status-row", "entry-list", "up", "back", "close-pane", "minimize-pane", "maximize-pane", "split-horizontal", "split-vertical", "entry-icon", "entry-name", "toggle-times", "bookmark-toggle", "pane-title"]) {
       if (value.includes(name)) { this.parts[name] = new Element(); this.parts[name].parent = this; }
     }
   }
@@ -74,6 +74,14 @@ vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), { window, document,
 const find = (node, predicate) => [ ...(predicate(node) ? [node] : []), ...node.children.flatMap(child => find(child, predicate)) ];
 const pane = find(workspace, node => node.className === "pane")[0];
 const input = pane.querySelector(".path");
+window.dirGroup.receiveDirectory({ paneId: "1", path: "/home/test", entries: [
+  { name: "link", directory: false, icon: "document", isSymlink: true },
+  { name: "broken", directory: false, icon: "broken-link", isSymlink: true },
+  { name: "unexpected", directory: false, icon: "not-supported" }
+] });
+const iconEntries = pane.querySelector(".entry-list").children;
+assert.equal(iconEntries[0].querySelector(".entry-icon").children[0].className, "symlink-mark");
+assert.equal(iconEntries[1].querySelector(".entry-icon").children.length, 0);
 input.value = "/home/test";
 const firstPathClick = input.fire("pointerdown", { button: 0 });
 assert.equal(firstPathClick.prevented, true);

@@ -29,6 +29,7 @@ import file_operations  # noqa: E402
 import path_completion  # noqa: E402
 import bookmarks  # noqa: E402
 import keybindings  # noqa: E402
+import file_icons  # noqa: E402
 
 _IMPORT_END = perf_counter()
 
@@ -194,7 +195,7 @@ def list_directory(requested_path: object) -> dict[str, object]:
     try:
         directory = Gio.File.new_for_path(str(path))
         enumerator = directory.enumerate_children(
-            "standard::name,standard::type,standard::size,time::modified",
+            "standard::name,standard::type,standard::size,standard::is-symlink,standard::content-type,time::modified",
             Gio.FileQueryInfoFlags.NONE,
             None,
         )
@@ -203,10 +204,13 @@ def list_directory(requested_path: object) -> dict[str, object]:
             if info is None:
                 break
             file_type = info.get_file_type()
+            icon, is_link = file_icons.icon_for_entry(path, info)
             entries.append(
                 {
                     "name": info.get_name(),
                     "directory": file_type == Gio.FileType.DIRECTORY,
+                    "icon": icon,
+                    "isSymlink": is_link,
                     "size": info.get_size(),
                     "modified": info.get_attribute_uint64("time::modified") if info.has_attribute("time::modified") else None,
                 }
