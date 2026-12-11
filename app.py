@@ -30,6 +30,7 @@ import path_completion  # noqa: E402
 import bookmarks  # noqa: E402
 import keybindings  # noqa: E402
 import file_icons  # noqa: E402
+import error_log  # noqa: E402
 
 _IMPORT_END = perf_counter()
 
@@ -84,7 +85,7 @@ _inline_ui_file = None
 ICON_FILES = tuple(APP_DIR / "icon" / f"window-{size}.png" for size in (16, 32, 48, 64, 128))
 MAX_ENTRIES = 1_000
 DEFAULT_VIEW_SETTINGS = {"uiScale": 100, "paneScale": 100, "showHiddenEntries": True, "showShortcutHints": True,
-                         "startupPaneCount": 3}
+                         "startupPaneCount": 3, "maxVisiblePanes": 8}
 DEFAULT_INITIAL_PANE_IDS = {"1", "2", "3"}
 
 
@@ -131,11 +132,18 @@ def validate_view_settings(value: object) -> dict[str, object]:
     startup_pane_count = value.get("startupPaneCount")
     if type(startup_pane_count) is int and 1 <= startup_pane_count <= 4:
         settings["startupPaneCount"] = startup_pane_count
+    max_visible_panes = value.get("maxVisiblePanes")
+    if type(max_visible_panes) is int and 0 <= max_visible_panes <= 999:
+        settings["maxVisiblePanes"] = max_visible_panes
     return settings
 
 
 def settings_path() -> Path:
     return Path(GLib.get_user_config_dir()) / "dpane" / "settings.json"
+
+
+def error_log_path() -> Path:
+    return Path(GLib.get_user_state_dir()) / "dpane" / "errors.json"
 
 
 def initial_pane_ids(window: object) -> set[str]:
@@ -316,6 +324,7 @@ class DirGroupWindow(Gtk.ApplicationWindow):
                 raise RuntimeError("応答付きメッセージを登録できません。")
             manager.connect("script-message-with-reply-received::initialDirectoryReply", self.on_initial_directory_reply)
         view_settings = load_view_settings(settings_path())
+        self.error_log = error_log.ErrorLog(error_log_path())
         self.keybindings_path = settings_path().parent / "keybindings.json"
         bindings, bindings_error = keybindings.load(self.keybindings_path)
         self.bookmark_path = settings_path().parent / "bookmarks.json"
@@ -331,6 +340,7 @@ class DirGroupWindow(Gtk.ApplicationWindow):
             + "window.dpaneKeybindings = " + json.dumps(bindings) + ";"
             + "window.dpaneKeybindingsError = " + json.dumps(bindings_error) + ";"
             + "window.dpaneInitialBookmarks = " + json.dumps({"paths": self.bookmarks, "error": self.bookmark_error}, ensure_ascii=True) + ";"
+            + "window.dpaneInitialErrorLog = " + json.dumps(self.error_log.snapshot(), ensure_ascii=True) + ";"
             + ("window.dpaneStartupTiming = true;" if STARTUP_TIMING.enabled else "")
             + ("window.dpaneStartupSummary = true;" if STARTUP_TIMING.enabled and STARTUP_TIMING.summary else "")
             + ("window.dpaneStartupReply = true;" if self.startup_reply else ""),
@@ -355,6 +365,8 @@ class DirGroupWindow(Gtk.ApplicationWindow):
         manager.connect("script-message-received::resetKeybindings", self.on_reset_keybindings)
         manager.register_script_message_handler("bookmarks")
         manager.connect("script-message-received::bookmarks", self.on_bookmarks_request)
+        manager.register_script_message_handler("errorLog")
+        manager.connect("script-message-received::errorLog", self.on_error_log_request)
         if STARTUP_TIMING.enabled:
             manager.register_script_message_handler("startupPaint")
             manager.connect("script-message-received::startupPaint", self.on_startup_paint)
@@ -541,6 +553,8 @@ class DirGroupWindow(Gtk.ApplicationWindow):
             if action == "open":
                 response = {"action": action, "paneId": request.get("paneId"), "newPane": request.get("newPane") is True,
                             **list_directory(request.get("path"))}
+                if "error" in response and isinstance(request.get("path"), str):
+                    response["requestedPath"] = request["path"]
                 if type(request.get("requestId")) is int:
                     response["requestId"] = request["requestId"]
             elif action in ("add", "remove"):
@@ -562,6 +576,30 @@ class DirGroupWindow(Gtk.ApplicationWindow):
         except (OSError, ValueError, TypeError, AttributeError, RuntimeError) as error:
             response = {"error": f"ブックマーク操作に失敗しました: {error}"}
         self.send_to_ui("receiveBookmarks", response)
+
+    def on_error_log_request(self, _manager, result) -> None:
+        try:
+            request = json.loads(result.get_js_value().to_json(0))
+            action = request.get("action")
+            if action == "record":
+                kind, target, message = (request.get(key) for key in ("kind", "target", "message"))
+                if (kind not in ("directory", "bookmark", "open", "file_operation")
+                        or not isinstance(target, str) or not isinstance(message, str)
+                        or len(target) > 65536 or len(message) > 65536):
+                    return
+                self.error_log.record(kind, target, message)
+            elif action == "confirm":
+                record_id = request.get("id")
+                if not isinstance(record_id, str):
+                    return
+                self.error_log.confirm(record_id)
+            elif action == "retry":
+                self.error_log.save()
+            elif action != "read":
+                return
+            self.send_to_ui("receiveErrorLog", self.error_log.snapshot())
+        except (TypeError, ValueError, AttributeError):
+            return
 
     def on_path_completion_request(self, _manager, result) -> None:
         try:
@@ -587,6 +625,8 @@ class DirGroupWindow(Gtk.ApplicationWindow):
                 response = {"paneId": pane_id, **self.open_file(request.get("path"), True, set_default=True)}
             else:
                 response = {"paneId": pane_id, **self.open_file(request.get("path"), request.get("choose") is True)}
+            if "error" in response and isinstance(request.get("path"), str):
+                response["requestedPath"] = request["path"]
         except (TypeError, ValueError, AttributeError) as error:
             response = {"error": f"要求を解釈できません: {error}"}
         self.send_to_ui("receiveOpenResult", response)
@@ -659,6 +699,8 @@ class DirGroupWindow(Gtk.ApplicationWindow):
             request = json.loads(result.get_js_value().to_json(0))
             pane_id = request.get("paneId")
             response = {"paneId": pane_id, **self.execute_file(request.get("path"))}
+            if "error" in response and isinstance(request.get("path"), str):
+                response["requestedPath"] = request["path"]
         except (TypeError, ValueError, AttributeError) as error:
             response = {"error": f"要求を解釈できません: {error}"}
         self.send_to_ui("receiveOpenResult", response)

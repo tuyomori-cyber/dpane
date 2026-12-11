@@ -115,7 +115,20 @@ button:disabled:hover { background: #303746; border-color: #4b566a; }
 #pane-bar button { flex: 0 0 auto; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #pane-bar button.pane-bar-minimized { color: #aebbd0; border-style: dashed; font-size: 0.8em; }
 #pane-bar button.pane-bar-maximized { background: #3b6aa2; border-color: #8bc2fa; }
+.pane-bar-row { display: flex; min-width: 0; background: #20252e; }
+.pane-bar-row #pane-bar { flex: 1 1 auto; }
+.minimized-container { position: relative; flex: 0 0 auto; }
+.minimized-list { position: absolute; right: 0; top: 100%; z-index: 25; display: flex; flex-direction: column; max-height: 70vh; overflow-y: auto; min-width: 180px; padding: 4px; background: #252a34; border: 1px solid #596579; }
+.minimized-list[hidden] { display: none; }
+.error-log-container { position: relative; flex: 0 0 auto; }
+.error-log-panel { position: absolute; right: 0; top: 100%; z-index: 26; width: min(520px, 90vw); max-height: 70vh; overflow: auto; padding: 12px; box-sizing: border-box; background: #252a34; border: 1px solid #596579; box-shadow: 0 4px 12px #0009; }
+.error-log-panel[hidden] { display: none; }
+.error-log-record { border-top: 1px solid #596579; padding: 8px 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.error-log-record p { margin: 4px 0; }
+.error-log-save-error { color: #ffb4a9; overflow-wrap: anywhere; }
 .pane-header .minimize-pane, .pane-header .maximize-pane { flex: 0 0 auto; min-width: 30px; padding: 4px 5px; }
+.pane-replacement { position: fixed; inset: 0; z-index: 30; display: grid; place-items: center; background: #0009; }
+.pane-replacement-panel { display: flex; flex-direction: column; gap: 6px; max-height: 80vh; max-width: 90vw; overflow: auto; padding: 16px; background: #252a34; border: 1px solid #596579; border-radius: 5px; }
 
 /* Scale layout-bearing elements independently, so pane content does not inherit UI zoom. */
 .app-header, #pane-bar, .pane-header, .file-menu, .bookmark-context, .path-completions, .help-page-content { zoom: var(--ui-scale, 1); }

@@ -11,7 +11,7 @@ class ViewSettingsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "dpane" / "settings.json"
             settings = {"uiScale": 130, "paneScale": 90, "showHiddenEntries": False, "showShortcutHints": False,
-                        "startupPaneCount": 4}
+                        "startupPaneCount": 4, "maxVisiblePanes": 12}
             app.save_view_settings(path, settings)
             self.assertEqual(app.load_view_settings(path), settings)
             self.assertEqual(json.loads(path.read_text()), settings)
@@ -26,7 +26,13 @@ class ViewSettingsTests(unittest.TestCase):
                                         "showShortcutHints": "false", "startupPaneCount": 5}), encoding="utf-8")
             self.assertEqual(app.load_view_settings(path),
                              {"uiScale": 100, "paneScale": 100, "showHiddenEntries": False, "showShortcutHints": True,
-                              "startupPaneCount": 3})
+                              "startupPaneCount": 3, "maxVisiblePanes": 8})
+
+    def test_visible_pane_limit_validation(self):
+        for valid in (0, 1, 8, 999):
+            self.assertEqual(app.validate_view_settings({"maxVisiblePanes": valid})["maxVisiblePanes"], valid)
+        for invalid in (-1, 1000, True, 1.5, "8"):
+            self.assertEqual(app.validate_view_settings({"maxVisiblePanes": invalid})["maxVisiblePanes"], 8)
 
     def test_legacy_migration_and_individual_validation(self):
         self.assertEqual(app.validate_view_settings({"scale": 130})["paneScale"], 130)

@@ -50,7 +50,8 @@
     }
   }
   const workspace = document.querySelector("#workspace");
-  const MAX_PANES = 8;
+  // Number shortcuts remain limited to eight when the pane retention limit changes.
+  const PANE_SHORTCUT_COUNT = 8;
   const ENTRY_COLUMN_MIN_WIDTH = 240;
   const FILE_ICON_TYPES = new Set(["text", "document", "code", "image", "audio", "video", "archive", "executable", "unknown", "broken-link"]);
   const defaultPaths = ["~", "~/Downloads", "~/Documents", "~/Pictures"];
@@ -59,7 +60,9 @@
   const scaleValue = document.querySelector("#ui-scale-value");
   const hiddenEntriesInput = document.querySelector("#show-hidden-entries");
   const shortcutHintsInput = document.querySelector("#show-shortcut-hints");
+  const showAllErrorsInput = document.querySelector("#show-all-errors");
   const startupPaneCountInput = document.querySelector("#startup-pane-count");
+  const maxVisiblePanesInput = document.querySelector("#max-visible-panes");
   const viewMenu = document.querySelector(".view-menu");
   const helpMenu = document.querySelector(".help-menu");
   const settingsMenu = document.querySelector(".settings-menu");
@@ -78,6 +81,7 @@
     hiddenEntriesInput.checked = initialSettings.showHiddenEntries;
     shortcutHintsInput.checked = initialSettings.showShortcutHints;
     startupPaneCountInput.value = String(initialSettings.startupPaneCount);
+    maxVisiblePanesInput.value = String(initialSettings.maxVisiblePanes ?? 8);
   }
   let showHiddenEntries = hiddenEntriesInput.checked;
   let paneScale = initialSettings?.paneScale ?? 100;
@@ -85,13 +89,19 @@
   document.body.style.setProperty("--pane-scale", String(paneScale / 100));
   let showShortcutHints = shortcutHintsInput.checked;
   const startupPaneCount = Number(startupPaneCountInput.value);
+  let maxVisiblePanes = Number(maxVisiblePanesInput.value || 0);
   let nextPaneId = 1;
   let layout;
   let activePane;
-  let maximizedPane = null;
-  const minimizedPanes = [];
+  let maximizedPaneId = null;
   const paneBar = document.querySelector("#pane-bar");
+  const minimizedButton = document.querySelector("#minimized-button");
+  const minimizedList = document.querySelector("#minimized-list");
+  const errorLogButton = document.querySelector("#error-log-button");
+  const errorLogPanel = document.querySelector("#error-log-panel");
+  let errorLogState = window.dpaneInitialErrorLog || { records: [], unconfirmed: 0, discarded: 0, saveError: null };
   let paneDrag = null;
+  let paneReplacementOpen = false;
   const initialPaneIds = new Set(Array.from({ length: startupPaneCount }, (_value, index) => String(index + 1)));
   const pendingInitialListings = window.dpaneStartupTiming ? new Set(initialPaneIds) : null;
   const initialReplyRequests = window.dpaneStartupReply ? new Set(initialPaneIds) : null;
@@ -105,7 +115,7 @@
 
   function saveViewSettings() {
     window.webkit.messageHandlers.saveViewSettings.postMessage({
-      uiScale: Number(scaleInput.value), paneScale, showHiddenEntries, showShortcutHints, startupPaneCount: Number(startupPaneCountInput.value)
+      uiScale: Number(scaleInput.value), paneScale, showHiddenEntries, showShortcutHints, startupPaneCount: Number(startupPaneCountInput.value), maxVisiblePanes
     });
   }
 
@@ -125,10 +135,11 @@
     });
     document.querySelector("#shortcut-menu-key").textContent = keybindings.showShortcuts;
     panes.forEach(pane => {
-      pane.element.querySelector(".split-horizontal").title = `右にペインを追加 (${keybindings.splitRight})`;
-      pane.element.querySelector(".split-vertical").title = `下にペインを追加 (${keybindings.splitDown})`;
-      pane.element.querySelector(".toggle-times").title = `更新日時の表示切替 (${keybindings.toggleTimes})`;
-      if (statusIsDefault.get(pane)) pane.status.textContent = defaultStatus(pane);
+      if (!pane.view) return;
+      pane.view.element.querySelector(".split-horizontal").title = `右にペインを追加 (${keybindings.splitRight})`;
+      pane.view.element.querySelector(".split-vertical").title = `下にペインを追加 (${keybindings.splitDown})`;
+      pane.view.element.querySelector(".toggle-times").title = `更新日時の表示切替 (${keybindings.toggleTimes})`;
+      if (statusIsDefault.get(pane)) pane.view.status.textContent = defaultStatus(pane);
     });
   }
 
@@ -148,12 +159,13 @@
   }
 
   function requestDirectory(pane, path, historyAction = "navigate") {
+    if (!pane.view) return;
     closeIncrementalSearch(pane);
     const requestId = ++pane.directoryRequestId;
-    pane.pendingDirectory = { id: requestId, historyAction };
-    pane.backButton.disabled = true;
-    pane.status.textContent = "読み込み中…";
-    pane.status.className = "status";
+    pane.pendingDirectory = { id: requestId, historyAction, path };
+    pane.view.backButton.disabled = true;
+    pane.view.status.textContent = "読み込み中…";
+    pane.view.status.className = "status";
     if (initialReplyRequests?.delete(pane.id)) {
       window.webkit.messageHandlers.initialDirectoryReply.postMessage({ paneId: pane.id, path, requestId })
         .then(response => window.dirGroup.receiveDirectory(response))
@@ -164,7 +176,7 @@
   }
 
   function hideCompletion(pane, invalidate = true) {
-    const state = pane.completion;
+    const state = pane.view.completion;
     if (!state) return;
     clearTimeout(state.timer);
     state.list.hidden = true;
@@ -178,11 +190,11 @@
   }
 
   function requestCompletion(pane, wantTab = false, delay = 150) {
-    const state = pane.completion;
+    const state = pane.view.completion;
     clearTimeout(state.timer);
     state.id++;
-    state.value = pane.input.value;
-    state.cursor = pane.input.selectionStart;
+    state.value = pane.view.input.value;
+    state.cursor = pane.view.input.selectionStart;
     state.selected = -1;
     state.result = null;
     state.wantTab = wantTab;
@@ -190,10 +202,10 @@
     state.list.hidden = true;
     const id = state.id;
     const prefix = state.value.slice(0, state.cursor);
-    if (pane.input.selectionEnd !== state.cursor || !(prefix.startsWith("/") || prefix.startsWith("~/"))) { state.active = false; return; }
+    if (pane.view.input.selectionEnd !== state.cursor || !(prefix.startsWith("/") || prefix.startsWith("~/"))) { state.active = false; return; }
     const send = () => {
       state.timer = null;
-      if (document.activeElement !== pane.input || id !== state.id) return;
+      if (document.activeElement !== pane.view.input || id !== state.id) return;
       window.webkit.messageHandlers.pathCompletion.postMessage({ paneId: pane.id, requestId: id, path: prefix });
     };
     if (delay === 0) send();
@@ -201,8 +213,8 @@
   }
 
   function positionCompletion(pane) {
-    const rect = pane.input.getBoundingClientRect();
-    const list = pane.completion.list;
+    const rect = pane.view.input.getBoundingClientRect();
+    const list = pane.view.completion.list;
     const zoom = Number(scaleInput.value) / 100;
     list.style.left = `${rect.left / zoom}px`;
     list.style.top = `${rect.bottom / zoom}px`;
@@ -217,7 +229,7 @@
   }
 
   function renderCompletion(pane) {
-    const state = pane.completion;
+    const state = pane.view.completion;
     const result = state.result;
     state.list.replaceChildren();
     if (!result || !result.candidates.length) { state.list.hidden = true; return; }
@@ -246,22 +258,22 @@
   }
 
   function applyCompletion(pane, name, complete) {
-    const state = pane.completion;
-    if (!name || document.activeElement !== pane.input || pane.input.value !== state.value || pane.input.selectionStart !== state.cursor) return;
+    const state = pane.view.completion;
+    if (!name || document.activeElement !== pane.view.input || pane.view.input.value !== state.value || pane.view.input.selectionStart !== state.cursor) return;
     const left = state.value.slice(0, state.cursor);
     const parent = left.slice(0, left.lastIndexOf("/") + 1);
     const afterCursor = state.value.slice(state.cursor);
     const slash = afterCursor.indexOf("/");
     const rest = slash < 0 ? "" : afterCursor.slice(slash);
     const suffix = complete ? (rest || "/") : rest;
-    pane.input.value = parent + name + suffix;
+    pane.view.input.value = parent + name + suffix;
     const cursor = parent.length + name.length + (complete ? 1 : 0);
-    pane.input.setSelectionRange(cursor, cursor);
+    pane.view.input.setSelectionRange(cursor, cursor);
     if (complete) {
       hideCompletion(pane);
       requestCompletion(pane);
     } else {
-      state.value = pane.input.value;
+      state.value = pane.view.input.value;
       state.cursor = cursor;
       state.selected = -1;
       renderCompletion(pane);
@@ -274,22 +286,22 @@
     list.hidden = true;
     list.setAttribute("role", "listbox");
     document.body.append(list);
-    pane.completion = { list, id: 0, selected: -1, result: null, timer: null, wantTab: false, active: false };
-    pane.input.addEventListener("input", () => requestCompletion(pane));
-    pane.input.addEventListener("click", () => requestCompletion(pane));
-    pane.input.addEventListener("blur", () => hideCompletion(pane));
-    pane.input.addEventListener("keyup", event => {
+    pane.view.completion = { list, id: pane.completionGeneration || 0, selected: -1, result: null, timer: null, wantTab: false, active: false };
+    pane.view.input.addEventListener("input", () => requestCompletion(pane));
+    pane.view.input.addEventListener("click", () => requestCompletion(pane));
+    pane.view.input.addEventListener("blur", () => hideCompletion(pane));
+    pane.view.input.addEventListener("keyup", event => {
       if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) requestCompletion(pane);
     });
-    pane.input.addEventListener("keydown", event => {
-      const state = pane.completion;
+    pane.view.input.addEventListener("keydown", event => {
+      const state = pane.view.completion;
       if (event.isComposing) return;
       if (event.key === "Tab" && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
         event.preventDefault();
-        if (pane.input.value === "~") {
-          pane.input.value = "~/";
+        if (pane.view.input.value === "~") {
+          pane.view.input.value = "~/";
           requestCompletion(pane);
-        } else if (state.result && state.value === pane.input.value && state.cursor === pane.input.selectionStart) {
+        } else if (state.result && state.value === pane.view.input.value && state.cursor === pane.view.input.selectionStart) {
           applyCompletion(pane, state.result.common, state.result.count === 1);
         } else requestCompletion(pane, true, 0);
       } else if ((event.key === "ArrowDown" || event.key === "ArrowUp") && !state.list.hidden && state.result) {
@@ -310,8 +322,9 @@
   }
 
   function requestOpen(pane, path, choose = false, setDefault = false) {
-    pane.status.textContent = "ファイルを開いています…";
-    pane.status.className = "status";
+    pane.pendingActions = (pane.pendingActions || 0) + 1;
+    pane.view.status.textContent = "ファイルを開いています…";
+    pane.view.status.className = "status";
     window.webkit.messageHandlers.fileOpen.postMessage({ paneId: pane.id, path, choose, setDefault });
   }
 
@@ -320,8 +333,9 @@
     if (selectedEntries(pane).length !== 1 || entry.directory) return;
     const path = `${pane.path}/${entry.name}`;
     if (action === "execute") {
-      pane.status.textContent = "実行するファイルを確認しています…";
-      pane.status.className = "status";
+      pane.pendingActions = (pane.pendingActions || 0) + 1;
+      pane.view.status.textContent = "実行するファイルを確認しています…";
+      pane.view.status.className = "status";
       window.webkit.messageHandlers.fileExecute.postMessage({ paneId: pane.id, path });
     } else requestOpen(pane, path, action === "choose", action === "set_default");
   }
@@ -333,8 +347,9 @@
     if (action === "rename" && entries.length !== 1) return;
     const request = { paneId: pane.id, action, path: pane.path };
     if (!usesFolder) request.paths = entries.map(entry => `${pane.path}/${entry.name}`);
-    pane.status.textContent = "ファイル操作を処理しています…";
-    pane.status.className = "status";
+    pane.view.status.textContent = "ファイル操作を処理しています…";
+    pane.pendingActions = (pane.pendingActions || 0) + 1;
+    pane.view.status.className = "status";
     window.webkit.messageHandlers.fileOperation.postMessage(request);
   }
 
@@ -364,7 +379,7 @@
 
   function showFileMenu(event, pane, index) {
     event.preventDefault();
-    if (index >= 0 && !pane.selectedNames.has(pane.entries[index].name)) selectEntry(pane, index, false);
+    if (index >= 0 && !pane.selectedNames.has(pane.listing.entries[index].name)) selectEntry(pane, index, false);
     focusPane(pane);
     const selected = selectedEntries(pane);
     const isFile = selected.length === 1 && !selected[0].directory;
@@ -379,40 +394,40 @@
   function setActivePane(pane) {
     if (activePane && activePane !== pane) closeIncrementalSearch(activePane);
     activePane = pane;
-    panes.forEach(item => item.element.classList.toggle("focused", item === pane));
+    panes.forEach(item => item.view?.element.classList.toggle("focused", item === pane));
   }
 
   function focusPane(pane) {
     if (!pane) return;
     setActivePane(pane);
     requestAnimationFrame(() => {
-      if (activePane === pane && panes.has(pane.id)) pane.element.focus({ preventScroll: true });
+      if (activePane === pane && panes.has(pane.id)) pane.view.element.focus({ preventScroll: true });
     });
   }
 
   function visiblePanes() {
     function collect(node) {
       if (!node) return [];
-      return node.pane ? [node.pane] : [...collect(node.first), ...collect(node.second)];
+      return node.paneId ? [panes.get(node.paneId)] : [...collect(node.first), ...collect(node.second)];
     }
     return collect(layout);
-  }
-
-  function updateAddButtons() {
-    panes.forEach(pane => {
-      pane.element.querySelectorAll(".split-horizontal, .split-vertical").forEach(button => {
-        button.disabled = panes.size >= MAX_PANES;
-      });
-    });
   }
 
   function splitNode(first, second, direction) {
     return { first, second, direction, ratio: 0.5 };
   }
 
+  function paneNode(pane) {
+    return { paneId: pane.id };
+  }
+
+  function isMinimized(pane) {
+    return !visiblePanes().includes(pane);
+  }
+
   function replacePane(node, pane, replacement) {
-    if (node.pane === pane) return replacement;
-    if (!node.pane) {
+    if (node.paneId === pane.id) return replacement;
+    if (!node.paneId) {
       node.first = replacePane(node.first, pane, replacement);
       node.second = replacePane(node.second, pane, replacement);
     }
@@ -420,7 +435,8 @@
   }
 
   function removePane(node, pane) {
-    if (node.pane) return node.pane === pane ? null : node;
+    if (!node) return null;
+    if (node.paneId) return node.paneId === pane.id ? null : node;
     node.first = removePane(node.first, pane);
     node.second = removePane(node.second, pane);
     if (!node.first) return node.second;
@@ -429,19 +445,19 @@
   }
 
   function siblingOf(node, pane) {
-    if (node.pane) return null;
-    if (node.first.pane === pane) return node.second;
-    if (node.second.pane === pane) return node.first;
+    if (!node || node.paneId) return null;
+    if (node.first.paneId === pane.id) return node.second;
+    if (node.second.paneId === pane.id) return node.first;
     return siblingOf(node.first, pane) || siblingOf(node.second, pane);
   }
 
   function firstPane(node) {
-    return node.pane || firstPane(node.first);
+    return node.paneId ? panes.get(node.paneId) : firstPane(node.first);
   }
 
   function renderLayout() {
     function render(node) {
-      if (node.pane) return node.pane.element;
+      if (node.paneId) return panes.get(node.paneId).view.element;
       const split = document.createElement("div");
       split.className = `split ${node.direction}`;
       const first = document.createElement("div");
@@ -477,12 +493,12 @@
       split.append(first, divider, second);
       return split;
     }
-    workspace.replaceChildren(...(layout ? [maximizedPane ? maximizedPane.element : render(layout)] : []));
-    updateAddButtons();
+    workspace.replaceChildren(...(maximizedPaneId ? [panes.get(maximizedPaneId).view.element] : layout ? [render(layout)] : []));
     panes.forEach(pane => {
-      const button = pane.element.querySelector(".maximize-pane");
-      button.textContent = pane === maximizedPane ? "❐" : "□";
-      button.title = pane === maximizedPane ? "最大化を解除" : "このペインを最大化";
+      if (!pane.view) return;
+      const button = pane.view.element.querySelector(".maximize-pane");
+      button.textContent = pane.id === maximizedPaneId ? "❐" : "□";
+      button.title = pane.id === maximizedPaneId ? "最大化を解除" : "このペインを最大化";
       button.setAttribute("aria-label", button.title);
     });
     renderPaneBar();
@@ -490,14 +506,20 @@
   }
 
   function clearMaximized() {
-    if (!maximizedPane) return;
-    maximizedPane = null;
+    if (!maximizedPaneId) return;
+    maximizedPaneId = null;
+    if (activePane && !visiblePanes().includes(activePane)) setActivePane(visiblePanes()[0] || null);
     renderLayout();
   }
 
   function toggleMaximized(pane) {
     hideCompletion(pane);
-    maximizedPane = maximizedPane === pane ? null : pane;
+    if (maximizedPaneId === pane.id && isMinimized(pane)) {
+      clearMaximized();
+      if (activePane) focusPane(activePane);
+      return;
+    }
+    maximizedPaneId = maximizedPaneId === pane.id ? null : pane.id;
     renderLayout();
     focusPane(pane);
   }
@@ -509,21 +531,23 @@
         pane.barButton = document.createElement("button");
         pane.barButton.type = "button";
         pane.barButton.addEventListener("click", () => {
-          if (minimizedPanes.includes(pane)) restorePane(pane);
+          if (pane.id === maximizedPaneId && isMinimized(pane)) {
+            clearMaximized();
+            if (activePane) focusPane(activePane);
+          } else if (isMinimized(pane)) restorePane(pane);
           else toggleMaximized(pane);
         });
       }
-      const minimized = minimizedPanes.includes(pane);
-      const maximized = pane === maximizedPane;
-      const state = minimized ? "最小化中" : maximized ? "最大化中" : "表示中";
-      pane.barButton.className = minimized ? "pane-bar-minimized" : maximized ? "pane-bar-maximized" : "pane-bar-visible";
+      const minimized = isMinimized(pane);
+      const maximized = pane.id === maximizedPaneId;
+      const state = maximized ? "最大化中" : minimized ? "最小化中" : "表示中";
+      pane.barButton.className = maximized ? "pane-bar-maximized" : minimized ? "pane-bar-minimized" : "pane-bar-visible";
       const name = pane.path.split("/").filter(Boolean).pop() || "/";
       const index = displayed.indexOf(pane);
       const label = index < 0 ? name : `${index + 1}: ${name}`;
       pane.barButton.textContent = label;
-      const title = pane.element.querySelector(".pane-title");
-      title.textContent = label;
-      title.title = pane.path;
+      const title = pane.view?.element.querySelector(".pane-title");
+      if (title) { title.textContent = label; title.title = pane.path; }
       pane.barButton.title = pane.path;
       pane.barButton.setAttribute("aria-label", `${pane.barButton.textContent}、${state}、${pane.path}`);
       return pane.barButton;
@@ -534,48 +558,227 @@
     }
   }
 
+  function closeMinimizedList() {
+    minimizedList.hidden = true;
+    minimizedButton.setAttribute("aria-expanded", "false");
+  }
+
+  function openMinimizedList() {
+    minimizedList.replaceChildren();
+    const minimized = [...panes.values()].filter(isMinimized);
+    if (!minimized.length) {
+      const message = document.createElement("p");
+      message.textContent = "最小化したペインはありません。";
+      minimizedList.append(message);
+    }
+    minimized.forEach(pane => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = pane.path.split("/").filter(Boolean).pop() || "/";
+      button.title = pane.path;
+      button.addEventListener("click", () => { closeMinimizedList(); restorePane(pane); });
+      minimizedList.append(button);
+    });
+    minimizedList.hidden = false;
+    minimizedButton.setAttribute("aria-expanded", "true");
+  }
+
+  function recordError(kind, target, message) {
+    const bounded = value => value.length > 60000 ? `${value.slice(0, 60000)}…（一部省略）` : value;
+    window.webkit.messageHandlers.errorLog.postMessage({ action: "record", kind, target: bounded(target || ""), message: bounded(String(message)) });
+  }
+
+  function renderErrorLog() {
+    const scrollTop = errorLogPanel.scrollTop;
+    errorLogButton.textContent = `エラー ${errorLogState.unconfirmed}${errorLogState.saveError ? "・保存失敗" : ""}`;
+    errorLogPanel.replaceChildren();
+    if (errorLogState.saveError) {
+      const warning = document.createElement("p");
+      warning.className = "error-log-save-error";
+      warning.textContent = errorLogState.loadError
+        ? `既存のログを読み込めません: ${errorLogState.loadError}\n既存ファイルを退避または修復してから再起動してください。保存できていない記録は終了すると失われます。`
+        : `ログの保存に失敗しました: ${errorLogState.saveError}\n保存できていない記録は終了すると失われる場合があります。`;
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.textContent = "保存を再試行";
+      retry.addEventListener("click", () => window.webkit.messageHandlers.errorLog.postMessage({ action: "retry" }));
+      errorLogPanel.append(warning);
+      if (!errorLogState.loadError) errorLogPanel.append(retry);
+    }
+    if (errorLogState.discarded) {
+      const discarded = document.createElement("p");
+      discarded.textContent = `容量上限により古い記録 ${errorLogState.discarded} 件を削除しました。未確認の記録も含まれる場合があります。`;
+      errorLogPanel.append(discarded);
+    }
+    const records = showAllErrorsInput.checked ? errorLogState.records : errorLogState.records.filter(record => !record.confirmed);
+    if (!records.length) {
+      const empty = document.createElement("p");
+      empty.textContent = showAllErrorsInput.checked ? "エラーの記録はありません。" : "未確認のエラーはありません。";
+      errorLogPanel.append(empty);
+    }
+    [...records].reverse().forEach(record => {
+      const row = document.createElement("article");
+      row.className = "error-log-record";
+      const details = document.createElement("p");
+      const kind = { directory: "フォルダの読み込み", bookmark: "ブックマーク", open: "ファイルを開く", file_operation: "ファイル操作" }[record.kind] || record.kind;
+      details.textContent = `${record.confirmed ? "確認済み" : "未確認"} · ${kind}\n${record.target}\n${record.message}${record.truncated ? " …（一部省略）" : ""}\n初回: ${record.first} / 最終: ${record.last} / ${record.count}回`;
+      row.append(details);
+      if (!record.confirmed) {
+        const confirm = document.createElement("button");
+        confirm.type = "button";
+        confirm.textContent = "確認済みにする";
+        confirm.addEventListener("click", () => window.webkit.messageHandlers.errorLog.postMessage({ action: "confirm", id: record.id }));
+        row.append(confirm);
+      }
+      errorLogPanel.append(row);
+    });
+    if (Number.isFinite(scrollTop)) errorLogPanel.scrollTop = scrollTop;
+  }
+
   function minimizePane(pane) {
+    if (pane.id === maximizedPaneId && isMinimized(pane)) {
+      clearMaximized();
+      if (activePane) focusPane(activePane);
+      return;
+    }
     if (!visiblePanes().includes(pane)) return;
+    const savedScroll = { top: pane.view.list.scrollTop, left: pane.view.list.scrollLeft };
     clearMaximized();
     const sibling = siblingOf(layout, pane);
     const next = sibling ? firstPane(sibling) : null;
     hideCompletion(pane);
     closeIncrementalSearch(pane);
     layout = removePane(layout, pane);
-    minimizedPanes.push(pane);
     setActivePane(next);
     renderLayout();
+    if (!pane.pendingDirectory && !pane.pendingActions && !paneDrag && !pane.composingPath &&
+        pane.view.input.value === displayPath(pane.path)) {
+      pane.savedScroll = savedScroll;
+      destroyPaneView(pane);
+      pane.listing = { entries: [], allEntries: [], truncated: false };
+      pane.selectedIndex = pane.selectionAnchor = -1;
+    } else pane.savedScroll = savedScroll;
     if (next) focusPane(next);
     else paneBar.querySelector("button")?.focus();
   }
 
   function restorePane(pane) {
-    const index = minimizedPanes.indexOf(pane);
-    if (index < 0) return;
+    if (!panes.has(pane.id) || !isMinimized(pane)) return;
+    if (maxVisiblePanes && visiblePanes().length >= maxVisiblePanes) {
+      choosePaneReplacement(pane);
+      return;
+    }
     clearMaximized();
-    minimizedPanes.splice(index, 1);
-    layout = layout ? replacePane(layout, activePane, splitNode({ pane: activePane }, { pane }, "horizontal")) : { pane };
+    const reload = !pane.view;
+    if (reload) createPaneView(pane);
+    layout = layout ? replacePane(layout, activePane, splitNode(paneNode(activePane), paneNode(pane), "horizontal")) : paneNode(pane);
     renderLayout();
     focusPane(pane);
+    if (reload) {
+      updateBookmarkButtons();
+      pane.selectInitial = false;
+      requestDirectory(pane, pane.path, "restore");
+    } else restorePaneScroll(pane);
+  }
+
+  function choosePaneReplacement(pane) {
+    if (paneReplacementOpen) return;
+    paneReplacementOpen = true;
+    const dialog = document.createElement("div");
+    dialog.className = "pane-replacement";
+    dialog.setAttribute("role", "dialog");
+    dialog.setAttribute("aria-modal", "true");
+    dialog.setAttribute("aria-label", "復元するペインの表示方法");
+    const panel = document.createElement("div");
+    panel.className = "pane-replacement-panel";
+    const message = document.createElement("p");
+    message.textContent = "表示中のペインと入れ替えるか、最大化してください。";
+    panel.append(message);
+    const dismiss = () => { dialog.remove(); paneReplacementOpen = false; };
+    const close = () => { dismiss(); pane.barButton?.focus(); };
+    visiblePanes().forEach((target, index) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = `${index + 1}: ${target.path.split("/").filter(Boolean).pop() || "/"} と入れ替え`;
+      button.title = target.path;
+      button.addEventListener("click", () => {
+        dismiss();
+        minimizePane(target);
+        restorePane(pane);
+      });
+      panel.append(button);
+    });
+    const maximize = document.createElement("button");
+    maximize.type = "button";
+    maximize.textContent = "最大化して表示";
+    maximize.addEventListener("click", () => {
+      dismiss();
+      clearMaximized();
+      const reload = !pane.view;
+      if (reload) createPaneView(pane);
+      maximizedPaneId = pane.id;
+      renderLayout();
+      focusPane(pane);
+      if (reload) {
+        updateBookmarkButtons();
+        pane.selectInitial = false;
+        requestDirectory(pane, pane.path, "restore");
+      } else restorePaneScroll(pane);
+    });
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.textContent = "キャンセル";
+    cancel.addEventListener("click", close);
+    dialog.addEventListener("keydown", event => { if (event.key === "Escape") { event.preventDefault(); close(); } });
+    panel.append(maximize, cancel);
+    dialog.append(panel);
+    document.body.append(dialog);
+    cancel.focus();
+  }
+
+  function restorePaneScroll(pane) {
+    if (!pane.savedScroll) return;
+    const view = pane.view;
+    const saved = pane.savedScroll;
+    pane.savedScroll = null;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (pane.view !== view || (!visiblePanes().includes(pane) && maximizedPaneId !== pane.id)) return;
+      updateEntryColumnCount(pane);
+      view.list.scrollTop = saved.top || 0;
+      view.list.scrollLeft = saved.left || 0;
+    }));
   }
 
   function addPane(direction, source = activePane, path = source?.path, load = true) {
-    if (panes.size >= MAX_PANES || (layout && (!source || !visiblePanes().includes(source)))) return;
+    if (layout && (!source || !visiblePanes().includes(source))) return;
     clearMaximized();
+    if (maxVisiblePanes && visiblePanes().length >= maxVisiblePanes) {
+      const visible = visiblePanes();
+      const candidates = [...panes.values()].filter(pane => visible.includes(pane) && (maxVisiblePanes === 1 || pane !== source));
+      if (candidates.length) minimizePane(candidates[0]);
+    }
     const pane = makePane(path, false, load);
-    layout = layout ? replacePane(layout, source, splitNode({ pane: source }, { pane }, direction)) : { pane };
+    layout = layout ? replacePane(layout, source, splitNode(paneNode(source), paneNode(pane), direction)) : paneNode(pane);
     renderLayout();
     focusPane(pane);
     return pane;
   }
 
+  function applyVisiblePaneLimit() {
+    while (maxVisiblePanes && visiblePanes().length > maxVisiblePanes) {
+      const visible = visiblePanes();
+      const oldest = [...panes.values()].find(pane => visible.includes(pane));
+      minimizePane(oldest);
+    }
+  }
+
   function updateBookmarkButtons() {
     panes.forEach(pane => {
-      if (!pane.bookmarkButton) return;
+      if (!pane.view?.bookmarkButton) return;
       const registered = bookmarkPaths.includes(pane.path);
-      pane.bookmarkButton.textContent = registered ? "★" : "☆";
-      pane.bookmarkButton.setAttribute("aria-label", registered ? "ブックマークを解除" : "ブックマークに登録");
-      pane.bookmarkButton.title = registered ? "ブックマークを解除" : "ブックマークに登録";
+      pane.view.bookmarkButton.textContent = registered ? "★" : "☆";
+      pane.view.bookmarkButton.setAttribute("aria-label", registered ? "ブックマークを解除" : "ブックマークに登録");
+      pane.view.bookmarkButton.title = registered ? "ブックマークを解除" : "ブックマークに登録";
     });
   }
 
@@ -593,14 +796,13 @@
   function openBookmark(path, pane, newPane = false) {
     if (!layout) newPane = true;
     if (layout && (!pane || !visiblePanes().includes(pane))) return;
-    if (maximizedPane && pane && pane !== maximizedPane) clearMaximized();
-    if (newPane && panes.size >= MAX_PANES) { window.alert("ペインは最大8個です。最小化中のペインも含まれます。"); return; }
+    if (maximizedPaneId && pane && pane.id !== maximizedPaneId) clearMaximized();
     closeBookmarks();
     let requestId;
     if (!newPane) {
       requestId = ++pane.directoryRequestId;
-      pane.pendingDirectory = { id: requestId, historyAction: "navigate" };
-      pane.backButton.disabled = true;
+      pane.pendingDirectory = { id: requestId, historyAction: "navigate", path };
+      pane.view.backButton.disabled = true;
     }
     window.webkit.messageHandlers.bookmarks.postMessage({ action: "open", path, paneId: pane?.id, newPane, requestId });
   }
@@ -617,7 +819,7 @@
       return button;
     };
     addAction("開く", () => openBookmark(path, activePane));
-    addAction("新規ペインで開く", () => openBookmark(path, activePane, true), panes.size >= MAX_PANES);
+    addAction("新規ペインで開く", () => openBookmark(path, activePane, true));
     const send = document.createElement("div");
     send.className = "bookmark-send";
     const sendButton = document.createElement("button");
@@ -663,7 +865,6 @@
       const add = document.createElement("button");
       add.textContent = "⊞";
       add.title = "新規ペインで開く";
-      add.disabled = panes.size >= MAX_PANES;
       add.addEventListener("click", () => openBookmark(path, activePane, true));
       row.append(open, add);
       bookmarkPopup.append(row);
@@ -676,15 +877,15 @@
       window.webkit.messageHandlers.closeWindow.postMessage({});
       return;
     }
+    const wasVisible = visiblePanes().includes(closing);
     clearMaximized();
-    const sibling = siblingOf(layout, closing);
-    const next = sibling ? firstPane(sibling) : null;
+    const sibling = wasVisible ? siblingOf(layout, closing) : null;
+    const next = sibling ? firstPane(sibling) : wasVisible ? null : activePane;
     layout = removePane(layout, closing);
     panes.delete(closing.id);
-    closing.entryResizeObserver?.disconnect();
-    hideCompletion(closing);
-    closing.completion.list.remove();
     if (!next) setActivePane(null);
+    else if (activePane === closing) setActivePane(next);
+    if (closing.view) destroyPaneView(closing);
     renderLayout();
     if (next) focusPane(next);
     else paneBar.querySelector("button")?.focus();
@@ -695,8 +896,8 @@
     if (!visible.length) return;
     const currentIndex = Math.max(0, visible.indexOf(activePane));
     const next = visible[(currentIndex + offset + visible.length) % visible.length];
-    if (maximizedPane && maximizedPane !== next) {
-      maximizedPane = next;
+    if (maximizedPaneId && maximizedPaneId !== next.id) {
+      maximizedPaneId = next.id;
       renderLayout();
     }
     focusPane(next);
@@ -709,29 +910,29 @@
   }
 
   function selectedEntries(pane) {
-    return pane.entries.filter(entry => pane.selectedNames.has(entry.name));
+    return pane.listing.entries.filter(entry => pane.selectedNames.has(entry.name));
   }
 
   function closeIncrementalSearch(pane) {
-    if (!pane?.searchBox) return;
-    pane.searchBox.hidden = true;
-    pane.searchInput.value = "";
+    if (!pane?.view?.searchBox) return;
+    pane.view.searchBox.hidden = true;
+    pane.view.searchInput.value = "";
     pane.searchMatches = [];
   }
 
   function updateIncrementalSearch(pane) {
-    const query = pane.searchInput.value.normalize("NFC").toLowerCase();
-    pane.searchMatches = query ? pane.entries.flatMap((entry, index) =>
+    const query = pane.view.searchInput.value.normalize("NFC").toLowerCase();
+    pane.searchMatches = query ? pane.listing.entries.flatMap((entry, index) =>
       entry.name.normalize("NFC").toLowerCase().startsWith(query) ? [index] : []) : [];
     if (pane.searchMatches.length) selectEntry(pane, pane.searchMatches[0]);
   }
 
   function openIncrementalSearch(pane, initial = "") {
-    pane.searchBox.hidden = false;
-    pane.searchInput.value = initial;
+    pane.view.searchBox.hidden = false;
+    pane.view.searchInput.value = initial;
     updateIncrementalSearch(pane);
-    pane.searchInput.focus({ preventScroll: true });
-    pane.searchInput.setSelectionRange(initial.length, initial.length);
+    pane.view.searchInput.focus({ preventScroll: true });
+    pane.view.searchInput.setSelectionRange(initial.length, initial.length);
   }
 
   function moveSearchMatch(pane, direction) {
@@ -745,30 +946,30 @@
 
   function defaultStatus(pane) {
     const selected = pane.selectedNames.size ? ` · ${pane.selectedNames.size} 件選択` : "";
-    const hints = showShortcutHints ? ` · ↑↓←→ / Enter / Backspace / F5 · ${keybindings.nextPane} / ${Array.from({ length: MAX_PANES }, (_, index) => keybindings[`pane${index + 1}`]).join(" / ")}` : "";
-    return `${pane.entries.length} 件${pane.truncated ? "（取得上限 1,000 件）" : ""}${selected}${hints}`;
+    const hints = showShortcutHints ? ` · ↑↓←→ / Enter / Backspace / F5 · ${keybindings.nextPane} / ${Array.from({ length: PANE_SHORTCUT_COUNT }, (_, index) => keybindings[`pane${index + 1}`]).join(" / ")}` : "";
+    return `${pane.listing.entries.length} 件${pane.listing.truncated ? "（取得上限 1,000 件）" : ""}${selected}${hints}`;
   }
 
   function updateSelection(pane, scroll = true) {
-    const buttons = [...pane.list.querySelectorAll(".entry")];
-    buttons.forEach((button, index) => button.classList.toggle("selected", pane.selectedNames.has(pane.entries[index].name)));
+    const buttons = [...pane.view.list.querySelectorAll(".entry")];
+    buttons.forEach((button, index) => button.classList.toggle("selected", pane.selectedNames.has(pane.listing.entries[index].name)));
     if (scroll && pane.selectedIndex >= 0 && buttons[pane.selectedIndex]) {
       buttons[pane.selectedIndex].scrollIntoView({ block: "nearest" });
     }
-    if (pane.status?.className === "status") pane.status.textContent = defaultStatus(pane);
-    const current = pane.entries[pane.selectedIndex];
-    const selected = current && pane.selectedNames.has(current.name) ? current : pane.entries.find(entry => pane.selectedNames.has(entry.name));
+    if (pane.view.status?.className === "status") pane.view.status.textContent = defaultStatus(pane);
+    const current = pane.listing.entries[pane.selectedIndex];
+    const selected = current && pane.selectedNames.has(current.name) ? current : pane.listing.entries.find(entry => pane.selectedNames.has(entry.name));
     const name = selected?.name ?? "";
-    pane.selectedName.textContent = name;
-    pane.selectedName.title = name;
-    pane.element.querySelector(".status-row").classList.toggle("has-selection", !!name);
+    pane.view.selectedName.textContent = name;
+    pane.view.selectedName.title = name;
+    pane.view.element.querySelector(".status-row").classList.toggle("has-selection", !!name);
   }
 
   function selectRange(pane, index, scroll = true) {
     const anchor = pane.selectionAnchor >= 0 ? pane.selectionAnchor : (pane.selectedIndex >= 0 ? pane.selectedIndex : index);
     pane.selectedNames.clear();
     for (let item = Math.min(anchor, index); item <= Math.max(anchor, index); item++) {
-      pane.selectedNames.add(pane.entries[item].name);
+      pane.selectedNames.add(pane.listing.entries[item].name);
     }
     pane.selectionAnchor = anchor;
     pane.selectedIndex = index;
@@ -776,17 +977,17 @@
   }
 
   function selectEntry(pane, index, scroll = true, event = null) {
-    if (index < 0 || index >= pane.entries.length) return;
+    if (index < 0 || index >= pane.listing.entries.length) return;
     if (event?.shiftKey) {
       selectRange(pane, index, scroll);
       return;
     } else if (event?.ctrlKey) {
-      const name = pane.entries[index].name;
+      const name = pane.listing.entries[index].name;
       if (pane.selectedNames.has(name)) pane.selectedNames.delete(name);
       else pane.selectedNames.add(name);
       pane.selectionAnchor = pane.selectedNames.size ? index : -1;
     } else {
-      pane.selectedNames = new Set([pane.entries[index].name]);
+      pane.selectedNames = new Set([pane.listing.entries[index].name]);
       pane.selectionAnchor = index;
     }
     pane.selectedIndex = pane.selectedNames.size ? index : -1;
@@ -795,7 +996,7 @@
 
   function visualColumns(pane) {
     const columns = [];
-    [...pane.list.querySelectorAll(".entry")].forEach((button, index) => {
+    [...pane.view.list.querySelectorAll(".entry")].forEach((button, index) => {
       const rect = button.getBoundingClientRect();
       let column = columns.find(item => Math.abs(item.left - rect.left) < 2);
       if (!column) {
@@ -810,9 +1011,9 @@
   }
 
   function moveSelection(pane, direction, extend = false) {
-    if (!pane.entries.length) return;
+    if (!pane.listing.entries.length) return;
     if (pane.selectedIndex < 0) {
-      const first = direction === "up" || direction === "left" ? pane.entries.length - 1 : 0;
+      const first = direction === "up" || direction === "left" ? pane.listing.entries.length - 1 : 0;
       selectEntry(pane, first, true, extend ? { shiftKey: true } : null);
       return;
     }
@@ -837,7 +1038,7 @@
         event.preventDefault();
         return;
       }
-      if (!pane.selectedNames.has(pane.entries[index].name)) selectEntry(pane, index, false);
+      if (!pane.selectedNames.has(pane.listing.entries[index].name)) selectEntry(pane, index, false);
       const paths = selectedEntries(pane).map(entry => `${pane.path.replace(/\/$/, "")}/${entry.name}`);
       const uris = paths.map(path => `file://${path.split("/").map(encodeURIComponent).join("/")}`);
       paneDrag = { source: pane, paths };
@@ -857,13 +1058,13 @@
   function setupBlankSelection(pane) {
     let selection = null;
     let suppressClick = false;
-    pane.list.addEventListener("pointerdown", event => {
-      if (event.button !== 0 || event.target !== pane.list) return;
+    pane.view.list.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || event.target !== pane.view.list) return;
       suppressClick = false;
       selection = { x: event.clientX, y: event.clientY, pointerId: event.pointerId, box: null };
-      pane.list.setPointerCapture(event.pointerId);
+      pane.view.list.setPointerCapture(event.pointerId);
     });
-    pane.list.addEventListener("pointermove", event => {
+    pane.view.list.addEventListener("pointermove", event => {
       if (!selection || event.pointerId !== selection.pointerId) return;
       if (!selection.box && Math.hypot(event.clientX - selection.x, event.clientY - selection.y) < 4) return;
       if (!selection.box) {
@@ -871,19 +1072,19 @@
         selection.box.className = "selection-box";
         document.body.append(selection.box);
       }
-      const bounds = pane.list.getBoundingClientRect();
+      const bounds = pane.view.list.getBoundingClientRect();
       const x = Math.max(bounds.left, Math.min(bounds.right, event.clientX));
       const y = Math.max(bounds.top, Math.min(bounds.bottom, event.clientY));
       const left = Math.min(selection.x, x), right = Math.max(selection.x, x);
       const top = Math.min(selection.y, y), bottom = Math.max(selection.y, y);
       Object.assign(selection.box.style, { left: `${left}px`, top: `${top}px`, width: `${right - left}px`, height: `${bottom - top}px` });
-      const buttons = [...pane.list.querySelectorAll(".entry")];
+      const buttons = [...pane.view.list.querySelectorAll(".entry")];
       pane.selectedNames.clear();
       buttons.forEach((button, index) => {
         const rect = button.getBoundingClientRect();
-        if (rect.left < right && rect.right > left && rect.top < bottom && rect.bottom > top) pane.selectedNames.add(pane.entries[index].name);
+        if (rect.left < right && rect.right > left && rect.top < bottom && rect.bottom > top) pane.selectedNames.add(pane.listing.entries[index].name);
       });
-      pane.selectedIndex = buttons.findIndex((_button, index) => pane.selectedNames.has(pane.entries[index].name));
+      pane.selectedIndex = buttons.findIndex((_button, index) => pane.selectedNames.has(pane.listing.entries[index].name));
       pane.selectionAnchor = pane.selectedIndex;
       updateSelection(pane, false);
     });
@@ -892,14 +1093,14 @@
       suppressClick = !!selection.box;
       selection.box?.remove();
       selection = null;
-      if (pane.list.hasPointerCapture(event.pointerId)) pane.list.releasePointerCapture(event.pointerId);
+      if (pane.view.list.hasPointerCapture(event.pointerId)) pane.view.list.releasePointerCapture(event.pointerId);
     };
-    pane.list.addEventListener("pointerup", finish);
-    pane.list.addEventListener("pointercancel", finish);
-    pane.list.addEventListener("lostpointercapture", finish);
-    pane.list.addEventListener("click", event => {
+    pane.view.list.addEventListener("pointerup", finish);
+    pane.view.list.addEventListener("pointercancel", finish);
+    pane.view.list.addEventListener("lostpointercapture", finish);
+    pane.view.list.addEventListener("click", event => {
       if (suppressClick) { suppressClick = false; return; }
-      if (event.target !== pane.list || event.button !== 0) return;
+      if (event.target !== pane.view.list || event.button !== 0) return;
       pane.selectedNames.clear();
       pane.selectedIndex = pane.selectionAnchor = -1;
       updateSelection(pane, false);
@@ -907,10 +1108,11 @@
   }
 
   function updateEntryColumnCount(pane) {
-    const width = pane.list.clientWidth;
+    if (!pane.view) return;
+    const width = pane.view.list.clientWidth;
     const count = pane.showModified || !Number.isFinite(width) ? 1
       : Math.max(1, Math.floor((width + 3) / (ENTRY_COLUMN_MIN_WIDTH + 3)));
-    pane.list.style.setProperty("--entry-columns", String(count));
+    pane.view.list.style.setProperty("--entry-columns", String(count));
   }
 
   function formatModified(seconds) {
@@ -923,11 +1125,11 @@
 
   function toggleModifiedTimes(pane) {
     pane.showModified = !pane.showModified;
-    pane.timeButton.setAttribute("aria-pressed", String(pane.showModified));
-    pane.list.classList.toggle("show-modified", pane.showModified);
+    pane.view.timeButton.setAttribute("aria-pressed", String(pane.showModified));
+    pane.view.list.classList.toggle("show-modified", pane.showModified);
     updateEntryColumnCount(pane);
-    pane.list.querySelectorAll(".entry").forEach((button, index) => {
-      updateEntryTimestamp(button, pane.entries[index], pane.showModified);
+    pane.view.list.querySelectorAll(".entry").forEach((button, index) => {
+      updateEntryTimestamp(button, pane.listing.entries[index], pane.showModified);
     });
   }
 
@@ -949,6 +1151,7 @@
   }
 
   function handlePaneKeydown(event) {
+    if (paneReplacementOpen) return;
     if (!shortcutPage.hidden) {
       if (!event.isComposing && (event.key === "Escape" || matchesShortcut(event, "showShortcuts"))) {
         event.preventDefault();
@@ -973,7 +1176,7 @@
       return;
     }
     if (event.isComposing) return;
-    if (event.target === activePane.searchInput) {
+    if (event.target === activePane.view.searchInput) {
       if (matchesShortcut(event, "nextPane") || matchesShortcut(event, "previousPane")) {
         event.preventDefault(); moveActivePane(matchesShortcut(event, "nextPane") ? 1 : -1); return;
       }
@@ -1001,14 +1204,14 @@
     for (const [name, offset] of [["nextPane", 1], ["previousPane", -1]]) {
       if (matchesShortcut(event, name)) { event.preventDefault(); moveActivePane(offset); return; }
     }
-    for (let number = 1; number <= MAX_PANES; number++) {
+    for (let number = 1; number <= PANE_SHORTCUT_COUNT; number++) {
       if (matchesShortcut(event, `pane${number}`)) { event.preventDefault(); focusPaneByNumber(number); return; }
     }
-    if (event.target === activePane.input || (!event.target.closest("#workspace") && event.target !== document.body)) return;
+    if (event.target === activePane.view.input || (!event.target.closest("#workspace") && event.target !== document.body)) return;
     for (const [name, action] of [["chooseApplication", "choose"], ["execute", "execute"]]) {
       if (matchesShortcut(event, name)) { event.preventDefault(); menu.hidden = true; fileAction(activePane, action); return; }
     }
-    const onList = event.target === activePane.element || !!event.target.closest(".entry");
+    const onList = event.target === activePane.view.element || !!event.target.closest(".entry");
     if (onList && event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === "f") {
       event.preventDefault(); openIncrementalSearch(activePane); return;
     }
@@ -1035,7 +1238,7 @@
     else if (event.key === "Enter") { event.preventDefault(); activateSelectedEntry(activePane); }
     else if (event.key === "Backspace") {
       event.preventDefault();
-      activePane.element.querySelector(".up").click();
+      activePane.view.element.querySelector(".up").click();
     } else if (event.key === "F5") {
       event.preventDefault();
       requestDirectory(activePane, activePane.path);
@@ -1044,11 +1247,22 @@
 
   function makePane(path, selectInitial = true, load = true) {
     const id = String(nextPaneId++);
+    const pane = { id, path, listing: { entries: [], allEntries: [], truncated: false }, selectedNames: new Set(), selectedIndex: -1,
+      selectionAnchor: -1, selectInitial, showModified: false, history: [], hasLocation: false, directoryRequestId: 0 };
+    panes.set(id, pane);
+    createPaneView(pane);
+    if (load) requestDirectory(pane, pane.path);
+    updateBookmarkButtons();
+    return pane;
+  }
+
+  function createPaneView(pane) {
+    pane.view = {};
+    const { id } = pane;
     const element = document.createElement("section");
     element.className = "pane";
     element.dataset.paneId = id;
-    const pane = { id, element, path, entries: [], allEntries: [], selectedNames: new Set(), selectedIndex: -1,
-      selectionAnchor: -1, selectInitial, showModified: false, history: [], hasLocation: false, directoryRequestId: 0 };
+    pane.view.element = element;
     element.innerHTML = `
       <div class="pane-header"><span class="pane-title">Pane ${id}</span>
         <button class="back" title="前のフォルダへ戻る" aria-label="前のフォルダへ戻る" disabled>←</button>
@@ -1063,23 +1277,26 @@
         </div><div class="status-row"><p class="status">準備中…</p><span class="selected-name"></span>
         <button class="toggle-times" aria-pressed="false" title="更新日時の表示切替 (${keybindings.toggleTimes})">Update times</button>
         </div><div class="entry-list"></div>`;
-    pane.input = element.querySelector(".path");
-    pane.backButton = element.querySelector(".back");
-    pane.backButton.disabled = true;
-    pane.backButton.addEventListener("click", () => {
+    pane.view.input = element.querySelector(".path");
+    pane.view.input.value = pane.hasLocation ? displayPath(pane.path) : "";
+    pane.view.backButton = element.querySelector(".back");
+    pane.view.backButton.disabled = !pane.history.length;
+    pane.view.backButton.addEventListener("click", () => {
       if (pane.history.length && !pane.pendingDirectory) requestDirectory(pane, pane.history[pane.history.length - 1], "back");
     });
-    pane.bookmarkButton = element.querySelector(".bookmark-toggle");
-    pane.bookmarkButton.addEventListener("click", () => {
+    pane.view.bookmarkButton = element.querySelector(".bookmark-toggle");
+    pane.view.bookmarkButton.addEventListener("click", () => {
       const registered = bookmarkPaths.includes(pane.path);
       window.webkit.messageHandlers.bookmarks.postMessage({ action: registered ? "remove" : "add", path: pane.path });
     });
     setupCompletion(pane);
-    pane.status = element.querySelector(".status");
-    pane.selectedName = element.querySelector(".selected-name");
-    pane.timeButton = element.querySelector(".toggle-times");
-    pane.timeButton.addEventListener("click", () => toggleModifiedTimes(pane));
-    pane.list = element.querySelector(".entry-list");
+    pane.view.status = element.querySelector(".status");
+    pane.view.selectedName = element.querySelector(".selected-name");
+    pane.view.timeButton = element.querySelector(".toggle-times");
+    pane.view.timeButton.addEventListener("click", () => toggleModifiedTimes(pane));
+    pane.view.list = element.querySelector(".entry-list");
+    pane.view.timeButton.setAttribute("aria-pressed", String(pane.showModified));
+    pane.view.list.classList.toggle("show-modified", pane.showModified);
     const onScaleWheel = event => {
       if (!event.ctrlKey || !event.deltaY) return;
       event.preventDefault();
@@ -1090,23 +1307,23 @@
       panes.forEach(updateEntryColumnCount);
       saveViewSettings();
     };
-    pane.list.addEventListener("wheel", onScaleWheel, { passive: false });
+    pane.view.list.addEventListener("wheel", onScaleWheel, { passive: false });
     element.querySelector(".status-row").addEventListener("wheel", onScaleWheel, { passive: false });
     setupBlankSelection(pane);
-    pane.searchBox = document.createElement("div");
-    pane.searchBox.className = "incremental-search";
-    pane.searchBox.hidden = true;
-    pane.searchInput = document.createElement("input");
-    pane.searchInput.setAttribute("aria-label", "一覧の名前を検索");
-    pane.searchBox.append(pane.searchInput);
-    element.append(pane.searchBox);
+    pane.view.searchBox = document.createElement("div");
+    pane.view.searchBox.className = "incremental-search";
+    pane.view.searchBox.hidden = true;
+    pane.view.searchInput = document.createElement("input");
+    pane.view.searchInput.setAttribute("aria-label", "一覧の名前を検索");
+    pane.view.searchBox.append(pane.view.searchInput);
+    element.append(pane.view.searchBox);
     pane.searchMatches = [];
-    pane.searchInput.addEventListener("input", event => { if (!event.isComposing) updateIncrementalSearch(pane); });
-    pane.searchInput.addEventListener("compositionend", () => updateIncrementalSearch(pane));
+    pane.view.searchInput.addEventListener("input", event => { if (!event.isComposing) updateIncrementalSearch(pane); });
+    pane.view.searchInput.addEventListener("compositionend", () => updateIncrementalSearch(pane));
     updateEntryColumnCount(pane);
     if (typeof ResizeObserver === "function") {
-      pane.entryResizeObserver = new ResizeObserver(() => updateEntryColumnCount(pane));
-      pane.entryResizeObserver.observe(pane.list);
+      pane.view.entryResizeObserver = new ResizeObserver(() => updateEntryColumnCount(pane));
+      pane.view.entryResizeObserver.observe(pane.view.list);
     }
     element.addEventListener("dragover", event => {
       if (!paneDrag || !panes.has(paneDrag.source.id)) return;
@@ -1119,58 +1336,66 @@
       if (paneDrag.source === pane) return;
       const paths = paneDrag.paths;
       paneDrag = null;
-      pane.status.textContent = "ファイル操作を処理しています…";
-      pane.status.className = "status";
+      pane.view.status.textContent = "ファイル操作を処理しています…";
+      pane.pendingActions = (pane.pendingActions || 0) + 1;
+      pane.view.status.className = "status";
       window.webkit.messageHandlers.fileOperation.postMessage({ paneId: pane.id, action: "drag_copy", path: pane.path, paths });
     });
-    pane.list.addEventListener("contextmenu", event => {
+    pane.view.list.addEventListener("contextmenu", event => {
       const entry = event.target.closest(".entry");
-      const index = entry ? [...pane.list.querySelectorAll(".entry")].indexOf(entry) : -1;
+      const index = entry ? [...pane.view.list.querySelectorAll(".entry")].indexOf(entry) : -1;
       showFileMenu(event, pane, index);
     });
     element.tabIndex = 0;
-    const go = () => { hideCompletion(pane); pane.submittingPath = pane.input.value; requestDirectory(pane, pane.input.value.trim()); };
+    const go = () => { hideCompletion(pane); pane.submittingPath = pane.view.input.value; requestDirectory(pane, pane.view.input.value.trim()); };
     element.querySelector(".split-horizontal").addEventListener("click", () => addPane("horizontal", pane));
     element.querySelector(".split-vertical").addEventListener("click", () => addPane("vertical", pane));
     element.querySelector(".minimize-pane").addEventListener("click", () => minimizePane(pane));
     element.querySelector(".maximize-pane").addEventListener("click", () => toggleMaximized(pane));
     element.querySelector(".close-pane").addEventListener("click", () => closePane(pane));
-    pane.input.addEventListener("pointerdown", event => {
-      if (event.button !== 0 || document.activeElement === pane.input) return;
+    pane.view.input.addEventListener("pointerdown", event => {
+      if (event.button !== 0 || document.activeElement === pane.view.input) return;
       event.preventDefault();
-      pane.input.focus();
-      pane.input.setSelectionRange(0, pane.input.value.length);
+      pane.view.input.focus();
+      pane.view.input.setSelectionRange(0, pane.view.input.value.length);
     });
-    pane.input.addEventListener("keydown", event => { if (event.key === "Enter" && !event.isComposing) go(); });
+    pane.view.input.addEventListener("keydown", event => { if (event.key === "Enter" && !event.isComposing) go(); });
+    pane.view.input.addEventListener("compositionstart", () => { pane.composingPath = true; });
+    pane.view.input.addEventListener("compositionend", () => { pane.composingPath = false; });
     element.querySelector(".up").addEventListener("click", () => {
-      const path = pane.path || pane.input.value;
+      const path = pane.path || pane.view.input.value;
       requestDirectory(pane, `${path.replace(/\/$/, "")}/..`);
     });
     element.addEventListener("pointerdown", event => {
       setActivePane(pane);
-      if (!pane.searchBox.contains(event.target)) closeIncrementalSearch(pane);
-      if (!event.target.closest(".path") && !pane.searchBox.contains(event.target)) focusPane(pane);
+      if (!pane.view.searchBox.contains(event.target)) closeIncrementalSearch(pane);
+      if (!event.target.closest(".path") && !pane.view.searchBox.contains(event.target)) focusPane(pane);
     });
     element.addEventListener("focusin", () => setActivePane(pane));
-    panes.set(pane.id, pane);
-    if (load) requestDirectory(pane, pane.path);
-    updateBookmarkButtons();
-    return pane;
+  }
+
+  function destroyPaneView(pane) {
+    pane.view.entryResizeObserver?.disconnect();
+    hideCompletion(pane);
+    pane.completionGeneration = pane.view.completion.id;
+    pane.view.completion.list.remove();
+    pane.view.element.remove();
+    pane.view = null;
   }
 
   function renderEntries(pane, selectedNames = pane.selectedNames, selectFirst = false) {
-    const cursorName = pane.entries[pane.selectedIndex]?.name;
-    pane.entries = pane.allEntries.filter(entry => showHiddenEntries || !entry.name.startsWith("."));
-    const available = new Set(pane.entries.map(entry => entry.name));
+    const cursorName = pane.listing.entries[pane.selectedIndex]?.name;
+    pane.listing.entries = pane.listing.allEntries.filter(entry => showHiddenEntries || !entry.name.startsWith("."));
+    const available = new Set(pane.listing.entries.map(entry => entry.name));
     pane.selectedNames = new Set([...selectedNames].filter(name => available.has(name)));
-    pane.selectedIndex = pane.entries.findIndex(entry => entry.name === cursorName);
-    if (pane.selectedIndex < 0) pane.selectedIndex = pane.entries.findIndex(entry => pane.selectedNames.has(entry.name));
-    if (!pane.selectedNames.size && selectFirst && pane.entries.length) {
-      pane.selectedNames.add(pane.entries[0].name);
+    pane.selectedIndex = pane.listing.entries.findIndex(entry => entry.name === cursorName);
+    if (pane.selectedIndex < 0) pane.selectedIndex = pane.listing.entries.findIndex(entry => pane.selectedNames.has(entry.name));
+    if (!pane.selectedNames.size && selectFirst && pane.listing.entries.length) {
+      pane.selectedNames.add(pane.listing.entries[0].name);
       pane.selectedIndex = 0;
     }
     pane.selectionAnchor = pane.selectedIndex;
-    pane.list.replaceChildren(...pane.entries.map((entry, index) => {
+    pane.view.list.replaceChildren(...pane.listing.entries.map((entry, index) => {
       const button = document.createElement("button");
       button.className = "entry";
       const iconType = entry.directory ? "folder" : (FILE_ICON_TYPES.has(entry.icon) ? entry.icon : "unknown");
@@ -1194,29 +1419,35 @@
       return button;
     }));
     updateSelection(pane, false);
-    if (!pane.searchBox.hidden) updateIncrementalSearch(pane);
+    if (!pane.view.searchBox.hidden) updateIncrementalSearch(pane);
   }
 
   window.dirGroup = {
+    receiveErrorLog(response) {
+      errorLogState = response;
+      renderErrorLog();
+    },
     receiveDirectories(responses) {
       responses.forEach(response => window.dirGroup.receiveDirectory(response));
     },
     receiveDirectory(response) {
       const pane = panes.get(response.paneId);
       if (!pane) return;
+      if (!pane.view) return;
       if (response.requestId !== undefined && response.requestId !== pane.directoryRequestId) return;
       const pending = pane.pendingDirectory;
       pane.pendingDirectory = null;
-      pane.backButton.disabled = !pane.history.length;
+      pane.view.backButton.disabled = !pane.history.length;
       const measuring = pendingInitialListings?.has(response.paneId);
       const renderStarted = measuring ? performance.now() : 0;
       if (measuring) reportStartup("list-receive", { paneId: response.paneId, readyState: document.readyState });
-      const preserveInput = document.activeElement === pane.input &&
-        (pane.submittingPath === undefined || pane.input.value !== pane.submittingPath);
+      const preserveInput = document.activeElement === pane.view.input &&
+        (pane.submittingPath === undefined || pane.view.input.value !== pane.submittingPath);
       pane.submittingPath = undefined;
       if (response.error) {
-        pane.status.textContent = response.error;
-        pane.status.className = "status error";
+        recordError("directory", pending?.path || pane.path, response.error);
+        pane.view.status.textContent = response.error;
+        pane.view.status.className = "status error";
         if (pane === activePane && !preserveInput) focusPane(pane);
         if (measuring) reportStartup("list-render", { paneId: response.paneId, count: 0, duration: performance.now() - renderStarted });
         markInitialListingRendered(response.paneId);
@@ -1230,10 +1461,10 @@
       pane.path = response.path;
       renderPaneBar();
       pane.hasLocation = true;
-      pane.backButton.disabled = !pane.history.length;
+      pane.view.backButton.disabled = !pane.history.length;
       updateBookmarkButtons();
-      pane.allEntries = response.entries;
-      pane.truncated = response.truncated;
+      pane.listing.allEntries = response.entries;
+      pane.listing.truncated = response.truncated;
       let selectedNames = pathChanged ? new Set() : pane.selectedNames;
       if (pane.pendingSelection) {
         if (response.path === pane.pendingSelection.directory) {
@@ -1242,35 +1473,40 @@
         pane.pendingSelection = null;
       }
       renderEntries(pane, selectedNames, !selectedNames.size && pane.selectInitial);
+      if (pending?.historyAction === "restore" && pane.savedScroll) {
+        restorePaneScroll(pane);
+      }
       pane.selectInitial = true;
-      if (!preserveInput) pane.input.value = displayPath(response.path);
-      pane.status.textContent = defaultStatus(pane);
-      pane.status.className = "status";
+      if (!preserveInput) pane.view.input.value = displayPath(response.path);
+      pane.view.status.textContent = defaultStatus(pane);
+      pane.view.status.className = "status";
       if (pane.operationNotice) {
-        pane.status.textContent = pane.operationNotice.text;
-        pane.status.className = pane.operationNotice.error ? "status error" : "status";
+        pane.view.status.textContent = pane.operationNotice.text;
+        pane.view.status.className = pane.operationNotice.error ? "status error" : "status";
         pane.operationNotice = null;
       }
       if (pane === activePane && !preserveInput) focusPane(pane);
-      if (measuring) reportStartup("list-render", { paneId: response.paneId, count: pane.entries.length, duration: performance.now() - renderStarted });
+      if (measuring) reportStartup("list-render", { paneId: response.paneId, count: pane.listing.entries.length, duration: performance.now() - renderStarted });
       markInitialListingRendered(response.paneId);
     },
     receiveKeybindingsReset(response) {
       if (response.error) { window.alert(response.error); return; }
-      const statusIsDefault = new Map([...panes.values()].map(pane => [pane, pane.status.textContent === defaultStatus(pane)]));
+      const statusIsDefault = new Map([...panes.values()].filter(pane => pane.view).map(pane => [pane, pane.view.status.textContent === defaultStatus(pane)]));
       keybindings = response.bindings;
       updateShortcutLabels(statusIsDefault);
     },
     receiveBookmarks(response) {
+      const errorTarget = response.requestedPath || panes.get(response.paneId)?.pendingDirectory?.path || panes.get(response.paneId)?.path || "";
       if (response.action === "open" && !response.newPane && response.requestId !== undefined) {
         const pane = panes.get(response.paneId);
         if (!pane || response.requestId !== pane.directoryRequestId) return;
         if (response.error) {
           pane.pendingDirectory = null;
-          pane.backButton.disabled = !pane.history.length;
+          pane.view.backButton.disabled = !pane.history.length;
         }
       }
       if (response.error) {
+        recordError("bookmark", errorTarget, response.error);
         bookmarkError = response.error;
         renderBookmarks();
         bookmarkPopup.hidden = false;
@@ -1295,10 +1531,10 @@
     },
     receivePathCompletion(response) {
       const pane = panes.get(response.paneId);
-      if (!pane) return;
-      const state = pane.completion;
-      if (response.requestId !== state.id || document.activeElement !== pane.input ||
-          pane.input.value !== state.value || pane.input.selectionStart !== state.cursor || pane.input.selectionEnd !== state.cursor) return;
+      if (!pane?.view) return;
+      const state = pane.view.completion;
+      if (response.requestId !== state.id || document.activeElement !== pane.view.input ||
+          pane.view.input.value !== state.value || pane.view.input.selectionStart !== state.cursor || pane.view.input.selectionEnd !== state.cursor) return;
       state.result = response;
       if (state.wantTab) {
         state.wantTab = false;
@@ -1308,39 +1544,49 @@
     },
     receiveOpenResult(response) {
       const pane = panes.get(response.paneId);
-      if (!pane) return;
+      if (!pane) {
+        if (response.error) recordError("open", response.requestedPath || "", response.error);
+        return;
+      }
+      pane.pendingActions = Math.max(0, (pane.pendingActions || 0) - 1);
+      if (!pane.view) return;
       if (response.error) {
-        pane.status.textContent = response.error;
-        pane.status.className = "status error";
+        recordError("open", response.requestedPath || pane.path, response.error);
+        pane.view.status.textContent = response.error;
+        pane.view.status.className = "status error";
         if (pane === activePane) focusPane(pane);
         return;
       }
-      pane.status.textContent = response.cancelled ? "操作をキャンセルしました。" : `${response.message}: ${displayPath(response.path)}`;
-      pane.status.className = "status";
+      pane.view.status.textContent = response.cancelled ? "操作をキャンセルしました。" : `${response.message}: ${displayPath(response.path)}`;
+      pane.view.status.className = "status";
       if (pane === activePane) focusPane(pane);
     },
     receiveFileOperation(response) {
       const pane = panes.get(response.paneId);
+      if (response.error) recordError("file_operation", pane?.path || "", response.errorDetails ? `${response.error}\n${response.errorDetails}` : response.error);
+      if (pane) pane.pendingActions = Math.max(0, (pane.pendingActions || 0) - 1);
       if (pane && response.selectedNames && pane.path === response.selectedDirectory) {
         pane.pendingSelection = { names: response.selectedNames, directory: response.selectedDirectory };
       }
       if (pane && response.refresh) pane.operationNotice = { text: response.error || response.message, error: !!response.error };
       if (response.refresh) panes.forEach(item => requestDirectory(item, item.path));
-      if (!pane) return;
-      pane.status.textContent = response.error || response.message;
-      pane.status.className = response.error ? "status error" : "status";
-      if (pane === activePane && document.activeElement !== pane.input) focusPane(pane);
+      if (!pane?.view) return;
+      pane.view.status.textContent = response.error || response.message;
+      pane.view.status.className = response.error ? "status error" : "status";
+      if (pane === activePane && document.activeElement !== pane.view.input) focusPane(pane);
     }
   };
 
   const initial = defaultPaths.slice(0, startupPaneCount).map(path => makePane(path));
-  if (startupPaneCount === 1) layout = { pane: initial[0] };
-  else if (startupPaneCount === 2) layout = splitNode({ pane: initial[0] }, { pane: initial[1] }, "horizontal");
-  else if (startupPaneCount === 3) layout = splitNode({ pane: initial[0] }, splitNode({ pane: initial[1] }, { pane: initial[2] }, "vertical"), "horizontal");
-  else layout = splitNode(splitNode({ pane: initial[0] }, { pane: initial[1] }, "vertical"),
-                          splitNode({ pane: initial[2] }, { pane: initial[3] }, "vertical"), "horizontal");
+  if (startupPaneCount === 1) layout = paneNode(initial[0]);
+  else if (startupPaneCount === 2) layout = splitNode(paneNode(initial[0]), paneNode(initial[1]), "horizontal");
+  else if (startupPaneCount === 3) layout = splitNode(paneNode(initial[0]), splitNode(paneNode(initial[1]), paneNode(initial[2]), "vertical"), "horizontal");
+  else layout = splitNode(splitNode(paneNode(initial[0]), paneNode(initial[1]), "vertical"),
+                          splitNode(paneNode(initial[2]), paneNode(initial[3]), "vertical"), "horizontal");
   renderLayout();
-  focusPane(initial[0]);
+  renderErrorLog();
+  applyVisiblePaneLimit();
+  focusPane(visiblePanes()[0]);
   updateShortcutLabels();
   if (window.dpaneKeybindingsError) setTimeout(() => window.alert(window.dpaneKeybindingsError), 0);
   reportStartup("initial-layout");
@@ -1361,6 +1607,14 @@
     if (!bookmarkPopup.contains(event.target) && !bookmarkButton.contains(event.target) && !bookmarkContext.contains(event.target)) closeBookmarks();
     if (!settingsMenu.contains(event.target)) settingsMenu.open = false;
     if (!helpMenu.contains(event.target)) helpMenu.open = false;
+    if (!minimizedList.contains(event.target) && !minimizedButton.contains(event.target)) closeMinimizedList();
+  });
+  minimizedButton.addEventListener("click", () => {
+    if (minimizedList.hidden) openMinimizedList(); else closeMinimizedList();
+  });
+  errorLogButton.addEventListener("click", () => {
+    errorLogPanel.hidden = !errorLogPanel.hidden;
+    errorLogButton.setAttribute("aria-expanded", String(!errorLogPanel.hidden));
   });
   document.addEventListener("keydown", event => { if (event.key === "Escape") closeBookmarks(); });
   viewMenu.addEventListener("toggle", () => {
@@ -1387,20 +1641,33 @@
     saveViewSettings();
   });
   startupPaneCountInput.addEventListener("change", saveViewSettings);
+  showAllErrorsInput.addEventListener("change", renderErrorLog);
+  maxVisiblePanesInput.addEventListener("change", () => {
+    const value = maxVisiblePanesInput.value.trim();
+    const number = Number(value);
+    if (!value || !Number.isInteger(number) || number < 0 || number > 999) {
+      maxVisiblePanesInput.value = String(maxVisiblePanes);
+      return;
+    }
+    maxVisiblePanes = number;
+    applyVisiblePaneLimit();
+    saveViewSettings();
+  });
   hiddenEntriesInput.addEventListener("change", () => {
     showHiddenEntries = hiddenEntriesInput.checked;
     panes.forEach(pane => {
+      if (!pane.view) return;
       renderEntries(pane, pane.selectedNames);
-      pane.status.textContent = defaultStatus(pane);
-      pane.status.className = "status";
+      pane.view.status.textContent = defaultStatus(pane);
+      pane.view.status.className = "status";
     });
     saveViewSettings();
   });
   shortcutHintsInput.addEventListener("change", () => {
-    const statusIsDefault = new Map([...panes.values()].map(pane => [pane, pane.status.textContent === defaultStatus(pane)]));
+    const statusIsDefault = new Map([...panes.values()].filter(pane => pane.view).map(pane => [pane, pane.view.status.textContent === defaultStatus(pane)]));
     showShortcutHints = shortcutHintsInput.checked;
     panes.forEach(pane => {
-      if (statusIsDefault.get(pane)) pane.status.textContent = defaultStatus(pane);
+      if (pane.view && statusIsDefault.get(pane)) pane.view.status.textContent = defaultStatus(pane);
     });
     saveViewSettings();
   });

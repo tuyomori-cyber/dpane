@@ -23,10 +23,13 @@
             <option value="3" selected>3</option>
             <option value="4">4</option>
           </select>
+          <label for="max-visible-panes">同時表示の上限（0で上限なし）</label>
+          <input id="max-visible-panes" type="number" min="0" max="999" step="1" value="8">
           <label for="ui-scale">ペイン一覧以外のスケール <output id="ui-scale-value" for="ui-scale">100%</output></label>
           <input id="ui-scale" type="range" min="70" max="150" step="10" value="100">
           <label class="view-check"><input id="show-hidden-entries" type="checkbox" checked> 隠しファイル・フォルダを表示</label>
           <label class="view-check"><input id="show-shortcut-hints" type="checkbox" checked> ショートカット案内を表示</label>
+          <label class="view-check"><input id="show-all-errors" type="checkbox"> エラー履歴を全件表示</label>
         </div>
       </details>
       <details class="settings-menu">
@@ -39,7 +42,17 @@
       </details>
     </nav>
   </header>
-  <nav id="pane-bar" aria-label="開いているフォルダ"></nav>
+  <div class="pane-bar-row">
+    <nav id="pane-bar" aria-label="開いているフォルダ"></nav>
+    <div class="minimized-container">
+      <button id="minimized-button" type="button" aria-expanded="false">最小化したペイン</button>
+      <div id="minimized-list" class="minimized-list" hidden></div>
+    </div>
+    <div class="error-log-container">
+      <button id="error-log-button" type="button" aria-expanded="false">エラー 0</button>
+      <section id="error-log-panel" class="error-log-panel" aria-label="エラー履歴" hidden></section>
+    </div>
+  </div>
   <main id="workspace" aria-label="ファイルペイン"></main>
   <section id="shortcut-page" class="help-page" role="dialog" aria-modal="true" aria-labelledby="shortcut-page-title" hidden>
     <div class="help-page-content">
