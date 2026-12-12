@@ -17,6 +17,8 @@ class FileActionTests(unittest.TestCase):
         self.path = Path(self.temp.name) / "test program"
         self.path.write_text("test")
         self.path.chmod(0o755)
+        self.dialog_owner = Mock()
+        self.dialog_owner.run_modal_dialog.side_effect = lambda dialog: dialog.run()
 
     def test_resolve_rejects_invalid_targets(self):
         for value in (None, "relative", self.temp.name, str(self.path / "missing")):
@@ -59,7 +61,7 @@ class FileActionTests(unittest.TestCase):
             return app.Gtk.ResponseType.OK
         dialog.run.side_effect = change
         with patch.object(app.Gtk, "MessageDialog", return_value=dialog), patch.object(app.subprocess, "Popen") as popen:
-            result = app.DirGroupWindow.execute_file(object(), str(self.path), auto=True)
+            result = app.DirGroupWindow.execute_file(self.dialog_owner, str(self.path), auto=True)
         self.assertIn("error", result)
         popen.assert_not_called()
 
@@ -67,7 +69,7 @@ class FileActionTests(unittest.TestCase):
         dialog = Mock()
         dialog.run.return_value = app.Gtk.ResponseType.CANCEL
         with patch.object(app.Gtk, "MessageDialog", return_value=dialog), patch.object(app.subprocess, "Popen") as popen:
-            result = app.DirGroupWindow.execute_file(object(), str(self.path))
+            result = app.DirGroupWindow.execute_file(self.dialog_owner, str(self.path))
         self.assertTrue(result["cancelled"])
         popen.assert_not_called()
         dialog.destroy.assert_called_once()
@@ -76,7 +78,7 @@ class FileActionTests(unittest.TestCase):
         dialog = Mock()
         dialog.run.return_value = app.Gtk.ResponseType.OK
         with patch.object(app.Gtk, "MessageDialog", return_value=dialog), patch.object(app.subprocess, "Popen") as popen:
-            result = app.DirGroupWindow.execute_file(object(), str(self.path))
+            result = app.DirGroupWindow.execute_file(self.dialog_owner, str(self.path))
         self.assertEqual(result["path"], str(self.path))
         args, kwargs = popen.call_args
         self.assertEqual(args, ([str(self.path)],))
@@ -90,7 +92,7 @@ class FileActionTests(unittest.TestCase):
             return app.Gtk.ResponseType.OK
         dialog.run.side_effect = revoke
         with patch.object(app.Gtk, "MessageDialog", return_value=dialog), patch.object(app.subprocess, "Popen") as popen:
-            result = app.DirGroupWindow.execute_file(object(), str(self.path))
+            result = app.DirGroupWindow.execute_file(self.dialog_owner, str(self.path))
         self.assertIn("error", result)
         popen.assert_not_called()
 
@@ -98,7 +100,7 @@ class FileActionTests(unittest.TestCase):
         dialog = Mock()
         dialog.run.return_value = app.Gtk.ResponseType.OK
         with patch.object(app.Gtk, "MessageDialog", return_value=dialog), patch.object(app.subprocess, "Popen", side_effect=OSError("failed")):
-            result = app.DirGroupWindow.execute_file(object(), str(self.path))
+            result = app.DirGroupWindow.execute_file(self.dialog_owner, str(self.path))
         self.assertIn("failed", result["error"])
 
     def test_missing_default_uses_chooser(self):
@@ -123,11 +125,11 @@ class FileActionTests(unittest.TestCase):
         file = app.Gio.File.new_for_path(str(self.path))
         with patch.object(app.Gtk, "Dialog", return_value=dialog), patch.object(app.Gtk, "Label", return_value=Mock()), patch.object(app.Gtk.AppChooserWidget, "new", return_value=chooser):
             dialog.run.return_value = app.Gtk.ResponseType.CANCEL
-            result = app.DirGroupWindow.choose_app(object(), file, self.path, "text/plain")
+            result = app.DirGroupWindow.choose_app(self.dialog_owner, file, self.path, "text/plain")
             self.assertTrue(result["cancelled"])
             selected.launch.assert_not_called()
             dialog.run.return_value = app.Gtk.ResponseType.OK
-            result = app.DirGroupWindow.choose_app(object(), file, self.path, "text/plain")
+            result = app.DirGroupWindow.choose_app(self.dialog_owner, file, self.path, "text/plain")
         self.assertEqual(result["path"], str(self.path))
         selected.launch.assert_called_once()
         selected.set_as_default_for_type.assert_not_called()
@@ -138,7 +140,7 @@ class FileActionTests(unittest.TestCase):
         dialog.run.return_value = app.Gtk.ResponseType.OK
         chooser.get_app_info.return_value = None
         with patch.object(app.Gtk, "Dialog", return_value=dialog), patch.object(app.Gtk, "Label", return_value=Mock()), patch.object(app.Gtk.AppChooserWidget, "new", return_value=chooser):
-            result = app.DirGroupWindow.choose_app(object(), app.Gio.File.new_for_path(str(self.path)), self.path, "text/plain")
+            result = app.DirGroupWindow.choose_app(self.dialog_owner, app.Gio.File.new_for_path(str(self.path)), self.path, "text/plain")
         self.assertIn("アプリ", result["error"])
 
     def test_explicit_default_change_does_not_launch_and_cancel_preserves_default(self):
@@ -149,10 +151,10 @@ class FileActionTests(unittest.TestCase):
         content_type = file.query_info("standard::content-type", app.Gio.FileQueryInfoFlags.NONE, None).get_content_type()
         with patch.object(app.Gtk, "Dialog", return_value=dialog), patch.object(app.Gtk, "Label", return_value=Mock()), patch.object(app.Gtk.AppChooserWidget, "new", return_value=chooser):
             dialog.run.return_value = app.Gtk.ResponseType.CANCEL
-            self.assertTrue(app.DirGroupWindow.choose_app(object(), file, self.path, content_type, set_default=True)["cancelled"])
+            self.assertTrue(app.DirGroupWindow.choose_app(self.dialog_owner, file, self.path, content_type, set_default=True)["cancelled"])
             selected.set_as_default_for_type.assert_not_called()
             dialog.run.return_value = app.Gtk.ResponseType.OK
-            result = app.DirGroupWindow.choose_app(object(), file, self.path, content_type, set_default=True)
+            result = app.DirGroupWindow.choose_app(self.dialog_owner, file, self.path, content_type, set_default=True)
         self.assertIn("既定アプリを変更", result["message"])
         selected.set_as_default_for_type.assert_called_once_with(content_type)
         selected.launch.assert_not_called()
@@ -163,7 +165,7 @@ class FileActionTests(unittest.TestCase):
         dialog.run.return_value = app.Gtk.ResponseType.OK
         file = app.Gio.File.new_for_path(str(self.path))
         with patch.object(app.Gtk, "Dialog", return_value=dialog), patch.object(app.Gtk, "Label", return_value=Mock()), patch.object(app.Gtk.AppChooserWidget, "new", return_value=chooser):
-            result = app.DirGroupWindow.choose_app(object(), file, self.path, "test/unmatched", set_default=True)
+            result = app.DirGroupWindow.choose_app(self.dialog_owner, file, self.path, "test/unmatched", set_default=True)
         self.assertIn("変更", result["error"])
         selected.set_as_default_for_type.assert_not_called()
 
@@ -253,6 +255,7 @@ class FileActionTests(unittest.TestCase):
                 source = Path(self.temp.name) / ("cut" if cut else "copy")
                 source.write_text("content")
                 window, dialog, entry, request = Mock(), Mock(), Mock(), Mock()
+                window.run_modal_dialog.side_effect = lambda current: current.run()
                 window.file_operation_busy = False
                 expected = app.file_operations.identity(source)
                 window.file_clipboard = ([(source, expected)], cut)
@@ -273,6 +276,7 @@ class FileActionTests(unittest.TestCase):
         source.write_text("source")
         target.write_text("target")
         window, dialog, request = Mock(), Mock(), Mock()
+        window.run_modal_dialog.side_effect = lambda current: current.run()
         window.file_operation_busy = False
         window.file_clipboard = ([(source, app.file_operations.identity(source))], True)
         request.get_js_value.return_value.to_json.return_value = json.dumps({"paneId": "1", "action": "paste", "path": str(target.parent)})
@@ -290,6 +294,7 @@ class FileActionTests(unittest.TestCase):
         source.mkdir(parents=True)
         target.mkdir(parents=True)
         window, dialog, request = Mock(), Mock(), Mock()
+        window.run_modal_dialog.side_effect = lambda current: current.run()
         window.file_operation_busy = False
         window.file_clipboard = ([(source, app.file_operations.identity(source))], False)
         request.get_js_value.return_value.to_json.return_value = json.dumps({"paneId": "1", "action": "paste", "path": str(target.parent)})

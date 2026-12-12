@@ -89,6 +89,8 @@
   document.body.style.setProperty("--pane-scale", String(paneScale / 100));
   let showShortcutHints = shortcutHintsInput.checked;
   const startupPaneCount = Number(startupPaneCountInput.value);
+  const initialPaths = Array.isArray(window.dpaneInitialPaths) ? window.dpaneInitialPaths : null;
+  const initialPaneCount = initialPaths === null ? startupPaneCount : initialPaths.length;
   let maxVisiblePanes = Number(maxVisiblePanesInput.value || 0);
   let nextPaneId = 1;
   let layout;
@@ -102,7 +104,35 @@
   let errorLogState = window.dpaneInitialErrorLog || { records: [], unconfirmed: 0, discarded: 0, saveError: null };
   let paneDrag = null;
   let paneReplacementOpen = false;
-  const initialPaneIds = new Set(Array.from({ length: startupPaneCount }, (_value, index) => String(index + 1)));
+  let externalAcceptedSequence = 0;
+  let externalDisplayBarrier = 0;
+  let externalCandidate = null;
+
+  function cancelExternalDisplay() {
+    externalDisplayBarrier = externalAcceptedSequence;
+    externalCandidate = null;
+  }
+
+  function externalDisplayBlocked() {
+    return paneReplacementOpen || [...panes.values()].some(pane => pane.view &&
+      (pane.composingPath || (pane.hasLocation && pane.view.input.value !== displayPath(pane.path))));
+  }
+
+  function showExternalCandidate() {
+    if (!externalCandidate || externalDisplayBlocked()) return;
+    const { sequence, pane } = externalCandidate;
+    if (!panes.has(pane.id) || sequence <= externalDisplayBarrier) {
+      externalCandidate = null;
+      return;
+    }
+    externalDisplayBarrier = sequence;
+    externalCandidate = null;
+    if (!layout) layout = paneNode(pane);
+    maximizedPaneId = pane.id;
+    renderLayout();
+    focusPane(pane);
+  }
+  const initialPaneIds = new Set(Array.from({ length: initialPaneCount }, (_value, index) => String(index + 1)));
   const pendingInitialListings = window.dpaneStartupTiming ? new Set(initialPaneIds) : null;
   const initialReplyRequests = window.dpaneStartupReply ? new Set(initialPaneIds) : null;
 
@@ -531,6 +561,7 @@
         pane.barButton = document.createElement("button");
         pane.barButton.type = "button";
         pane.barButton.addEventListener("click", () => {
+          cancelExternalDisplay();
           if (pane.id === maximizedPaneId && isMinimized(pane)) {
             clearMaximized();
             if (activePane) focusPane(activePane);
@@ -576,7 +607,7 @@
       button.type = "button";
       button.textContent = pane.path.split("/").filter(Boolean).pop() || "/";
       button.title = pane.path;
-      button.addEventListener("click", () => { closeMinimizedList(); restorePane(pane); });
+      button.addEventListener("click", () => { cancelExternalDisplay(); closeMinimizedList(); restorePane(pane); });
       minimizedList.append(button);
     });
     minimizedList.hidden = false;
@@ -694,7 +725,7 @@
     const message = document.createElement("p");
     message.textContent = "表示中のペインと入れ替えるか、最大化してください。";
     panel.append(message);
-    const dismiss = () => { dialog.remove(); paneReplacementOpen = false; };
+    const dismiss = () => { dialog.remove(); paneReplacementOpen = false; setTimeout(showExternalCandidate, 0); };
     const close = () => { dismiss(); pane.barButton?.focus(); };
     visiblePanes().forEach((target, index) => {
       const button = document.createElement("button");
@@ -877,6 +908,8 @@
       window.webkit.messageHandlers.closeWindow.postMessage({});
       return;
     }
+    finishExternalRequest(closing);
+    if (externalCandidate?.pane === closing) cancelExternalDisplay();
     const wasVisible = visiblePanes().includes(closing);
     clearMaximized();
     const sibling = wasVisible ? siblingOf(layout, closing) : null;
@@ -892,6 +925,7 @@
   }
 
   function moveActivePane(offset) {
+    cancelExternalDisplay();
     const visible = visiblePanes();
     if (!visible.length) return;
     const currentIndex = Math.max(0, visible.indexOf(activePane));
@@ -904,6 +938,7 @@
   }
 
   function focusPaneByNumber(number) {
+    cancelExternalDisplay();
     clearMaximized();
     const pane = visiblePanes()[number - 1];
     if (pane) focusPane(pane);
@@ -1195,7 +1230,7 @@
     if (matchesShortcut(event, "showShortcuts")) {
       event.preventDefault(); openShortcuts(); return;
     }
-    for (const [name, action] of [["splitRight", () => addPane("horizontal")], ["splitDown", () => addPane("vertical")], ["closePane", () => closePane()]]) {
+    for (const [name, action] of [["splitRight", () => { cancelExternalDisplay(); addPane("horizontal"); }], ["splitDown", () => { cancelExternalDisplay(); addPane("vertical"); }], ["closePane", () => closePane()]]) {
       if (matchesShortcut(event, name)) { event.preventDefault(); action(); return; }
     }
     if (matchesShortcut(event, "toggleTimes") && (event.target === document.body || event.target.closest("#workspace"))) {
@@ -1348,10 +1383,10 @@
     });
     element.tabIndex = 0;
     const go = () => { hideCompletion(pane); pane.submittingPath = pane.view.input.value; requestDirectory(pane, pane.view.input.value.trim()); };
-    element.querySelector(".split-horizontal").addEventListener("click", () => addPane("horizontal", pane));
-    element.querySelector(".split-vertical").addEventListener("click", () => addPane("vertical", pane));
-    element.querySelector(".minimize-pane").addEventListener("click", () => minimizePane(pane));
-    element.querySelector(".maximize-pane").addEventListener("click", () => toggleMaximized(pane));
+    element.querySelector(".split-horizontal").addEventListener("click", () => { cancelExternalDisplay(); addPane("horizontal", pane); });
+    element.querySelector(".split-vertical").addEventListener("click", () => { cancelExternalDisplay(); addPane("vertical", pane); });
+    element.querySelector(".minimize-pane").addEventListener("click", () => { cancelExternalDisplay(); minimizePane(pane); });
+    element.querySelector(".maximize-pane").addEventListener("click", () => { cancelExternalDisplay(); toggleMaximized(pane); });
     element.querySelector(".close-pane").addEventListener("click", () => closePane(pane));
     pane.view.input.addEventListener("pointerdown", event => {
       if (event.button !== 0 || document.activeElement === pane.view.input) return;
@@ -1361,12 +1396,14 @@
     });
     pane.view.input.addEventListener("keydown", event => { if (event.key === "Enter" && !event.isComposing) go(); });
     pane.view.input.addEventListener("compositionstart", () => { pane.composingPath = true; });
-    pane.view.input.addEventListener("compositionend", () => { pane.composingPath = false; });
+    pane.view.input.addEventListener("compositionend", () => { pane.composingPath = false; setTimeout(showExternalCandidate, 0); });
+    pane.view.input.addEventListener("input", () => setTimeout(showExternalCandidate, 0));
     element.querySelector(".up").addEventListener("click", () => {
       const path = pane.path || pane.view.input.value;
       requestDirectory(pane, `${path.replace(/\/$/, "")}/..`);
     });
     element.addEventListener("pointerdown", event => {
+      if (pane !== activePane) cancelExternalDisplay();
       setActivePane(pane);
       if (!pane.view.searchBox.contains(event.target)) closeIncrementalSearch(pane);
       if (!event.target.closest(".path") && !pane.view.searchBox.contains(event.target)) focusPane(pane);
@@ -1422,7 +1459,50 @@
     if (!pane.view.searchBox.hidden) updateIncrementalSearch(pane);
   }
 
+  function finishExternalRequest(pane) {
+    if (!Number.isSafeInteger(pane.externalSequence)) return;
+    window.webkit.messageHandlers.externalRequestComplete.postMessage({ sequence: pane.externalSequence });
+    delete pane.externalSequence;
+  }
+
   window.dirGroup = {
+    externalAccepted(sequence) {
+      if (Number.isSafeInteger(sequence)) externalAcceptedSequence = Math.max(externalAcceptedSequence, sequence);
+    },
+    openExternalRequest(request) {
+      if (!request || !Number.isSafeInteger(request.sequence) || typeof request.path !== "string" || !request.listing) return;
+      if (request.listing.error) {
+        recordError("external", request.path, request.listing.error);
+        window.webkit.messageHandlers.externalRequestComplete.postMessage({ sequence: request.sequence });
+        return;
+      }
+      const pane = makePane(request.path, false, false);
+      pane.externalSequence = request.sequence;
+      window.dirGroup.receiveDirectory({ ...request.listing, paneId: pane.id });
+      renderLayout();
+      if (request.sequence > externalDisplayBarrier && (!externalCandidate || request.sequence > externalCandidate.sequence)) {
+        externalCandidate = { sequence: request.sequence, pane };
+        showExternalCandidate();
+      }
+    },
+    openExternalPaths(paths) {
+      if (!Array.isArray(paths)) return;
+      let newest = null;
+      paths.forEach(path => {
+        if (typeof path !== "string") return;
+        if (!layout) newest = addPane("horizontal", null, path);
+        else if (!maxVisiblePanes || visiblePanes().length < maxVisiblePanes) newest = addPane("horizontal", activePane, path);
+        else {
+          newest = makePane(path);
+          renderLayout();
+        }
+      });
+      if (newest) {
+        maximizedPaneId = newest.id;
+        renderLayout();
+        focusPane(newest);
+      }
+    },
     receiveErrorLog(response) {
       errorLogState = response;
       renderErrorLog();
@@ -1435,6 +1515,7 @@
       if (!pane) return;
       if (!pane.view) return;
       if (response.requestId !== undefined && response.requestId !== pane.directoryRequestId) return;
+      finishExternalRequest(pane);
       const pending = pane.pendingDirectory;
       pane.pendingDirectory = null;
       pane.view.backButton.disabled = !pane.history.length;
@@ -1488,6 +1569,7 @@
       if (pane === activePane && !preserveInput) focusPane(pane);
       if (measuring) reportStartup("list-render", { paneId: response.paneId, count: pane.listing.entries.length, duration: performance.now() - renderStarted });
       markInitialListingRendered(response.paneId);
+      showExternalCandidate();
     },
     receiveKeybindingsReset(response) {
       if (response.error) { window.alert(response.error); return; }
@@ -1577,16 +1659,19 @@
     }
   };
 
-  const initial = defaultPaths.slice(0, startupPaneCount).map(path => makePane(path));
-  if (startupPaneCount === 1) layout = paneNode(initial[0]);
-  else if (startupPaneCount === 2) layout = splitNode(paneNode(initial[0]), paneNode(initial[1]), "horizontal");
-  else if (startupPaneCount === 3) layout = splitNode(paneNode(initial[0]), splitNode(paneNode(initial[1]), paneNode(initial[2]), "vertical"), "horizontal");
-  else layout = splitNode(splitNode(paneNode(initial[0]), paneNode(initial[1]), "vertical"),
-                          splitNode(paneNode(initial[2]), paneNode(initial[3]), "vertical"), "horizontal");
+  const initial = (initialPaths === null ? defaultPaths.slice(0, startupPaneCount) : initialPaths).map(path => makePane(path));
+  if (initial.length === 1) layout = paneNode(initial[0]);
+  else if (initial.length === 2) layout = splitNode(paneNode(initial[0]), paneNode(initial[1]), "horizontal");
+  else if (initial.length === 3) layout = splitNode(paneNode(initial[0]), splitNode(paneNode(initial[1]), paneNode(initial[2]), "vertical"), "horizontal");
+  else if (initial.length === 4) layout = splitNode(splitNode(paneNode(initial[0]), paneNode(initial[1]), "vertical"),
+                           splitNode(paneNode(initial[2]), paneNode(initial[3]), "vertical"), "horizontal");
+  else if (initial.length > 4) layout = initial.map(paneNode).reduce((tree, pane) => splitNode(tree, pane, "horizontal"));
   renderLayout();
   renderErrorLog();
   applyVisiblePaneLimit();
-  focusPane(visiblePanes()[0]);
+  if (initialPaths !== null && initial.length) maximizedPaneId = initial[initial.length - 1].id;
+  renderLayout();
+  focusPane(maximizedPaneId ? panes.get(maximizedPaneId) : visiblePanes()[0]);
   updateShortcutLabels();
   if (window.dpaneKeybindingsError) setTimeout(() => window.alert(window.dpaneKeybindingsError), 0);
   reportStartup("initial-layout");

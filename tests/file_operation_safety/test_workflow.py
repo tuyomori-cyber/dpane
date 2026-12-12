@@ -30,6 +30,7 @@ class WorkflowSafetyTests(unittest.TestCase):
         self.first.write_text("first data")
         self.second.write_text("second data")
         self.window = Mock()
+        self.window.run_modal_dialog.side_effect = lambda dialog: dialog.run()
         self.window.file_operation_busy = False
         self.window.file_clipboard = ([(p, app.file_operations.identity(p)) for p in (self.first, self.second)], True)
         self.request = Mock()

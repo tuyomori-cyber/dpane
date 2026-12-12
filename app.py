@@ -31,6 +31,9 @@ import bookmarks  # noqa: E402
 import keybindings  # noqa: E402
 import file_icons  # noqa: E402
 import error_log  # noqa: E402
+import external_targets  # noqa: E402
+import external_batch_validation  # noqa: E402
+import external_requests  # noqa: E402
 
 _IMPORT_END = perf_counter()
 
@@ -293,7 +296,8 @@ def selected_entries(value: object) -> list[tuple[Path, tuple[int, int, int]]]:
 
 
 class DirGroupWindow(Gtk.ApplicationWindow):
-    def __init__(self, application: Gtk.Application) -> None:
+    def __init__(self, application: Gtk.Application, initial_paths: list[str] | None = None,
+                 initial_errors: list[external_targets.TargetResult] | None = None) -> None:
         super().__init__(application=application, title="Dpane")
         self.ui_file = startup_ui_file()
         self.startup_reply = (STARTUP_TIMING.enabled and not STARTUP_TIMING.summary and self.ui_file == UI_FILE
@@ -302,6 +306,11 @@ class DirGroupWindow(Gtk.ApplicationWindow):
                               and not self.startup_reply and os.environ.get("DPANE_STARTUP_BATCH") == "1")
         self.startup_page_loaded = False
         self.startup_responses = []
+        self.external_ui_ready = False
+        self.external_ui_failed = False
+        self.external_ui_pending: list[tuple[str, object]] = []
+        self.external_ui_error_dialog = None
+        self.native_modal_depth = 0
         if STARTUP_TIMING.enabled and not STARTUP_TIMING.summary:
             print(f"起動計測 HTML: {'最小' if self.ui_file == MINIMAL_UI_FILE else '通常'} (load_uri)",
                   file=sys.stderr, flush=True)
@@ -325,6 +334,9 @@ class DirGroupWindow(Gtk.ApplicationWindow):
             manager.connect("script-message-with-reply-received::initialDirectoryReply", self.on_initial_directory_reply)
         view_settings = load_view_settings(settings_path())
         self.error_log = error_log.ErrorLog(error_log_path())
+        for result in initial_errors or []:
+            if result.error:
+                self.error_log.record("external", result.argument, result.error)
         self.keybindings_path = settings_path().parent / "keybindings.json"
         bindings, bindings_error = keybindings.load(self.keybindings_path)
         self.bookmark_path = settings_path().parent / "bookmarks.json"
@@ -334,13 +346,17 @@ class DirGroupWindow(Gtk.ApplicationWindow):
         except (OSError, ValueError, UnicodeError) as error:
             self.bookmarks = []
             self.bookmark_error = f"ブックマークを読み込めません: {error}"
-        self.initial_pane_ids = {str(index) for index in range(1, view_settings["startupPaneCount"] + 1)}
+        self.initial_paths = initial_paths
+        self.initial_errors = initial_errors or []
+        initial_count = len(initial_paths) if initial_paths is not None else view_settings["startupPaneCount"]
+        self.initial_pane_ids = {str(index) for index in range(1, initial_count + 1)}
         manager.add_script(WebKit2.UserScript.new(
             "window.dpaneInitialViewSettings = " + json.dumps(view_settings) + ";"
             + "window.dpaneKeybindings = " + json.dumps(bindings) + ";"
             + "window.dpaneKeybindingsError = " + json.dumps(bindings_error) + ";"
             + "window.dpaneInitialBookmarks = " + json.dumps({"paths": self.bookmarks, "error": self.bookmark_error}, ensure_ascii=True) + ";"
             + "window.dpaneInitialErrorLog = " + json.dumps(self.error_log.snapshot(), ensure_ascii=True) + ";"
+            + "window.dpaneInitialPaths = " + json.dumps(initial_paths, ensure_ascii=False) + ";"
             + ("window.dpaneStartupTiming = true;" if STARTUP_TIMING.enabled else "")
             + ("window.dpaneStartupSummary = true;" if STARTUP_TIMING.enabled and STARTUP_TIMING.summary else "")
             + ("window.dpaneStartupReply = true;" if self.startup_reply else ""),
@@ -349,6 +365,8 @@ class DirGroupWindow(Gtk.ApplicationWindow):
         ))
         manager.register_script_message_handler("directoryListing")
         manager.connect("script-message-received::directoryListing", self.on_directory_request)
+        manager.register_script_message_handler("externalRequestComplete")
+        manager.connect("script-message-received::externalRequestComplete", self.on_external_request_complete)
         manager.register_script_message_handler("fileOpen")
         manager.connect("script-message-received::fileOpen", self.on_file_open_request)
         manager.register_script_message_handler("fileExecute")
@@ -382,10 +400,97 @@ class DirGroupWindow(Gtk.ApplicationWindow):
         settings.set_enable_developer_extras(True)
         settings.set_enable_write_console_messages_to_stdout(True)
         self.web_view.connect("decide-policy", self.on_decide_policy)
+        self.web_view.connect("load-changed", self.on_external_ui_load_changed)
+        self.web_view.connect("load-failed", self.on_external_ui_load_failed)
         if STARTUP_TIMING.enabled:
             self.web_view.connect("load-changed", self.on_startup_load_changed)
         self.add(self.web_view)
         self.web_view.load_uri(self.ui_file.as_uri())
+
+    def open_external_paths(self, paths: list[str]) -> None:
+        """Create externally requested panes only after command-line validation."""
+        if paths:
+            self.send_external_to_ui("openExternalPaths", paths)
+
+    def open_external_request(self, request: external_requests.Request, listing: dict[str, object]) -> None:
+        self.send_external_to_ui("openExternalRequest", {"sequence": request.sequence, "path": request.path, "listing": listing})
+
+    def on_external_request_complete(self, _manager, result) -> None:
+        try:
+            message = json.loads(result.get_js_value().to_json(0))
+            sequence = message.get("sequence")
+            if type(sequence) is not int:
+                return
+            self.get_application().finish_external_request(sequence)
+        except (TypeError, ValueError, AttributeError):
+            return
+
+    def send_external_to_ui(self, callback: str, payload: object) -> None:
+        """Keep requests received while the local WebKit page is loading."""
+        if not self.external_ui_ready or self.native_modal_depth:
+            self.external_ui_pending.append((callback, payload))
+        else:
+            self.send_to_ui(callback, payload)
+
+    def flush_external_ui(self) -> None:
+        if not self.external_ui_ready or self.native_modal_depth:
+            return
+        pending, self.external_ui_pending = self.external_ui_pending, []
+        for callback, payload in pending:
+            self.send_to_ui(callback, payload)
+
+    def run_modal_dialog(self, dialog: Gtk.Dialog):
+        self.native_modal_depth += 1
+        try:
+            return dialog.run()
+        finally:
+            self.native_modal_depth -= 1
+            self.flush_external_ui()
+
+    def on_external_ui_load_changed(self, _view, event) -> None:
+        if event == WebKit2.LoadEvent.STARTED:
+            self.external_ui_ready = False
+            self.external_ui_failed = False
+        elif event == WebKit2.LoadEvent.FINISHED and not self.external_ui_failed:
+            self.external_ui_ready = True
+            self.flush_external_ui()
+
+    def on_external_ui_load_failed(self, _view, _event, _uri, _error) -> bool:
+        self.external_ui_failed = True
+        self.external_ui_ready = False
+        print(f"Dpane: 画面の読み込みに失敗しました: {_error}", file=sys.stderr)
+        self.error_log.record("ui", str(_uri), f"画面を読み込めません: {_error}")
+        if self.external_ui_error_dialog is None:
+            dialog = Gtk.MessageDialog(transient_for=self, modal=False, message_type=Gtk.MessageType.ERROR,
+                                       buttons=Gtk.ButtonsType.NONE,
+                                       text="Dpaneの画面を読み込めません。")
+            dialog.set_destroy_with_parent(True)
+            dialog.format_secondary_text("外部要求は再読み込みまで保留されます。終了すると未完了の要求が失われる場合があります。")
+            dialog.add_button("再読み込み", Gtk.ResponseType.YES)
+            dialog.add_button("終了", Gtk.ResponseType.CLOSE)
+            dialog.set_default_response(Gtk.ResponseType.YES)
+            dialog.connect("response", self.on_external_ui_error_response)
+            dialog.connect("delete-event", lambda *_args: True)
+            self.external_ui_error_dialog = dialog
+            dialog.show_all()
+        # Do not load WebKit's error page and mistake that page's FINISHED
+        # event for the application's script being ready.
+        return True
+
+    def on_external_ui_error_response(self, dialog: Gtk.Dialog, response: int) -> None:
+        if response == Gtk.ResponseType.YES:
+            self.external_ui_error_dialog = None
+            dialog.destroy()
+            self.web_view.reload()
+        elif response == Gtk.ResponseType.CLOSE:
+            self.close()
+
+    def record_external_errors(self, errors: list[external_targets.TargetResult]) -> None:
+        for result in errors:
+            if result.error:
+                self.error_log.record("external", result.argument, result.error)
+        if errors:
+            self.send_external_to_ui("receiveErrorLog", self.error_log.snapshot())
 
     def on_decide_policy(self, _view, decision, decision_type) -> bool:
         """Keep the embedded UI local; it must not navigate to remote pages."""
@@ -671,7 +776,7 @@ class DirGroupWindow(Gtk.ApplicationWindow):
         area.pack_start(chooser, True, True, 0)
         dialog.show_all()
         try:
-            response = dialog.run()
+            response = self.run_modal_dialog(dialog)
             app = chooser.get_app_info() if response == Gtk.ResponseType.OK else None
         finally:
             dialog.destroy()
@@ -726,7 +831,7 @@ class DirGroupWindow(Gtk.ApplicationWindow):
         dialog.add_buttons("キャンセル", Gtk.ResponseType.CANCEL, "実行", Gtk.ResponseType.OK)
         dialog.set_default_response(Gtk.ResponseType.CANCEL)
         try:
-            response = dialog.run()
+            response = self.run_modal_dialog(dialog)
         finally:
             dialog.destroy()
         if response != Gtk.ResponseType.OK:
@@ -758,9 +863,19 @@ class DirGroupWindow(Gtk.ApplicationWindow):
         if self.file_operation_busy:
             dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.INFO,
                                        buttons=Gtk.ButtonsType.OK, text="ファイル操作が完了するまでお待ちください。")
-            dialog.run()
+            self.run_modal_dialog(dialog)
             dialog.destroy()
             return True
+        application = self.get_application()
+        if application.batch_validator.pending_count() or application.external_requests.pending_count():
+            dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.WARNING,
+                                       buttons=Gtk.ButtonsType.YES_NO,
+                                       text="外部要求が未完了です。終了すると結果が不明になるか、要求が失われる場合があります。終了しますか？")
+            dialog.set_default_response(Gtk.ResponseType.NO)
+            try:
+                return self.run_modal_dialog(dialog) != Gtk.ResponseType.YES
+            finally:
+                dialog.destroy()
         return False
 
     def on_file_operation_request(self, _manager, result) -> None:
@@ -791,7 +906,7 @@ class DirGroupWindow(Gtk.ApplicationWindow):
                 dialog.show_all()
                 entry.grab_focus()
                 try:
-                    confirmed = dialog.run() == Gtk.ResponseType.OK
+                    confirmed = self.run_modal_dialog(dialog) == Gtk.ResponseType.OK
                     name = entry.get_text()
                 finally:
                     dialog.destroy()
@@ -813,7 +928,7 @@ class DirGroupWindow(Gtk.ApplicationWindow):
                 entry.grab_focus()
                 entry.select_region(0, -1)
                 try:
-                    confirmed = dialog.run() == Gtk.ResponseType.OK
+                    confirmed = self.run_modal_dialog(dialog) == Gtk.ResponseType.OK
                     name = entry.get_text()
                 finally:
                     dialog.destroy()
@@ -834,7 +949,7 @@ class DirGroupWindow(Gtk.ApplicationWindow):
                 dialog.add_buttons("キャンセル", Gtk.ResponseType.CANCEL, "ゴミ箱へ移動", Gtk.ResponseType.OK)
                 dialog.set_default_response(Gtk.ResponseType.CANCEL)
                 try:
-                    confirmed = dialog.run() == Gtk.ResponseType.OK
+                    confirmed = self.run_modal_dialog(dialog) == Gtk.ResponseType.OK
                 finally:
                     dialog.destroy()
                 if not confirmed:
@@ -882,7 +997,7 @@ class DirGroupWindow(Gtk.ApplicationWindow):
                             dialog.add_button("上書き", Gtk.ResponseType.YES)
                         dialog.set_default_response(Gtk.ResponseType.CANCEL)
                         try:
-                            choice = dialog.run()
+                            choice = self.run_modal_dialog(dialog)
                         finally:
                             dialog.destroy()
                         if choice == Gtk.ResponseType.ACCEPT:
@@ -959,7 +1074,7 @@ class DirGroupWindow(Gtk.ApplicationWindow):
             box.pack_start(scroll, True, True, 0)
             dialog.show_all()
             try:
-                dialog.run()
+                self.run_modal_dialog(dialog)
             finally:
                 dialog.destroy()
         self.file_operation_busy = False
@@ -996,7 +1111,12 @@ class DirGroupWindow(Gtk.ApplicationWindow):
 
 class DirGroupApplication(Gtk.Application):
     def __init__(self) -> None:
-        super().__init__(application_id="local.dirgroup.webui")
+        super().__init__(application_id="local.dirgroup.webui", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.initial_paths: list[str] | None = None
+        self.initial_errors: list[external_targets.TargetResult] = []
+        self.batch_validator = external_batch_validation.BatchValidator(GLib.idle_add)
+        # Temporary bounds until resource limits are settled by testing.
+        self.external_requests = external_requests.ExternalRequests(capacity=256, concurrency=1)
 
     def do_startup(self) -> None:
         Gtk.Application.do_startup(self)
@@ -1005,9 +1125,93 @@ class DirGroupApplication(Gtk.Application):
     def do_activate(self) -> None:
         window = self.props.active_window
         if window is None:
-            window = DirGroupWindow(self)
+            window = DirGroupWindow(self, self.initial_paths, self.initial_errors)
+            self.initial_paths = None
+            self.initial_errors = []
         window.show_all()
         window.present()
+
+    def do_command_line(self, command_line: Gio.ApplicationCommandLine) -> int:
+        arguments, syntax_error = external_targets.parse_arguments(list(command_line.get_arguments()[1:]))
+        if syntax_error:
+            command_line.printerr_literal(f"Dpane: {syntax_error}\n")
+            return 2
+        if not arguments:
+            self.activate()
+            return 0
+        try:
+            cwd = Path(command_line.get_cwd())
+            if not cwd.is_absolute():
+                raise ValueError("相対パスです")
+        except (ValueError, TypeError):
+            command_line.printerr_literal("Dpane: 呼び出し元のカレントディレクトリを確認できません。\n")
+            return 1
+        if len(arguments) > 256:
+            command_line.printerr_literal("Dpane: 一度に指定できる対象は256件までです。\n")
+            return 1
+        if not self.batch_validator.submit(arguments, cwd, lambda batch: self.finish_external_batch(command_line, batch)):
+            command_line.printerr_literal("Dpane: 外部要求の検証待ちが上限に達しました。\n")
+            return 1
+        if self.props.active_window is None:
+            self.initial_paths = []
+        self.activate()
+        # Keeping the Gio command-line object in the callback delays the
+        # remote response until validation has completed.
+        return 0
+
+    def finish_external_batch(self, command_line: Gio.ApplicationCommandLine,
+                              batch: external_batch_validation.ValidatedBatch) -> None:
+        window = self.props.active_window
+        if batch.error:
+            command_line.printerr_literal(f"Dpane: {batch.error}\n")
+            command_line.set_exit_status(3)
+            return
+        valid = [result for result in batch.results if result.path is not None]
+        rejected = [result for result in batch.results if result.error]
+        if window is None:
+            command_line.printerr_literal("Dpane: 要求の表示先が失われ、受付結果を確定できません。\n")
+            command_line.set_exit_status(3)
+            return
+        registrations = self.external_requests.accept_batch([result.path for result in valid], "cli")
+        rejected.extend(external_targets.TargetResult(result.argument, None, "外部要求の受付容量が上限に達しました。")
+                        for result, registration in zip(valid, registrations) if registration is None)
+        for result in rejected:
+            command_line.printerr_literal(f"Dpane: {result.argument}: {result.error}\n")
+        window.record_external_errors(rejected)
+        command_line.set_exit_status(1 if rejected else 0)
+        accepted = [request.sequence for request in registrations if request is not None]
+        if accepted:
+            window.send_external_to_ui("externalAccepted", max(accepted))
+        self.start_external_requests()
+
+    def start_external_requests(self) -> None:
+        window = self.props.active_window
+        if window is None:
+            return
+        while (request := self.external_requests.start_next()) is not None:
+            threading.Thread(target=self._load_external_request, args=(request,),
+                             name="external-directory-listing", daemon=True).start()
+
+    def _load_external_request(self, request: external_requests.Request) -> None:
+        try:
+            listing = list_directory(request.path)
+        except Exception as error:
+            listing = {"error": f"一覧を取得できません: {error}"}
+        GLib.idle_add(self._deliver_external_listing, request, listing)
+
+    def _deliver_external_listing(self, request: external_requests.Request, listing: dict[str, object]) -> bool:
+        window = self.props.active_window
+        if window is not None:
+            window.open_external_request(request, listing)
+        return False
+
+    def finish_external_request(self, sequence: int) -> None:
+        try:
+            # Display arbitration is not wired yet; UI owns the pane for now.
+            self.external_requests.finish(sequence, None)
+        except ValueError:
+            return
+        self.start_external_requests()
 
 
 def main() -> int:
