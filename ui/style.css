@@ -32,7 +32,8 @@ button { color: inherit; background: #303746; border: 1px solid #4b566a; border-
 button:hover, button.selected { background: #3b6aa2; border-color: #6193cc; }
 button:disabled { opacity: .45; cursor: default; }
 button:disabled:hover { background: #303746; border-color: #4b566a; }
-#workspace { display: flex; padding: 6px; min-width: 0; min-height: 0; background: #101318; }
+.work-area { display: flex; min-width: 0; min-height: 0; }
+#workspace { flex: 1 1 0; display: flex; padding: 6px; min-width: 0; min-height: 0; background: #101318; }
 .split { display: flex; flex: 1 1 0; min-width: 0; min-height: 0; overflow: hidden; }
 .split.horizontal { flex-direction: row; }
 .split.vertical { flex-direction: column; }
@@ -133,3 +134,7 @@ button:disabled:hover { background: #303746; border-color: #4b566a; }
 /* Scale layout-bearing elements independently, so pane content does not inherit UI zoom. */
 .app-header, #pane-bar, .pane-header, .file-menu, .bookmark-context, .path-completions, .help-page-content { zoom: var(--ui-scale, 1); }
 .status-row, .entry-list { zoom: var(--pane-scale, 1); }
+
+#external-sidebar { display: flex; flex: 0 1 360px; min-width: 0; padding: 6px 6px 6px 0; background: #101318; }
+#external-sidebar[hidden] { display: none; }
+#external-sidebar > .pane { flex: 1 1 0; }

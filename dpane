@@ -6,7 +6,13 @@ DPANE_PROCESS_START = perf_counter()
 import sys
 
 from app import main
+import external_cli
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--dpane-internal-gui"]:
+        sys.argv = sys.argv[:1]
+        sys.exit(main(empty_start=True))
+    if len(sys.argv) > 1:
+        sys.exit(external_cli.main(sys.argv[1:]))
     sys.exit(main())

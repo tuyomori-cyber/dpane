@@ -50,6 +50,8 @@
     }
   }
   const workspace = document.querySelector("#workspace");
+  const sidebar = document.querySelector("#external-sidebar");
+  const sidebarButton = document.querySelector("#toggle-external-sidebar");
   // Number shortcuts remain limited to eight when the pane retention limit changes.
   const PANE_SHORTCUT_COUNT = 8;
   const ENTRY_COLUMN_MIN_WIDTH = 240;
@@ -95,6 +97,7 @@
   let nextPaneId = 1;
   let layout;
   let activePane;
+  let sidebarPane = null;
   let maximizedPaneId = null;
   const paneBar = document.querySelector("#pane-bar");
   const minimizedButton = document.querySelector("#minimized-button");
@@ -104,33 +107,32 @@
   let errorLogState = window.dpaneInitialErrorLog || { records: [], unconfirmed: 0, discarded: 0, saveError: null };
   let paneDrag = null;
   let paneReplacementOpen = false;
-  let externalAcceptedSequence = 0;
-  let externalDisplayBarrier = 0;
   let externalCandidate = null;
+  let lastExternalCompleted = 0;
 
-  function cancelExternalDisplay() {
-    externalDisplayBarrier = externalAcceptedSequence;
-    externalCandidate = null;
-  }
+  // Selecting a normal pane does not discard an accepted sidebar request.
+  function cancelExternalDisplay() {}
 
   function externalDisplayBlocked() {
-    return paneReplacementOpen || [...panes.values()].some(pane => pane.view &&
-      (pane.composingPath || (pane.hasLocation && pane.view.input.value !== displayPath(pane.path))));
+    return paneReplacementOpen || !!paneDrag || [...panes.values()].some(pane => pane.view &&
+      (pane.composingPath || (pane.hasLocation && pane.view.input.value !== displayPath(pane.path)) ||
+       (pane.kind === "sidebar" && (pane.pendingDirectory || pane.pendingActions))));
   }
 
   function showExternalCandidate() {
     if (!externalCandidate || externalDisplayBlocked()) return;
-    const { sequence, pane } = externalCandidate;
-    if (!panes.has(pane.id) || sequence <= externalDisplayBarrier) {
-      externalCandidate = null;
-      return;
-    }
-    externalDisplayBarrier = sequence;
+    const request = externalCandidate;
     externalCandidate = null;
-    if (!layout) layout = paneNode(pane);
-    maximizedPaneId = pane.id;
-    renderLayout();
-    focusPane(pane);
+    if (request.listing.error) {
+      recordError("external", request.path, request.listing.error);
+    } else {
+      showSidebar(false, false);
+      const pane = sidebarPane;
+      pane.pendingDirectory = { historyAction: "navigate", path: request.path, external: true };
+      window.dirGroup.receiveDirectory({ ...request.listing, paneId: pane.id });
+    }
+    lastExternalCompleted = request.sequence;
+    window.webkit.messageHandlers.externalRequestComplete.postMessage({ sequence: request.sequence, generation: request.generation });
   }
   const initialPaneIds = new Set(Array.from({ length: initialPaneCount }, (_value, index) => String(index + 1)));
   const pendingInitialListings = window.dpaneStartupTiming ? new Set(initialPaneIds) : null;
@@ -435,6 +437,10 @@
     });
   }
 
+  function normalPanes() {
+    return [...panes.values()].filter(pane => pane.kind === "normal");
+  }
+
   function visiblePanes() {
     function collect(node) {
       if (!node) return [];
@@ -538,7 +544,7 @@
   function clearMaximized() {
     if (!maximizedPaneId) return;
     maximizedPaneId = null;
-    if (activePane && !visiblePanes().includes(activePane)) setActivePane(visiblePanes()[0] || null);
+    if (activePane && activePane.kind === "normal" && !visiblePanes().includes(activePane)) setActivePane(visiblePanes()[0] || null);
     renderLayout();
   }
 
@@ -556,7 +562,7 @@
 
   function renderPaneBar() {
     const displayed = visiblePanes();
-    const buttons = [...panes.values()].map(pane => {
+    const buttons = normalPanes().map(pane => {
       if (!pane.barButton) {
         pane.barButton = document.createElement("button");
         pane.barButton.type = "button";
@@ -596,7 +602,7 @@
 
   function openMinimizedList() {
     minimizedList.replaceChildren();
-    const minimized = [...panes.values()].filter(isMinimized);
+    const minimized = normalPanes().filter(isMinimized);
     if (!minimized.length) {
       const message = document.createElement("p");
       message.textContent = "最小化したペインはありません。";
@@ -785,7 +791,7 @@
     clearMaximized();
     if (maxVisiblePanes && visiblePanes().length >= maxVisiblePanes) {
       const visible = visiblePanes();
-      const candidates = [...panes.values()].filter(pane => visible.includes(pane) && (maxVisiblePanes === 1 || pane !== source));
+      const candidates = normalPanes().filter(pane => visible.includes(pane) && (maxVisiblePanes === 1 || pane !== source));
       if (candidates.length) minimizePane(candidates[0]);
     }
     const pane = makePane(path, false, load);
@@ -798,7 +804,7 @@
   function applyVisiblePaneLimit() {
     while (maxVisiblePanes && visiblePanes().length > maxVisiblePanes) {
       const visible = visiblePanes();
-      const oldest = [...panes.values()].find(pane => visible.includes(pane));
+      const oldest = normalPanes().find(pane => visible.includes(pane));
       minimizePane(oldest);
     }
   }
@@ -904,12 +910,10 @@
 
   function closePane(closing = activePane) {
     if (!closing || !panes.has(closing.id)) return;
-    if (panes.size === 1) {
+    if (closing.kind === "normal" && normalPanes().length === 1) {
       window.webkit.messageHandlers.closeWindow.postMessage({});
       return;
     }
-    finishExternalRequest(closing);
-    if (externalCandidate?.pane === closing) cancelExternalDisplay();
     const wasVisible = visiblePanes().includes(closing);
     clearMaximized();
     const sibling = wasVisible ? siblingOf(layout, closing) : null;
@@ -1087,7 +1091,7 @@
         requestAnimationFrame(() => image.remove());
       }
     });
-    button.addEventListener("dragend", () => { paneDrag = null; });
+    button.addEventListener("dragend", () => { paneDrag = null; setTimeout(showExternalCandidate, 0); });
   }
 
   function setupBlankSelection(pane) {
@@ -1230,10 +1234,10 @@
     if (matchesShortcut(event, "showShortcuts")) {
       event.preventDefault(); openShortcuts(); return;
     }
-    for (const [name, action] of [["splitRight", () => { cancelExternalDisplay(); addPane("horizontal"); }], ["splitDown", () => { cancelExternalDisplay(); addPane("vertical"); }], ["closePane", () => closePane()]]) {
+    for (const [name, action] of [["splitRight", () => { if (activePane.kind === "normal") { cancelExternalDisplay(); addPane("horizontal"); } }], ["splitDown", () => { if (activePane.kind === "normal") { cancelExternalDisplay(); addPane("vertical"); } }], ["closePane", () => activePane.kind === "sidebar" ? hideSidebar() : closePane()]]) {
       if (matchesShortcut(event, name)) { event.preventDefault(); action(); return; }
     }
-    if (matchesShortcut(event, "toggleTimes") && (event.target === document.body || event.target.closest("#workspace"))) {
+    if (matchesShortcut(event, "toggleTimes") && (event.target === document.body || event.target.closest("#workspace") || event.target.closest("#external-sidebar"))) {
       event.preventDefault(); toggleModifiedTimes(activePane); return;
     }
     for (const [name, offset] of [["nextPane", 1], ["previousPane", -1]]) {
@@ -1242,7 +1246,7 @@
     for (let number = 1; number <= PANE_SHORTCUT_COUNT; number++) {
       if (matchesShortcut(event, `pane${number}`)) { event.preventDefault(); focusPaneByNumber(number); return; }
     }
-    if (event.target === activePane.view.input || (!event.target.closest("#workspace") && event.target !== document.body)) return;
+    if (event.target === activePane.view.input || (!event.target.closest("#workspace") && !event.target.closest("#external-sidebar") && event.target !== document.body)) return;
     for (const [name, action] of [["chooseApplication", "choose"], ["execute", "execute"]]) {
       if (matchesShortcut(event, name)) { event.preventDefault(); menu.hidden = true; fileAction(activePane, action); return; }
     }
@@ -1280,9 +1284,9 @@
     }
   }
 
-  function makePane(path, selectInitial = true, load = true) {
+  function makePane(path, selectInitial = true, load = true, kind = "normal") {
     const id = String(nextPaneId++);
-    const pane = { id, path, listing: { entries: [], allEntries: [], truncated: false }, selectedNames: new Set(), selectedIndex: -1,
+    const pane = { id, kind, path, listing: { entries: [], allEntries: [], truncated: false }, selectedNames: new Set(), selectedIndex: -1,
       selectionAnchor: -1, selectInitial, showModified: false, history: [], hasLocation: false, directoryRequestId: 0 };
     panes.set(id, pane);
     createPaneView(pane);
@@ -1387,7 +1391,13 @@
     element.querySelector(".split-vertical").addEventListener("click", () => { cancelExternalDisplay(); addPane("vertical", pane); });
     element.querySelector(".minimize-pane").addEventListener("click", () => { cancelExternalDisplay(); minimizePane(pane); });
     element.querySelector(".maximize-pane").addEventListener("click", () => { cancelExternalDisplay(); toggleMaximized(pane); });
-    element.querySelector(".close-pane").addEventListener("click", () => closePane(pane));
+    if (pane.kind === "sidebar") {
+      [".split-horizontal", ".split-vertical", ".minimize-pane", ".maximize-pane"].forEach(selector => { element.querySelector(selector).hidden = true; });
+      element.querySelector(".pane-title").textContent = "外部要求";
+      element.querySelector(".close-pane").title = "サイドバーを閉じる";
+      element.querySelector(".close-pane").setAttribute("aria-label", "サイドバーを閉じる");
+    }
+    element.querySelector(".close-pane").addEventListener("click", () => pane.kind === "sidebar" ? hideSidebar() : closePane(pane));
     pane.view.input.addEventListener("pointerdown", event => {
       if (event.button !== 0 || document.activeElement === pane.view.input) return;
       event.preventDefault();
@@ -1459,31 +1469,13 @@
     if (!pane.view.searchBox.hidden) updateIncrementalSearch(pane);
   }
 
-  function finishExternalRequest(pane) {
-    if (!Number.isSafeInteger(pane.externalSequence)) return;
-    window.webkit.messageHandlers.externalRequestComplete.postMessage({ sequence: pane.externalSequence });
-    delete pane.externalSequence;
-  }
-
   window.dirGroup = {
-    externalAccepted(sequence) {
-      if (Number.isSafeInteger(sequence)) externalAcceptedSequence = Math.max(externalAcceptedSequence, sequence);
-    },
+    externalAccepted(_sequence) {},
     openExternalRequest(request) {
       if (!request || !Number.isSafeInteger(request.sequence) || typeof request.path !== "string" || !request.listing) return;
-      if (request.listing.error) {
-        recordError("external", request.path, request.listing.error);
-        window.webkit.messageHandlers.externalRequestComplete.postMessage({ sequence: request.sequence });
-        return;
-      }
-      const pane = makePane(request.path, false, false);
-      pane.externalSequence = request.sequence;
-      window.dirGroup.receiveDirectory({ ...request.listing, paneId: pane.id });
-      renderLayout();
-      if (request.sequence > externalDisplayBarrier && (!externalCandidate || request.sequence > externalCandidate.sequence)) {
-        externalCandidate = { sequence: request.sequence, pane };
-        showExternalCandidate();
-      }
+      if (request.sequence <= lastExternalCompleted || externalCandidate) return;
+      externalCandidate = request;
+      showExternalCandidate();
     },
     openExternalPaths(paths) {
       if (!Array.isArray(paths)) return;
@@ -1515,7 +1507,6 @@
       if (!pane) return;
       if (!pane.view) return;
       if (response.requestId !== undefined && response.requestId !== pane.directoryRequestId) return;
-      finishExternalRequest(pane);
       const pending = pane.pendingDirectory;
       pane.pendingDirectory = null;
       pane.view.backButton.disabled = !pane.history.length;
@@ -1523,7 +1514,8 @@
       const renderStarted = measuring ? performance.now() : 0;
       if (measuring) reportStartup("list-receive", { paneId: response.paneId, readyState: document.readyState });
       const preserveInput = document.activeElement === pane.view.input &&
-        (pane.submittingPath === undefined || pane.view.input.value !== pane.submittingPath);
+        (pending?.external ? pane.view.input.value !== displayPath(pane.path) :
+          (pane.submittingPath === undefined || pane.view.input.value !== pane.submittingPath));
       pane.submittingPath = undefined;
       if (response.error) {
         recordError("directory", pending?.path || pane.path, response.error);
@@ -1532,6 +1524,7 @@
         if (pane === activePane && !preserveInput) focusPane(pane);
         if (measuring) reportStartup("list-render", { paneId: response.paneId, count: 0, duration: performance.now() - renderStarted });
         markInitialListingRendered(response.paneId);
+        showExternalCandidate();
         return;
       }
       const pathChanged = pane.path !== response.path;
@@ -1566,7 +1559,7 @@
         pane.view.status.className = pane.operationNotice.error ? "status error" : "status";
         pane.operationNotice = null;
       }
-      if (pane === activePane && !preserveInput) focusPane(pane);
+      if (pane === activePane && !preserveInput && !pending?.external) focusPane(pane);
       if (measuring) reportStartup("list-render", { paneId: response.paneId, count: pane.listing.entries.length, duration: performance.now() - renderStarted });
       markInitialListingRendered(response.paneId);
       showExternalCandidate();
@@ -1631,6 +1624,7 @@
         return;
       }
       pane.pendingActions = Math.max(0, (pane.pendingActions || 0) - 1);
+      setTimeout(showExternalCandidate, 0);
       if (!pane.view) return;
       if (response.error) {
         recordError("open", response.requestedPath || pane.path, response.error);
@@ -1647,6 +1641,7 @@
       const pane = panes.get(response.paneId);
       if (response.error) recordError("file_operation", pane?.path || "", response.errorDetails ? `${response.error}\n${response.errorDetails}` : response.error);
       if (pane) pane.pendingActions = Math.max(0, (pane.pendingActions || 0) - 1);
+      setTimeout(showExternalCandidate, 0);
       if (pane && response.selectedNames && pane.path === response.selectedDirectory) {
         pane.pendingSelection = { names: response.selectedNames, directory: response.selectedDirectory };
       }
@@ -1658,6 +1653,28 @@
       if (pane === activePane && document.activeElement !== pane.view.input) focusPane(pane);
     }
   };
+
+  function hideSidebar() {
+    sidebar.hidden = true;
+    sidebarButton.setAttribute("aria-expanded", "false");
+    if (activePane === sidebarPane) {
+      const next = maximizedPaneId ? panes.get(maximizedPaneId) : visiblePanes()[0];
+      if (next) focusPane(next);
+      else setActivePane(null);
+    }
+  }
+
+  function showSidebar(focus = true, load = true) {
+    if (!sidebarPane) {
+      sidebarPane = makePane("~", false, load, "sidebar");
+      sidebar.replaceChildren(sidebarPane.view.element);
+    }
+    sidebar.hidden = false;
+    sidebarButton.setAttribute("aria-expanded", "true");
+    if (focus) focusPane(sidebarPane);
+  }
+
+  sidebarButton.addEventListener("click", () => sidebar.hidden ? showSidebar() : hideSidebar());
 
   const initial = (initialPaths === null ? defaultPaths.slice(0, startupPaneCount) : initialPaths).map(path => makePane(path));
   if (initial.length === 1) layout = paneNode(initial[0]);

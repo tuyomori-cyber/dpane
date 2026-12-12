@@ -2,12 +2,26 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import app
 import file_icons
 
 
 class DirectoryListingTests(unittest.TestCase):
+    def test_limit_reports_only_actual_omissions_including_links(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(app, "MAX_ENTRIES", 2):
+            root = Path(temp)
+            (root / "target").mkdir()
+            (root / "link").symlink_to("target")
+            complete = app.list_directory(str(root))
+            self.assertEqual({entry["name"] for entry in complete["entries"]}, {"target", "link"})
+            self.assertFalse(complete["truncated"])
+            (root / "extra").touch()
+            limited = app.list_directory(str(root))
+            self.assertEqual(len(limited["entries"]), 2)
+            self.assertTrue(limited["truncated"])
+
     def test_icon_categories_and_links(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -42,7 +42,7 @@ class Element {
   scrollIntoView() {}
   getBoundingClientRect() { return { left: 0, bottom: 20, width: 200 }; }
   setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
-  closest(selector) { let node = this; while (node) { if (selector === "#workspace" && node === workspace) return node; if (selector === ".entry" && node.className === "entry") return node; node = node.parent; } return null; }
+  closest(selector) { let node = this; while (node) { if (selector === "#workspace" && node === workspace) return node; if (selector === "#external-sidebar" && node === ids["#external-sidebar"]) return node; if (selector === ".entry" && node.className === "entry") return node; node = node.parent; } return null; }
   fire(name, props = {}) {
     const event = { target: this, key: "", preventDefault() { this.prevented = true; }, stopImmediatePropagation() { this.stopped = true; }, ...props };
     for (const fn of this.events[name] || []) { fn(event); if (event.stopped) break; }
@@ -51,7 +51,8 @@ class Element {
 }
 
 const workspace = new Element("main");
-const ids = { "#workspace": workspace, "#ui-scale": new Element(), "#ui-scale-value": new Element(), "#show-hidden-entries": new Element(), "#show-shortcut-hints": new Element(), "#show-all-errors": new Element(), "#startup-pane-count": new Element(), "#max-visible-panes": new Element(), "#pane-bar": new Element(), "#error-log-button": new Element(), "#error-log-panel": new Element(), "#minimized-button": new Element(), "#minimized-list": new Element(), ".view-menu": new Element(), ".help-menu": new Element(), ".settings-menu": new Element(), "#reset-keybindings": new Element(), "#shortcut-menu-key": new Element(), "#shortcut-page": new Element(), "#open-shortcuts": new Element(), "#close-shortcuts": new Element(), "#bookmark-menu-button": new Element(), "#bookmark-popup": new Element() };
+const ids = { "#workspace": workspace, "#external-sidebar": new Element(), "#toggle-external-sidebar": new Element(), "#ui-scale": new Element(), "#ui-scale-value": new Element(), "#show-hidden-entries": new Element(), "#show-shortcut-hints": new Element(), "#show-all-errors": new Element(), "#startup-pane-count": new Element(), "#max-visible-panes": new Element(), "#pane-bar": new Element(), "#error-log-button": new Element(), "#error-log-panel": new Element(), "#minimized-button": new Element(), "#minimized-list": new Element(), ".view-menu": new Element(), ".help-menu": new Element(), ".settings-menu": new Element(), "#reset-keybindings": new Element(), "#shortcut-menu-key": new Element(), "#shortcut-page": new Element(), "#open-shortcuts": new Element(), "#close-shortcuts": new Element(), "#bookmark-menu-button": new Element(), "#bookmark-popup": new Element() };
+ids["#external-sidebar"].hidden = true;
 ids["#bookmark-popup"].hidden = true;
 ids["#minimized-list"].hidden = true;
 ids["#error-log-panel"].hidden = true;
@@ -888,37 +889,101 @@ assert(errorLogCalls.at(-1).message.includes("対象と理由"));
 window.dirGroup.receiveBookmarks({ error: "ブックマークに失敗", requestedPath: "/missing/bookmark" });
 assert.equal(errorLogCalls.at(-1).kind, "bookmark");
 assert.equal(errorLogCalls.at(-1).target, "/missing/bookmark");
-const beforeExternalListingCount = directoryCalls.length;
-window.dirGroup.externalAccepted(42);
-window.dirGroup.openExternalRequest({ sequence: 42, path: "/external-test", listing: { path: "/external-test", entries: [] } });
-assert.equal(directoryCalls.length, beforeExternalListingCount);
-assert.equal(externalCompleteCalls.length, 1);
-assert.equal(externalCompleteCalls[0].sequence, 42);
-window.dirGroup.openExternalRequest({ sequence: 43, path: "/external-error", listing: { error: "failed" } });
-assert.equal(externalCompleteCalls.at(-1).sequence, 43);
-assert.equal(errorLogCalls.at(-1).kind, "external");
-const currentPane = find(workspace, node => node.className === "pane")[0];
-const currentInput = currentPane.querySelector(".path");
-const savedInput = currentInput.value;
-currentInput.value += "-editing";
-window.dirGroup.externalAccepted(44);
-window.dirGroup.openExternalRequest({ sequence: 44, path: "/external-wait", listing: { path: "/external-wait", entries: [] } });
-const waitingBar = ids["#pane-bar"].children.find(button => button.title === "/external-wait");
-assert.notEqual(waitingBar.className, "pane-bar-maximized");
-currentInput.value = savedInput;
-currentInput.fire("input");
-flush();
-assert.equal(waitingBar.className, "pane-bar-maximized");
-const selectedPane = find(workspace, node => node.className === "pane")[0];
-const selectedInput = selectedPane.querySelector(".path");
-const selectedSaved = selectedInput.value;
-selectedInput.value += "-editing";
-window.dirGroup.externalAccepted(45);
-window.dirGroup.openExternalRequest({ sequence: 45, path: "/external-cancel", listing: { path: "/external-cancel", entries: [] } });
-const canceledBar = ids["#pane-bar"].children.find(button => button.title === "/external-cancel");
-waitingBar.fire("click");
-selectedInput.value = selectedSaved;
-selectedInput.fire("input");
-flush();
-assert.notEqual(canceledBar.className, "pane-bar-maximized");
 console.log("Path completion UI checks passed.");
+
+// The sidebar uses the common file operations without entering the split layout.
+const normalPaneIdsBeforeSidebar = currentPanes().map(item => item.dataset.paneId);
+const paneBarBeforeSidebar = ids["#pane-bar"].children.length;
+ids["#toggle-external-sidebar"].events.click.at(-1)();
+const sidebarElement = ids["#external-sidebar"].children[0];
+const sidebarPaneId = sidebarElement.dataset.paneId;
+assert.equal(ids["#external-sidebar"].hidden, false);
+assert.equal(ids["#pane-bar"].children.length, paneBarBeforeSidebar);
+assert.deepEqual(currentPanes().map(item => item.dataset.paneId), normalPaneIdsBeforeSidebar);
+assert(sidebarElement.querySelector(".split-horizontal").hidden);
+assert(sidebarElement.querySelector(".maximize-pane").hidden);
+const sidebarInitialRequest = directoryCalls.at(-1);
+assert.equal(sidebarInitialRequest.paneId, sidebarPaneId);
+window.dirGroup.receiveDirectory({ paneId: sidebarPaneId, requestId: sidebarInitialRequest.requestId, path: "/side", entries: [{ name: "file", directory: false }] });
+sidebarElement.fire("pointerdown");
+sidebarElement.querySelector(".entry-list").children[0].fire("click");
+const sidebarCopy = { target: sidebarElement, key: "c", ctrlKey: true, preventDefault() {} };
+document.events.keydown.at(-2)(sidebarCopy);
+assert.equal(operationCalls.at(-1).paneId, sidebarPaneId);
+assert.equal(operationCalls.at(-1).action, "copy");
+assert.deepEqual(operationCalls.at(-1).paths, ["/side/file"]);
+sidebarElement.querySelector(".path").value = "/next";
+sidebarElement.querySelector(".path").fire("keydown", { key: "Enter" });
+const sidebarNextRequest = directoryCalls.at(-1);
+window.dirGroup.receiveDirectory({ paneId: sidebarPaneId, requestId: sidebarNextRequest.requestId, path: "/next", entries: [] });
+sidebarElement.querySelector(".back").fire("click");
+assert.equal(directoryCalls.at(-1).path, "/side");
+const backSidebarRequest = directoryCalls.at(-1);
+window.dirGroup.receiveDirectory({ paneId: sidebarPaneId, requestId: backSidebarRequest.requestId, path: "/side", entries: [{ name: "file", directory: false }] });
+ids["#toggle-external-sidebar"].events.click.at(-1)();
+assert(ids["#external-sidebar"].hidden);
+ids["#toggle-external-sidebar"].events.click.at(-1)();
+assert.strictEqual(ids["#external-sidebar"].children[0], sidebarElement);
+assert.equal(sidebarElement.querySelector(".path").value, "/side");
+
+const normalTarget = currentPanes()[0];
+const dragFromSidebar = { values: {}, setData(type, value) { this.values[type] = value; }, setDragImage() {} };
+sidebarElement.querySelector(".entry-list").children[0].fire("dragstart", { dataTransfer: dragFromSidebar });
+normalTarget.fire("drop", { dataTransfer: dragFromSidebar });
+assert.equal(operationCalls.at(-1).action, "drag_copy");
+assert.equal(operationCalls.at(-1).paneId, normalTarget.dataset.paneId);
+assert.deepEqual(operationCalls.at(-1).paths, ["/side/file"]);
+normalTarget.fire("pointerdown");
+const normalPaste = { target: normalTarget, key: "v", ctrlKey: true, preventDefault() {} };
+document.events.keydown.at(-2)(normalPaste);
+assert.equal(operationCalls.at(-1).action, "paste");
+assert.equal(operationCalls.at(-1).paneId, normalTarget.dataset.paneId);
+window.dirGroup.receiveDirectory({ paneId: normalTarget.dataset.paneId, path: "/normal", entries: [{ name: "from-normal", directory: false }] });
+const dragFromNormal = { values: {}, setData(type, value) { this.values[type] = value; }, setDragImage() {} };
+const normalEntry = normalTarget.querySelector(".entry-list").children[0];
+normalEntry.fire("click");
+normalEntry.fire("dragstart", { dataTransfer: dragFromNormal });
+sidebarElement.fire("drop", { dataTransfer: dragFromNormal });
+assert.equal(operationCalls.at(-1).action, "drag_copy");
+assert.equal(operationCalls.at(-1).paneId, sidebarPaneId);
+assert.deepEqual(operationCalls.at(-1).paths, ["/normal/from-normal"]);
+
+// External requests move the single sidebar in order and retain navigation history.
+ids["#external-sidebar"].replaceChildren();
+ids["#external-sidebar"].hidden = true;
+window.dpaneInitialPaths = [];
+vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), { window, document, performance, setTimeout, clearTimeout, requestAnimationFrame: fn => fn() });
+window.dirGroup.externalAccepted(50);
+window.dirGroup.openExternalRequest({ sequence: 50, path: "/a", listing: { path: "/a", entries: [] } });
+assert.equal(externalCompleteCalls.at(-1).sequence, 50);
+const requestSidebar = ids["#external-sidebar"].children[0];
+const requestSidebarId = requestSidebar.dataset.paneId;
+assert.equal(requestSidebar.querySelector(".path").value, "/a");
+window.dirGroup.openExternalRequest({ sequence: 51, path: "/b", listing: { path: "/b", entries: [] } });
+window.dirGroup.openExternalRequest({ sequence: 52, path: "/c", listing: { path: "/c", entries: [] } });
+assert.equal(requestSidebar.querySelector(".path").value, "/c");
+requestSidebar.querySelector(".back").fire("click");
+assert.equal(directoryCalls.at(-1).path, "/b");
+const externalBack = directoryCalls.at(-1);
+window.dirGroup.receiveDirectory({ paneId: requestSidebarId, requestId: externalBack.requestId, path: "/b", entries: [] });
+requestSidebar.querySelector(".back").fire("click");
+assert.equal(directoryCalls.at(-1).path, "/a");
+const externalBackA = directoryCalls.at(-1);
+window.dirGroup.receiveDirectory({ paneId: requestSidebarId, requestId: externalBackA.requestId, path: "/a", entries: [] });
+const completedBeforeFailure = externalCompleteCalls.length;
+window.dirGroup.openExternalRequest({ sequence: 53, path: "/bad", listing: { error: "failed" } });
+assert.equal(externalCompleteCalls.length, completedBeforeFailure + 1);
+assert.equal(requestSidebar.querySelector(".path").value, "/a");
+assert.equal(errorLogCalls.at(-1).kind, "external");
+requestSidebar.querySelector(".path").focus();
+requestSidebar.querySelector(".path").value = "/editing";
+window.dirGroup.openExternalRequest({ sequence: 54, path: "/d", listing: { path: "/d", entries: [] } });
+assert.equal(externalCompleteCalls.at(-1).sequence, 53);
+requestSidebar.querySelector(".path").value = "/a";
+requestSidebar.querySelector(".path").fire("input");
+flush();
+assert.equal(externalCompleteCalls.at(-1).sequence, 54);
+assert.equal(requestSidebar.querySelector(".path").value, "/d");
+assert.strictEqual(document.activeElement, requestSidebar.querySelector(".path"));
+window.dirGroup.openExternalRequest({ sequence: 54, path: "/d", listing: { path: "/d", entries: [] } });
+assert.equal(externalCompleteCalls.filter(x => x.sequence === 54).length, 1);

@@ -130,29 +130,6 @@ class BatchValidationTests(unittest.TestCase):
             args = delivered.get(timeout=3)
             self.assertEqual(args[2]["path"], "/slow")
 
-    def test_close_with_validation_in_progress_requires_confirmation(self):
-        window = Mock()
-        window.file_operation_busy = False
-        window.get_application.return_value.batch_validator.pending_count.return_value = 1
-        window.run_modal_dialog.side_effect = lambda dialog: dialog.run()
-        for answer, blocked in ((app.Gtk.ResponseType.NO, True), (app.Gtk.ResponseType.YES, False)):
-            with self.subTest(answer=answer), patch.object(app.Gtk, "MessageDialog") as factory:
-                dialog = factory.return_value
-                dialog.run.return_value = answer
-                self.assertEqual(app.DirGroupWindow.on_window_delete(window, None, None), blocked)
-                dialog.set_default_response.assert_called_once_with(app.Gtk.ResponseType.NO)
-                dialog.destroy.assert_called_once()
-
-    def test_close_with_accepted_work_requires_confirmation(self):
-        window = Mock()
-        window.file_operation_busy = False
-        window.get_application.return_value.batch_validator.pending_count.return_value = 0
-        window.get_application.return_value.external_requests.pending_count.return_value = 1
-        window.run_modal_dialog.side_effect = lambda dialog: dialog.run()
-        with patch.object(app.Gtk, "MessageDialog") as factory:
-            factory.return_value.run.return_value = app.Gtk.ResponseType.NO
-            self.assertTrue(app.DirGroupWindow.on_window_delete(window, None, None))
-            factory.return_value.set_default_response.assert_called_once_with(app.Gtk.ResponseType.NO)
 
 
 if __name__ == "__main__":
