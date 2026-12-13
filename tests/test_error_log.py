@@ -127,6 +127,19 @@ class ErrorLogTests(unittest.TestCase):
             self.assertEqual(window.error_log.records, [])
             window.send_to_ui.assert_not_called()
 
+    def test_app_handler_records_external_processing_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "errors.json"
+            window = Mock(error_log=ErrorLog(path))
+            result = Mock()
+            result.get_js_value.return_value.to_json.return_value = json.dumps(
+                {"action": "record", "kind": "external", "target": "/gone", "message": "not found"})
+            app.DirGroupWindow.on_error_log_request(window, None, result)
+            record = ErrorLog(path).records[0]
+            self.assertEqual((record["kind"], record["target"], record["message"]),
+                             ("external", "/gone", "not found"))
+            self.assertEqual(window.send_to_ui.call_args.args[1]["unconfirmed"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

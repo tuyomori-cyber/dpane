@@ -40,7 +40,8 @@ class ExternalShutdownTests(unittest.TestCase):
         application.batch_validator.submit.assert_not_called()
 
     def test_abort_requires_confirmation(self):
-        window, _ = self.make_window(1, 1)
+        window, application = self.make_window(1, 1)
+        application.get_dbus_connection.return_value = None
         window.shutdown_dialog = Mock()
         with patch.object(app.Gtk, "MessageDialog"):
             window.run_modal_dialog.return_value = app.Gtk.ResponseType.NO
@@ -49,6 +50,7 @@ class ExternalShutdownTests(unittest.TestCase):
             window.run_modal_dialog.return_value = app.Gtk.ResponseType.YES
             app.DirGroupWindow.on_shutdown_response(window, None, app.Gtk.ResponseType.CLOSE)
             window.destroy.assert_called_once()
+            application.batch_validator.cancel_all.assert_called_once()
 
     def test_active_confirmation_does_not_close_automatically(self):
         window, _ = self.make_window(0, 0)

@@ -75,6 +75,65 @@ def staged_batch_test(timeout):
           "both accepted entries remain after partial response", flush=True)
 
 
+def partial_cancel_test():
+    """Prototype snapshots and serialize cancellation with batch acceptance."""
+    requests = ExternalRequests(capacity=3, concurrency=1)
+    gate = threading.Lock()
+    ready = threading.Event()
+    release = threading.Event()
+    state = {"phase": "validating", "results": [], "responses": []}
+    targets = ["/missing", "/valid", "/slow"]
+
+    def worker():
+        with gate:
+            state["results"].extend([("/missing", "rejected"), ("/valid", "validated")])
+        ready.set()
+        if not release.wait(3):
+            raise TimeoutError("test worker was not released")
+        with gate:
+            if state["phase"] != "validating":
+                return
+            state["results"].append(("/slow", "validated"))
+            accepted = requests.accept_batch(["/valid", "/slow"], "test")
+            state["phase"] = "committed"
+            state["responses"].append(("completed", accepted))
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    try:
+        assert ready.wait(2)
+        with gate:
+            assert state["phase"] == "validating"
+            state["phase"] = "cancelled"
+            snapshot = list(state["results"])
+            state["responses"].append(("cancelled", snapshot))
+        release.set()
+        thread.join(timeout=3)
+        assert not thread.is_alive()
+        assert state["responses"] == [("cancelled", [("/missing", "rejected"), ("/valid", "validated")])]
+        assert requests.pending_count() == 0
+        print("partial cancellation prototype: known rejection retained; validated target is not accepted; "
+              f"unvalidated targets {targets[len(snapshot):]}; late result ignored", flush=True)
+    finally:
+        release.set()
+        thread.join(timeout=3)
+
+    # The other ordering is already committed and must not be described as
+    # cancelled or accepted for a second time.
+    state = {"phase": "validating", "responses": []}
+    with gate:
+        accepted = requests.accept_batch(["/valid", "/slow"], "test")
+        state["phase"] = "committed"
+        state["responses"].append(("completed", accepted))
+    with gate:
+        if state["phase"] == "validating":
+            state["phase"] = "cancelled"
+            state["responses"].append(("cancelled", []))
+    assert state["responses"] == [("completed", accepted)]
+    assert all(accepted) and requests.pending_count() == 2
+    print("commit-first prototype: committed batch retained; cancellation sends no second response", flush=True)
+
+
 def blocked_thread_child(fifo):
     pool = ThreadPoolExecutor(max_workers=1)
     entered = threading.Event()
@@ -149,6 +208,7 @@ def main():
         return 0
     for timeout in (0.1, 0.3):
         staged_batch_test(timeout)
+    partial_cancel_test()
     with tempfile.TemporaryDirectory(prefix="dpane-blocked-test-") as temporary:
         worker_cleanup_test(Path(temporary))
     return 0

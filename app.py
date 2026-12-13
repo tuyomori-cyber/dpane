@@ -719,7 +719,7 @@ class DirGroupWindow(Gtk.ApplicationWindow):
             action = request.get("action")
             if action == "record":
                 kind, target, message = (request.get(key) for key in ("kind", "target", "message"))
-                if (kind not in ("directory", "bookmark", "open", "file_operation")
+                if (kind not in ("directory", "bookmark", "open", "file_operation", "external")
                         or not isinstance(target, str) or not isinstance(message, str)
                         or len(target) > 65536 or len(message) > 65536):
                     return
@@ -941,9 +941,35 @@ class DirGroupWindow(Gtk.ApplicationWindow):
             self.shutdown_confirmation = False
             confirm.destroy()
         if accepted:
+            self.shutdown_confirmation = True
             self.shutdown_dialog.destroy()
             self.shutdown_dialog = None
-            self.destroy()
+            application = self.get_application()
+            application.batch_validator.cancel_all()
+            connection = application.get_dbus_connection()
+            finished = False
+
+            def finish(*_args):
+                nonlocal finished
+                if not finished:
+                    finished = True
+                    self.destroy()
+                return False
+
+            if connection is None:
+                finish()
+            else:
+                def flushed(conn, result, _data):
+                    try:
+                        conn.flush_finish(result)
+                    except Exception:
+                        pass
+                    finish()
+                GLib.timeout_add(1000, finish)
+                try:
+                    connection.flush(None, flushed, None)
+                except Exception:
+                    finish()
 
     def on_file_operation_request(self, _manager, result) -> None:
         pane_id = None
@@ -1197,7 +1223,7 @@ class DirGroupApplication(Gtk.Application):
         self.initial_paths: list[str] | None = [] if empty_start else None
         self.initial_errors: list[external_targets.TargetResult] = []
         self.shutting_down = False
-        self.batch_validator = external_batch_validation.BatchValidator(GLib.idle_add)
+        self.batch_validator = external_batch_validation.ProcessBatchValidator(GLib)
         # Temporary bounds until resource limits are settled by testing.
         self.external_requests = external_requests.ExternalRequests(capacity=256, concurrency=1)
 
@@ -1246,9 +1272,14 @@ class DirGroupApplication(Gtk.Application):
         def complete(batch):
             try:
                 self.finish_external_batch(reply, batch)
-                respond(reply.status, "".join(reply.messages))
             except Exception as error:
-                respond(3, f"Dpane: 受付結果を確定できません: {error}\n")
+                reply.status = 3
+                reply.messages = [f"Dpane: 受付結果を確定できません: {error}\n"]
+            try:
+                respond(reply.status, "".join(reply.messages))
+            except Exception:
+                # A disconnected caller must not stop processing other batches.
+                pass
         if not self.batch_validator.submit(parsed, cwd, complete):
             respond(1, "Dpane: 外部要求の検証待ちが上限に達しました。\n")
             return
@@ -1300,8 +1331,15 @@ class DirGroupApplication(Gtk.Application):
                               batch: external_batch_validation.ValidatedBatch) -> None:
         window = self.props.active_window
         if batch.error:
+            if batch.cancelled:
+                for result in batch.results:
+                    detail = result.error or "検証済み・受付未確定"
+                    command_line.printerr_literal(f"Dpane: {result.argument}: {detail}\n")
+                for argument in batch.arguments[len(batch.results):]:
+                    command_line.printerr_literal(f"Dpane: {argument}: 検証未完了\n")
             command_line.printerr_literal(f"Dpane: {batch.error}\n")
-            command_line.set_exit_status(3)
+            command_line.printerr_literal("Dpane: このバッチは受理されていません。\n")
+            command_line.set_exit_status(3 if batch.cancelled else 1)
             return
         valid = [result for result in batch.results if result.path is not None]
         rejected = [result for result in batch.results if result.error]
