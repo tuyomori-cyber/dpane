@@ -18,7 +18,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-MODES = ("wait", "abort", "probe", "restart", "saturation", "client_gone")
+MODES = ("wait", "abort", "abort_late", "probe", "restart", "saturation", "client_gone")
 TIMEOUT = 25
 
 
@@ -68,6 +68,7 @@ def fuse_server(base):
                     await trio.sleep(0.05)
             if cancel.cancelled_caught:
                 raise pyfuse3.FUSEError(errno.ETIMEDOUT)
+            (base / "fuse-released").touch()
             return await self.getattr(pyfuse3.ROOT_INODE + 1, ctx)
 
         async def opendir(self, inode, ctx):
@@ -96,6 +97,10 @@ def gui_server(base, mode):
     from gi.repository import GLib
 
     program = app.DirGroupApplication(empty_start=True)
+    if mode == "abort_late":
+        # Keep the event loop alive after the window closes so the test can
+        # observe the original child being reaped after the FUSE response.
+        program.hold()
     if mode == "client_gone":
         original_finish = program.finish_external_batch
         def finish(reply, batch):
@@ -105,6 +110,15 @@ def gui_server(base, mode):
     write_marker(base / "gui-pid", str(os.getpid()))
 
     def tick():
+        if mode == "abort_late" and (base / "inspect").exists():
+            if program.batch_validator.children:
+                return True
+            result = {"next_sequence": program.external_requests._next_sequence,
+                      "pending_batches": program.batch_validator.pending_count(),
+                      "pending_requests": program.external_requests.pending_count()}
+            write_marker(base / "late-state", json.dumps(result))
+            program.quit()
+            return False
         window = program.props.active_window
         if not window:
             return True
@@ -116,12 +130,12 @@ def gui_server(base, mode):
                       "requests": program.external_requests.pending_count(),
                       "dialog": window.shutdown_dialog is not None}
             write_marker(base / "waiting", json.dumps(result))
-        if mode == "abort" and window.shutdown_dialog and (base / "abort").exists():
+        if mode in ("abort", "abort_late") and window.shutdown_dialog and (base / "abort").exists():
             # Exercise the actual confirmation handler without manual clicks.
             window.run_modal_dialog = lambda _dialog: app.Gtk.ResponseType.YES
             window.on_shutdown_response(window.shutdown_dialog, app.Gtk.ResponseType.CLOSE)
             (base / "abort-handled").touch()
-            return False
+            return mode == "abort_late"
         return True
 
     program.connect("activate", lambda *_args: GLib.timeout_add(50, tick))
@@ -200,7 +214,7 @@ def scenario(mode):
         wait_for(lambda: (base / "gui-ready").exists(), "試験GUI起動", (fuse, gui))
         gui_pid = int((base / "gui-pid").read_text(encoding="utf-8"))
         targets = [str(mount / ("slow0" if mode == "saturation" else "slow"))]
-        if mode == "abort":
+        if mode in ("abort", "abort_late"):
             targets = [str(base / "missing"), str(base), *targets]
         client = subprocess.Popen([sys.executable, str(ROOT / "dpane"), *targets], env=env,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -314,6 +328,27 @@ def scenario(mode):
                 raise RuntimeError(f"待機後の受付が不正です: {client.returncode} {err}")
             gui.wait(timeout=15)
             print("OK wait: FUSE応答まで待機し、受付0と処理完了後の終了を確認", flush=True)
+        elif mode == "abort_late":
+            (base / "abort").touch()
+            wait_for(lambda: (base / "abort-handled").exists(), "明示中止操作", (fuse, gui))
+            _out, err = client.communicate(timeout=5)
+            if (client.returncode != 3 or "中止" not in err or "受理されていません" not in err
+                    or str(base / "missing") not in err or "検証済み・受付未確定" not in err
+                    or "検証未完了" not in err):
+                raise RuntimeError(f"中止後の結果が不正です: {client.returncode} {err}")
+            if not Path(f"/proc/{origin_pid}").exists() or gui.poll() is not None:
+                raise RuntimeError("FUSE解除前に検証子または試験GUIが消えました")
+            (base / "release").touch()
+            wait_for(lambda: (base / "fuse-released").exists(), "FUSE遅延応答", (fuse, gui))
+            (base / "inspect").touch()
+            wait_for(lambda: (base / "late-state").exists(), "遅延応答後の子回収と状態確認", (fuse, gui))
+            result = json.loads((base / "late-state").read_text(encoding="utf-8"))
+            if result != {"next_sequence": 1, "pending_batches": 0, "pending_requests": 0}:
+                raise RuntimeError(f"中止後の受付状態が不正です: {result}")
+            gui.wait(timeout=10)
+            if gui.returncode != 0:
+                raise RuntimeError(f"試験GUIが異常終了しました: {gui.returncode}")
+            print(f"OK abort_late: FUSE復旧・検証子回収後も未受付、CLI 3: {result}", flush=True)
         else:
             (base / "abort").touch()
             deadline = time.monotonic() + 5
@@ -402,7 +437,7 @@ def main():
     if not shutil.which("fusermount3") or not shutil.which("dbus-run-session"):
         print("fusermount3 と dbus-run-session が必要です。", file=sys.stderr)
         return 2
-    for mode in ("wait", "abort", "restart", "saturation", "client_gone"):
+    for mode in ("wait", "abort", "abort_late", "restart", "saturation", "client_gone"):
         print(f"実行中: {mode}", flush=True)
         result = subprocess.run(["dbus-run-session", "--", sys.executable, __file__, "--scenario", mode], timeout=100)
         if result.returncode:
