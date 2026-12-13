@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FAULT_MODES = ("ipc_partial", "ipc_oversize", "worker_exit", "slot_symlink", "slot_permissions",
                "slot_missing_race", "slot_replace_race", "spawn_failure")
 HANDOFF_MODES = ("parent_before_spawn", "parent_during_handoff")
-MODES = ("cancel_first", "complete_first", "client_disconnect", "late_result", "disconnect_flush", "disconnect_flush_timeout",
+MODES = ("cancel_first", "complete_first", "race_completion_cancel", "client_disconnect", "partial_reply_disconnect", "late_result", "disconnect_flush", "disconnect_flush_timeout",
          "fifo_wait", *FAULT_MODES, *HANDOFF_MODES)
 
 
@@ -274,6 +274,7 @@ def scenario(mode):
         gui = None
         client = None
         later = None
+        proxy = None
         bus_pid = None
         bus_paused = False
         bus_guard = None
@@ -298,9 +299,44 @@ def scenario(mode):
             if mode == "fifo_wait":
                 first_target.mkdir()
                 second_target.mkdir()
-            client = subprocess.Popen([sys.executable, str(ROOT / "dpane"), str(first_target)], env=env,
+            client_env = env.copy()
+            client_command = [sys.executable, str(ROOT / "dpane"), str(first_target)]
+            if mode == "partial_reply_disconnect":
+                proxy = subprocess.Popen([sys.executable, str(ROOT / "tests/experiments/dbus_partial_proxy.py"),
+                                          str(base), env["DBUS_SESSION_BUS_ADDRESS"]], env=env)
+                wait_for(lambda: (base / "proxy-ready").exists(), "proxy ready", (gui, proxy))
+                client_env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={base / 'proxy.sock'}"
+                client_command = ["strace", "-f", "-xx", "-s", "256", "-e", "trace=read,recvmsg,recvfrom",
+                                  "-o", str(base / "client.trace"), *client_command]
+            client = subprocess.Popen(client_command, env=client_env, start_new_session=mode == "partial_reply_disconnect",
                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             (base / "client-pid").write_text(str(client.pid), encoding="utf-8")
+            if mode == "partial_reply_disconnect":
+                wait_for(lambda: (base / "done-received").exists(), "validation pending", (gui, client, proxy))
+                (base / "release").touch()
+                _, err = client.communicate(timeout=15)
+                proxy.wait(timeout=5)
+                if proxy.returncode != 0 or client.returncode != 3 or "要求送信後" not in err or "重複" not in err:
+                    raise RuntimeError(f"partial reply outcome: proxy={proxy.returncode}, CLI={client.returncode}, {err}")
+                prefix = bytes.fromhex((base / "partial-prefix").read_text(encoding="ascii"))
+                size = int((base / "partial-size").read_text(encoding="ascii"))
+                trace = (base / "client.trace").read_text(encoding="utf-8", errors="replace")
+                escaped = "".join(f"\\x{byte:02x}" for byte in prefix)
+                if len(prefix) != 16 or size <= len(prefix) or escaped not in trace:
+                    raise RuntimeError(f"partial reply was not observed in a CLI read: {len(prefix)}/{size}")
+                (base / "inspect").touch()
+                wait_for(lambda: (base / "result").exists(), "partial reply inspection", (gui,))
+                result = json.loads((base / "result").read_text(encoding="utf-8"))
+                expected = {"finished": [{"cancelled": False, "status": 0}],
+                            "next_sequence": 2, "pending_batches": 0}
+                if result != expected:
+                    raise RuntimeError(f"partial reply acceptance state: {result}")
+                gui.wait(timeout=10)
+                if gui.returncode != 0:
+                    raise RuntimeError(f"GUI exited abnormally: {gui.returncode}")
+                print(f"OK partial_reply_disconnect: CLI read {len(prefix)}/{size} reply bytes, "
+                      f"returned 3 without resend; state={result}", flush=True)
+                return
             if mode == "late_result":
                 wait_for(lambda: (base / "late-worker-waiting").exists(), "late worker ready", (gui, client))
                 (base / "shutdown").touch()
@@ -513,6 +549,29 @@ def scenario(mode):
             wait_for(lambda: (base / "done-received").exists(), "validation result", (gui, client))
             (base / "shutdown").touch()
             wait_for(lambda: (base / "waiting").exists(), "shutdown wait", (gui, client))
+            if mode == "race_completion_cancel":
+                # Release the child and offer cancellation without waiting for
+                # either event to win. The GLib owner loop resolves the race.
+                (base / "release").touch()
+                (base / "abort").touch()
+                _, err = client.communicate(timeout=10)
+                if client.returncode not in (0, 3):
+                    raise RuntimeError(f"race reply: {client.returncode} {err}")
+                if client.returncode == 3 and "受理されていません" not in err:
+                    raise RuntimeError(f"race cancellation reply: {err}")
+                (base / "inspect").touch()
+                wait_for(lambda: (base / "result").exists(), "race inspection", (gui,))
+                result = json.loads((base / "result").read_text(encoding="utf-8"))
+                cancelled = client.returncode == 3
+                expected = {"finished": [{"cancelled": cancelled, "status": client.returncode}],
+                            "next_sequence": 1 if cancelled else 2, "pending_batches": 0}
+                if result != expected:
+                    raise RuntimeError(f"race state: {result}, expected {expected}")
+                gui.wait(timeout=10)
+                if gui.returncode != 0:
+                    raise RuntimeError(f"GUI exited abnormally: {gui.returncode}")
+                print(f"OK race_completion_cancel: client={client.returncode} state={result}", flush=True)
+                return
             if mode == "complete_first":
                 (base / "release").touch()
                 _, err = client.communicate(timeout=10)
@@ -556,10 +615,10 @@ def scenario(mode):
                     bus_guard.terminate()
                 bus_guard.wait(timeout=5)
             (base / "release").touch()
-            for process in (client, later, gui, display):
+            for process in (client, later, proxy, gui, display):
                 if process and process.poll() is None:
-                    if process is display:
-                        # Include the gdb inferior when debugger mode is used.
+                    if process is display or (process is client and mode == "partial_reply_disconnect"):
+                        # Include the debugger or tracer's child process.
                         os.killpg(process.pid, signal.SIGKILL)
                     else:
                         process.kill()

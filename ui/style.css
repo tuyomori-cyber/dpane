@@ -135,6 +135,11 @@ button:disabled:hover { background: #303746; border-color: #4b566a; }
 .app-header, #pane-bar, .pane-header, .file-menu, .bookmark-context, .path-completions, .help-page-content { zoom: var(--ui-scale, 1); }
 .status-row, .entry-list { zoom: var(--pane-scale, 1); }
 
-#external-sidebar { display: flex; flex: 0 1 360px; min-width: 0; padding: 6px 6px 6px 0; background: #101318; }
+#external-sidebar { display: flex; flex: 0 1 360px; min-width: 0; max-width: calc(100% - 80px); padding: 6px 6px 6px 0; background: #101318; }
 #external-sidebar[hidden] { display: none; }
 #external-sidebar > .pane { flex: 1 1 0; }
+#sidebar-resizer { flex: 0 0 6px; cursor: col-resize; background: #343e4c; touch-action: none; }
+#sidebar-resizer:hover, #sidebar-resizer:focus { background: #76aee9; }
+#sidebar-resizer[hidden] { display: none; }
+.external-pending-notice { position: absolute; right: 8px; bottom: 8px; z-index: 4; padding: 5px 8px; border: 1px solid #8bc2fa; border-radius: 4px; background: #243c57; color: #fff; }
+.external-pending-notice[hidden] { display: none; }

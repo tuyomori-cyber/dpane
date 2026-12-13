@@ -17,6 +17,8 @@
         <summary>表示</summary>
         <div class="view-menu-panel">
           <button id="toggle-external-sidebar" type="button" aria-expanded="false">外部要求サイドバー</button>
+          <button id="add-normal-pane" type="button">通常ペインを追加</button>
+          <button id="open-sidebar-normal" type="button">サイドバーのフォルダを通常ペインで開く</button>
           <label for="startup-pane-count">起動時のペイン数</label>
           <select id="startup-pane-count">
             <option value="1">1</option>
@@ -56,6 +58,7 @@
   </div>
   <div class="work-area">
     <main id="workspace" aria-label="ファイルペイン"></main>
+    <div id="sidebar-resizer" role="separator" aria-label="サイドバーの幅を変更" aria-orientation="vertical" tabindex="0" hidden></div>
     <aside id="external-sidebar" aria-label="外部要求サイドバー" hidden></aside>
   </div>
   <section id="shortcut-page" class="help-page" role="dialog" aria-modal="true" aria-labelledby="shortcut-page-title" hidden>

@@ -11,7 +11,7 @@ class ViewSettingsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "dpane" / "settings.json"
             settings = {"uiScale": 130, "paneScale": 90, "showHiddenEntries": False, "showShortcutHints": False,
-                        "startupPaneCount": 4, "maxVisiblePanes": 12}
+                        "startupPaneCount": 4, "maxVisiblePanes": 12, "sidebarWidth": 480}
             app.save_view_settings(path, settings)
             self.assertEqual(app.load_view_settings(path), settings)
             self.assertEqual(json.loads(path.read_text()), settings)
@@ -26,7 +26,13 @@ class ViewSettingsTests(unittest.TestCase):
                                         "showShortcutHints": "false", "startupPaneCount": 5}), encoding="utf-8")
             self.assertEqual(app.load_view_settings(path),
                              {"uiScale": 100, "paneScale": 100, "showHiddenEntries": False, "showShortcutHints": True,
-                              "startupPaneCount": 3, "maxVisiblePanes": 8})
+                              "startupPaneCount": 3, "maxVisiblePanes": 8, "sidebarWidth": 360})
+
+    def test_sidebar_width_validation(self):
+        for width in (140, 480, 4000):
+            self.assertEqual(app.validate_view_settings({"sidebarWidth": width})["sidebarWidth"], width)
+        for width in (139, 4001, True, 1.5, "480"):
+            self.assertEqual(app.validate_view_settings({"sidebarWidth": width})["sidebarWidth"], 360)
 
     def test_visible_pane_limit_validation(self):
         for valid in (0, 1, 8, 999):

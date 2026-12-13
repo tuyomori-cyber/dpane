@@ -6,13 +6,14 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
 HERE = Path(__file__).resolve().parent
-SCENARIOS = ("cancel_first", "complete_first", "client_disconnect", "late_result", "disconnect_flush", "disconnect_flush_timeout", "fifo_wait", "ipc_partial", "ipc_oversize",
+SCENARIOS = ("cancel_first", "complete_first", "race_completion_cancel", "client_disconnect", "partial_reply_disconnect", "late_result", "disconnect_flush", "disconnect_flush_timeout", "fifo_wait", "ipc_partial", "ipc_oversize",
              "worker_exit", "slot_symlink", "slot_permissions", "slot_missing_race", "slot_replace_race",
              "spawn_failure", "parent_before_spawn", "parent_during_handoff")
 
@@ -126,6 +127,8 @@ def main():
         parser.error("--repeat must be between 1 and 100")
     if args.gdb and args.backend != "broadway":
         parser.error("--gdb is available only with --backend broadway")
+    if args.backend == "x11" and shutil.which(args.xvfb) is None:
+        parser.error(f"Xvfb executable was not found: {args.xvfb}")
     output = Path(tempfile.mkdtemp(prefix="dpane-validation-diagnostics-"))
     print(f"Diagnostic logs: {output}", flush=True)
     print("Logs can contain temporary paths and environment-specific diagnostic messages.", flush=True)

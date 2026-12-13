@@ -51,7 +51,7 @@ class Element {
 }
 
 const workspace = new Element("main");
-const ids = { "#workspace": workspace, "#external-sidebar": new Element(), "#toggle-external-sidebar": new Element(), "#ui-scale": new Element(), "#ui-scale-value": new Element(), "#show-hidden-entries": new Element(), "#show-shortcut-hints": new Element(), "#show-all-errors": new Element(), "#startup-pane-count": new Element(), "#max-visible-panes": new Element(), "#pane-bar": new Element(), "#error-log-button": new Element(), "#error-log-panel": new Element(), "#minimized-button": new Element(), "#minimized-list": new Element(), ".view-menu": new Element(), ".help-menu": new Element(), ".settings-menu": new Element(), "#reset-keybindings": new Element(), "#shortcut-menu-key": new Element(), "#shortcut-page": new Element(), "#open-shortcuts": new Element(), "#close-shortcuts": new Element(), "#bookmark-menu-button": new Element(), "#bookmark-popup": new Element() };
+const ids = { "#workspace": workspace, "#external-sidebar": new Element(), "#sidebar-resizer": new Element(), "#add-normal-pane": new Element(), "#open-sidebar-normal": new Element(), "#toggle-external-sidebar": new Element(), "#ui-scale": new Element(), "#ui-scale-value": new Element(), "#show-hidden-entries": new Element(), "#show-shortcut-hints": new Element(), "#show-all-errors": new Element(), "#startup-pane-count": new Element(), "#max-visible-panes": new Element(), "#pane-bar": new Element(), "#error-log-button": new Element(), "#error-log-panel": new Element(), "#minimized-button": new Element(), "#minimized-list": new Element(), ".view-menu": new Element(), ".help-menu": new Element(), ".settings-menu": new Element(), "#reset-keybindings": new Element(), "#shortcut-menu-key": new Element(), "#shortcut-page": new Element(), "#open-shortcuts": new Element(), "#close-shortcuts": new Element(), "#bookmark-menu-button": new Element(), "#bookmark-popup": new Element() };
 ids["#external-sidebar"].hidden = true;
 ids["#bookmark-popup"].hidden = true;
 ids["#minimized-list"].hidden = true;
@@ -987,3 +987,91 @@ assert.equal(requestSidebar.querySelector(".path").value, "/d");
 assert.strictEqual(document.activeElement, requestSidebar.querySelector(".path"));
 window.dirGroup.openExternalRequest({ sequence: 54, path: "/d", listing: { path: "/d", entries: [] } });
 assert.equal(externalCompleteCalls.filter(x => x.sequence === 54).length, 1);
+
+// Closing the last normal pane leaves a visible sidebar usable; closing that
+// last remaining sidebar requests the normal application shutdown.
+ids["#external-sidebar"].replaceChildren();
+ids["#external-sidebar"].hidden = true;
+window.dpaneInitialPaths = ["/initial"];
+vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), { window, document, performance, setTimeout, clearTimeout, requestAnimationFrame: fn => fn() });
+ids["#toggle-external-sidebar"].events.click.at(-1)();
+const finalSidebar = ids["#external-sidebar"].children[0];
+const closeCount = closeCalls.length;
+find(workspace, node => node.className === "pane")[0].querySelector(".close-pane").fire("click");
+assert.equal(closeCalls.length, closeCount);
+assert.equal(ids["#external-sidebar"].hidden, false);
+assert.equal(find(workspace, node => node.className === "pane").length, 0);
+assert.strictEqual(document.activeElement, finalSidebar);
+finalSidebar.querySelector(".close-pane").fire("click");
+assert.equal(closeCalls.length, closeCount + 1);
+assert.equal(ids["#external-sidebar"].hidden, false);
+
+// New arrivals reopen a hidden sidebar immediately, while its edited path is
+// preserved and accepted requests remain ordered until editing is cancelled.
+ids["#external-sidebar"].replaceChildren();
+ids["#external-sidebar"].hidden = true;
+window.dpaneInitialPaths = ["/normal"];
+vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), { window, document, performance, setTimeout, clearTimeout, requestAnimationFrame: fn => fn() });
+const normalForPending = find(workspace, node => node.className === "pane")[0];
+window.dirGroup.receiveDirectory({ paneId: normalForPending.dataset.paneId, path: "/normal", entries: [] });
+normalForPending.querySelector(".path").focus();
+normalForPending.querySelector(".path").value = "/normal-editing";
+window.dirGroup.externalAccepted(1);
+const pendingSidebar = ids["#external-sidebar"].children[0];
+assert.equal(ids["#external-sidebar"].hidden, false);
+assert.equal(pendingSidebar.querySelector(".external-pending-notice").hidden, false);
+window.dirGroup.openExternalRequest({ sequence: 1, path: "/a", listing: { path: "/a", entries: [] } });
+assert.equal(pendingSidebar.querySelector(".path").value, "/a");
+assert.equal(normalForPending.querySelector(".path").value, "/normal-editing");
+assert.strictEqual(document.activeElement, normalForPending.querySelector(".path"));
+assert.equal(pendingSidebar.querySelector(".external-pending-notice").hidden, true);
+pendingSidebar.querySelector(".path").focus();
+pendingSidebar.querySelector(".path").value = "/editing";
+window.dirGroup.externalAccepted(2);
+window.dirGroup.openExternalRequest({ sequence: 2, path: "/b", listing: { path: "/b", entries: [] } });
+ids["#toggle-external-sidebar"].events.click.at(-1)();
+assert.equal(ids["#external-sidebar"].hidden, true);
+window.dirGroup.externalAccepted(3);
+assert.equal(ids["#external-sidebar"].hidden, false);
+assert.equal(pendingSidebar.querySelector(".path").value, "/editing");
+assert.equal(pendingSidebar.querySelector(".external-pending-notice").hidden, false);
+pendingSidebar.querySelector(".path").fire("keydown", { key: "Escape" });
+flush();
+assert.equal(pendingSidebar.querySelector(".path").value, "/b");
+assert.equal(pendingSidebar.querySelector(".external-pending-notice").hidden, false);
+window.dirGroup.openExternalRequest({ sequence: 3, path: "/c", listing: { path: "/c", entries: [] } });
+assert.equal(pendingSidebar.querySelector(".path").value, "/c");
+assert.equal(pendingSidebar.querySelector(".external-pending-notice").hidden, true);
+assert.deepEqual(externalCompleteCalls.slice(-3).map(call => call.sequence), [1, 2, 3]);
+ids["#open-sidebar-normal"].events.click.at(-1)();
+assert.equal(directoryCalls.at(-1).path, "/c");
+assert.equal(ids["#external-sidebar"].hidden, false);
+
+// The boundary supports pointer and keyboard resizing and persists the value.
+ids["#external-sidebar"].parentElement = { getBoundingClientRect: () => ({ width: 1000, right: 1000 }) };
+const resizer = ids["#sidebar-resizer"];
+resizer.events.pointerdown.at(-1)({ button: 0, pointerId: 99, preventDefault() {} });
+resizer.events.pointermove.at(-1)({ pointerId: 99, clientX: 520 });
+resizer.events.pointerup.at(-1)({ pointerId: 99 });
+assert.equal(ids["#external-sidebar"].style.flexBasis, "480px");
+assert.equal(settingsCalls.at(-1).sidebarWidth, 480);
+resizer.events.keydown.at(-1)({ key: "ArrowLeft", preventDefault() {} });
+assert.equal(settingsCalls.at(-1).sidebarWidth, 500);
+
+// Typing into a newly opened sidebar before its first listing is also protected.
+ids["#external-sidebar"].replaceChildren();
+ids["#external-sidebar"].hidden = true;
+window.dpaneInitialPaths = ["/normal"];
+vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), { window, document, performance, setTimeout, clearTimeout, requestAnimationFrame: fn => fn() });
+window.dirGroup.externalAccepted(1);
+const firstSidebar = ids["#external-sidebar"].children[0];
+firstSidebar.querySelector(".path").focus();
+firstSidebar.querySelector(".path").value = "/typing";
+const beforeFirstCompletion = externalCompleteCalls.length;
+window.dirGroup.openExternalRequest({ sequence: 1, path: "/first", listing: { path: "/first", entries: [] } });
+assert.equal(externalCompleteCalls.length, beforeFirstCompletion);
+assert.equal(firstSidebar.querySelector(".path").value, "/typing");
+firstSidebar.querySelector(".path").fire("keydown", { key: "Escape" });
+flush();
+assert.equal(firstSidebar.querySelector(".path").value, "/first");
+assert.equal(externalCompleteCalls.length, beforeFirstCompletion + 1);

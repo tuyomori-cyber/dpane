@@ -2,7 +2,10 @@
 """Exercise the actual CLI against an isolated GUI during acceptance failure.
 
 Each scenario runs in its own D-Bus session and temporary XDG directories.
-Test-controlled validation and listing delays exercise failure and shutdown.
+The production process validator uses a controlled test child for delays;
+the disappearing-target case uses the production child and delays listing.
+Run on an isolated display, for example: xvfb-run -a /usr/bin/python3
+tests/experiments/external_disconnect.py. Confirmation is automated.
 No existing Dpane instance or user file is touched.
 """
 import json
@@ -16,7 +19,7 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-MODES = ("gui_exit", "bus_disconnect", "shutdown_wait", "shutdown_abort", "shutdown_late", "client_gone", "target_disappears")
+MODES = ("gui_exit", "bus_disconnect", "shutdown_wait", "shutdown_abort", "shutdown_partial", "client_gone", "target_disappears")
 
 
 def wait_for(predicate, message, timeout=20):
@@ -28,34 +31,59 @@ def wait_for(predicate, message, timeout=20):
     raise RuntimeError(message)
 
 
+def worker(base, mode):
+    sys.path.insert(0, str(ROOT))
+    import validation_worker
+    import external_targets
+
+    begin = validation_worker.receive()
+    cwd = Path(begin["cwd"])
+    for index in range(begin["count"]):
+        target = validation_worker.receive()
+        if mode == "shutdown_partial" and index == 0:
+            result = external_targets.validate_target(target["value"], cwd)
+            validation_worker.send({"type": "result", "index": index, "argument": result.argument,
+                                    "path": result.path, "error": result.error})
+            continue
+        (base / "received").touch()
+        wait_for(lambda: (base / "release").exists(), "検証子の解放待ちが時間切れです")
+        result = external_targets.validate_target(target["value"], cwd)
+        validation_worker.send({"type": "result", "index": index, "argument": result.argument,
+                                "path": result.path, "error": result.error})
+    validation_worker.send({"type": "done"})
+
+
 def server(base, mode):
     sys.path.insert(0, str(ROOT))
     import app
     import external_batch_validation
-    import external_targets
     from gi.repository import GLib
 
-    def validate(argument, cwd):
-        if mode == "target_disappears":
-            return external_targets.validate_target(argument, cwd)
-        if mode == "shutdown_late":
-            if argument == str(base / "missing"):
-                result = external_targets.validate_target(argument, cwd)
-                (base / "first-validated").touch()
-                return result
-            (base / "received").touch()
-            # A real FIFO blocks a filesystem operation without depending on a
-            # network mount. It does not model every network filesystem hang.
-            with (base / "blocked-fifo").open("rb", buffering=0) as stream:
-                stream.read(1)
-            return external_targets.validate_target(argument, cwd)
-        (base / "received").write_text("received", encoding="utf-8")
-        while not (base / "release").exists():
-            threading.Event().wait(0.05)
-        return external_targets.validate_target(argument, cwd)
-
     program = app.DirGroupApplication(empty_start=True)
-    program.batch_validator = external_batch_validation.BatchValidator(GLib.idle_add, validate=validate)
+    validator = program.batch_validator
+    original_start = validator._start_next
+    original_popen = subprocess.Popen
+
+    def start():
+        def spawn(args, **kwargs):
+            if mode == "target_disappears":
+                return original_popen(args, **kwargs)
+            return original_popen([sys.executable, __file__, "--worker", str(base), mode], **kwargs)
+        external_batch_validation.subprocess.Popen = spawn
+        try:
+            return original_start()
+        finally:
+            external_batch_validation.subprocess.Popen = original_popen
+
+    validator._start_next = start
+    original_message = validator._message
+
+    def message(job, value):
+        original_message(job, value)
+        if mode == "shutdown_partial" and len(job["results"]) == 1:
+            (base / "first-validated").touch()
+
+    validator._message = message
     original_listing = app.list_directory
     original_finish = program.finish_external_batch
 
@@ -91,8 +119,6 @@ def server(base, mode):
         return True
 
     def activated(*_args):
-        if mode == "shutdown_late":
-            program.hold()
         GLib.timeout_add(100, mark_ready)
 
     program.connect("activate", activated)
@@ -110,11 +136,6 @@ def server(base, mode):
                     (base / "result").write_text(json.dumps({"error": str(error)}), encoding="utf-8")
             window.web_view.run_javascript("document.querySelector('#external-sidebar .path').value", None,
                                            record_client_gone, None)
-            return False
-        if (mode == "shutdown_late" and (base / "aborted").exists() and window is None
-                and program.batch_validator.pending_count() == 0):
-            (base / "late-result").write_text(str(program.external_requests.pending_count()), encoding="utf-8")
-            program.quit()
             return False
         if (mode == "target_disappears" and window and (base / "release").exists()
                 and program.external_requests.pending_count() == 0
@@ -137,9 +158,6 @@ def server(base, mode):
             # requiring a human to interact with this disposable window.
             window.run_modal_dialog = lambda _dialog: app.Gtk.ResponseType.YES
             window.on_shutdown_response(window.shutdown_dialog, app.Gtk.ResponseType.CLOSE)
-            if mode == "shutdown_late":
-                (base / "aborted").touch()
-                return True
             return False
         return True
 
@@ -153,10 +171,11 @@ def scenario(mode):
         env = os.environ.copy()
         env["XDG_CONFIG_HOME"] = str(base / "config")
         env["XDG_STATE_HOME"] = str(base / "state")
+        runtime = base / "runtime"
+        runtime.mkdir(mode=0o700)
+        env["XDG_RUNTIME_DIR"] = str(runtime)
         target = base / "target"
         target.mkdir()
-        if mode == "shutdown_late":
-            os.mkfifo(base / "blocked-fifo")
         gui = subprocess.Popen([sys.executable, __file__, "--server", str(base), mode], env=env)
         client = None
         try:
@@ -170,7 +189,7 @@ def scenario(mode):
                                        capture_output=True, text=True, timeout=10)
                 if first.returncode != 0:
                     raise RuntimeError(f"初期要求に失敗しました: {first.stderr}")
-            targets = [str(base / "missing"), str(target)] if mode == "shutdown_late" else [str(target)]
+            targets = [str(base / "missing"), str(target)] if mode == "shutdown_partial" else [str(target)]
             client = subprocess.Popen([sys.executable, str(ROOT / "dpane"), *targets],
                                       env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             wait_for(lambda: (base / "received").exists() or client.poll() is not None,
@@ -212,20 +231,19 @@ def scenario(mode):
                     raise RuntimeError(f"終了中の拒否が不正です: {rejected.returncode}, {rejected.stderr!r}")
                 if client.poll() is not None or gui.poll() is not None:
                     raise RuntimeError("検証中の要求を待たずに終了しました")
+                if mode == "shutdown_partial":
+                    wait_for(lambda: (base / "first-validated").exists(), "部分結果の受信待ちが時間切れです")
                 (base / ("release" if mode == "shutdown_wait" else "abort")).touch()
-                if mode == "shutdown_late":
-                    if not (base / "first-validated").exists():
-                        raise RuntimeError("先行する不正対象が検証されていません")
-                    wait_for(lambda: (base / "aborted").exists(), "終了中止待ちが時間切れです")
-                    with (base / "blocked-fifo").open("wb", buffering=0) as stream:
-                        stream.write(b"x")
+                if mode == "shutdown_partial":
                     stdout, stderr = client.communicate(timeout=15)
-                    wait_for(lambda: (base / "late-result").exists(), "遅延結果の処理が時間切れです")
-                    if (client.returncode != 3 or "受付結果を確定できません" not in stderr
-                            or (base / "late-result").read_text(encoding="utf-8") != "0"):
-                        raise RuntimeError(f"遅延結果またはCLI応答が不正です: {client.returncode}, {stderr!r}")
-                    detail = "あり" if str(base / "missing") in stderr else "なし"
-                    print(f"OK shutdown_late: 遅延結果は未受理、混在バッチは結果不明3（検証済みエラー詳細: {detail}）", flush=True)
+                    if (client.returncode != 3 or "受理されていません" not in stderr
+                            or str(base / "missing") not in stderr or str(target) not in stderr
+                            or "検証未完了" not in stderr):
+                        raise RuntimeError(f"部分結果またはCLI応答が不正です: {client.returncode}, {stderr!r}")
+                    gui.wait(timeout=15)
+                    if gui.returncode != 0:
+                        raise RuntimeError(f"GUIが異常終了しました: {gui.returncode}")
+                    print("OK shutdown_partial: 中止3、検証済みエラーと未完了対象を通知", flush=True)
                     return 0
             elif mode == "gui_exit":
                 gui.kill()
@@ -236,12 +254,20 @@ def scenario(mode):
                 if client.returncode != 0:
                     raise RuntimeError(f"待機中の受付結果が不正です: {client.returncode}, {stderr!r}")
                 gui.wait(timeout=15)
+                if gui.returncode != 0:
+                    raise RuntimeError(f"GUIが異常終了しました: {gui.returncode}")
                 print("OK shutdown_wait: 新規要求を拒否し、検証・受付済み処理を待って終了", flush=True)
+                return 0
+            if mode == "shutdown_abort":
+                if client.returncode != 3 or "受理されていません" not in stderr:
+                    raise RuntimeError(f"中止応答が不正です: {client.returncode}, {stderr!r}")
+                gui.wait(timeout=15)
+                if gui.returncode != 0:
+                    raise RuntimeError(f"GUIが異常終了しました: {gui.returncode}")
+                print("OK shutdown_abort: 明示中止を未受付3で通知", flush=True)
                 return 0
             if client.returncode != 3 or "要求送信後" not in stderr or "重複" not in stderr:
                 raise RuntimeError(f"受付結果不明の通知が不正です: {client.returncode}, {stdout!r}, {stderr!r}")
-            if mode == "shutdown_abort":
-                gui.wait(timeout=15)
             # An automatic resend could start a new GUI. Check the bus owner
             # after the client has returned, using the real CLI helper.
             sys.path.insert(0, str(ROOT))
@@ -253,6 +279,7 @@ def scenario(mode):
             print(f"OK {mode}: 送信後の結果不明を終了コード3で通知、GUIの自動再起動なし", flush=True)
             return 0
         finally:
+            (base / "release").touch()
             for process in (client, gui):
                 if process is not None and process.poll() is None:
                     process.kill()
@@ -261,6 +288,8 @@ def scenario(mode):
 
 
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--worker" and sys.argv[3] in MODES:
+        return worker(Path(sys.argv[2]), sys.argv[3])
     if len(sys.argv) == 4 and sys.argv[1] == "--server" and sys.argv[3] in MODES:
         return server(Path(sys.argv[2]), sys.argv[3])
     if len(sys.argv) == 3 and sys.argv[1] == "--scenario" and sys.argv[2] in MODES:

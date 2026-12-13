@@ -89,7 +89,7 @@ _inline_ui_file = None
 ICON_FILES = tuple(APP_DIR / "icon" / f"window-{size}.png" for size in (16, 32, 48, 64, 128))
 MAX_ENTRIES = 1_000
 DEFAULT_VIEW_SETTINGS = {"uiScale": 100, "paneScale": 100, "showHiddenEntries": True, "showShortcutHints": True,
-                         "startupPaneCount": 3, "maxVisiblePanes": 8}
+                         "startupPaneCount": 3, "maxVisiblePanes": 8, "sidebarWidth": 360}
 DEFAULT_INITIAL_PANE_IDS = {"1", "2", "3"}
 
 
@@ -139,6 +139,9 @@ def validate_view_settings(value: object) -> dict[str, object]:
     max_visible_panes = value.get("maxVisiblePanes")
     if type(max_visible_panes) is int and 0 <= max_visible_panes <= 999:
         settings["maxVisiblePanes"] = max_visible_panes
+    sidebar_width = value.get("sidebarWidth")
+    if type(sidebar_width) is int and 140 <= sidebar_width <= 4000:
+        settings["sidebarWidth"] = sidebar_width
     return settings
 
 

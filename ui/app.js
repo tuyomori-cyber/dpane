@@ -52,6 +52,9 @@
   const workspace = document.querySelector("#workspace");
   const sidebar = document.querySelector("#external-sidebar");
   const sidebarButton = document.querySelector("#toggle-external-sidebar");
+  const sidebarResizer = document.querySelector("#sidebar-resizer");
+  const addNormalButton = document.querySelector("#add-normal-pane");
+  const openSidebarNormalButton = document.querySelector("#open-sidebar-normal");
   // Number shortcuts remain limited to eight when the pane retention limit changes.
   const PANE_SHORTCUT_COUNT = 8;
   const ENTRY_COLUMN_MIN_WIDTH = 240;
@@ -87,6 +90,8 @@
   }
   let showHiddenEntries = hiddenEntriesInput.checked;
   let paneScale = initialSettings?.paneScale ?? 100;
+  let sidebarWidth = initialSettings?.sidebarWidth ?? 360;
+  sidebar.style.flexBasis = `${sidebarWidth}px`;
   document.body.style.setProperty("--ui-scale", String(Number(scaleInput.value) / 100));
   document.body.style.setProperty("--pane-scale", String(paneScale / 100));
   let showShortcutHints = shortcutHintsInput.checked;
@@ -109,14 +114,22 @@
   let paneReplacementOpen = false;
   let externalCandidate = null;
   let lastExternalCompleted = 0;
+  let lastExternalAccepted = 0;
+
+  function updateExternalNotice() {
+    if (sidebarPane?.view?.externalNotice) {
+      sidebarPane.view.externalNotice.hidden = lastExternalAccepted <= lastExternalCompleted;
+    }
+  }
 
   // Selecting a normal pane does not discard an accepted sidebar request.
   function cancelExternalDisplay() {}
 
   function externalDisplayBlocked() {
-    return paneReplacementOpen || !!paneDrag || [...panes.values()].some(pane => pane.view &&
-      (pane.composingPath || (pane.hasLocation && pane.view.input.value !== displayPath(pane.path)) ||
-       (pane.kind === "sidebar" && (pane.pendingDirectory || pane.pendingActions))));
+    const pane = sidebarPane;
+    return paneReplacementOpen || !!paneDrag || !!(pane?.view &&
+      (pane.composingPath || pane.view.input.value !== (pane.hasLocation ? displayPath(pane.path) : "") ||
+       pane.pendingDirectory || pane.pendingActions));
   }
 
   function showExternalCandidate() {
@@ -132,6 +145,7 @@
       window.dirGroup.receiveDirectory({ ...request.listing, paneId: pane.id });
     }
     lastExternalCompleted = request.sequence;
+    updateExternalNotice();
     window.webkit.messageHandlers.externalRequestComplete.postMessage({ sequence: request.sequence, generation: request.generation });
   }
   const initialPaneIds = new Set(Array.from({ length: initialPaneCount }, (_value, index) => String(index + 1)));
@@ -147,7 +161,7 @@
 
   function saveViewSettings() {
     window.webkit.messageHandlers.saveViewSettings.postMessage({
-      uiScale: Number(scaleInput.value), paneScale, showHiddenEntries, showShortcutHints, startupPaneCount: Number(startupPaneCountInput.value), maxVisiblePanes
+      uiScale: Number(scaleInput.value), paneScale, showHiddenEntries, showShortcutHints, startupPaneCount: Number(startupPaneCountInput.value), maxVisiblePanes, sidebarWidth
     });
   }
 
@@ -910,7 +924,7 @@
 
   function closePane(closing = activePane) {
     if (!closing || !panes.has(closing.id)) return;
-    if (closing.kind === "normal" && normalPanes().length === 1) {
+    if (closing.kind === "normal" && normalPanes().length === 1 && sidebar.hidden) {
       window.webkit.messageHandlers.closeWindow.postMessage({});
       return;
     }
@@ -925,6 +939,7 @@
     if (closing.view) destroyPaneView(closing);
     renderLayout();
     if (next) focusPane(next);
+    else if (!sidebar.hidden && sidebarPane) focusPane(sidebarPane);
     else paneBar.querySelector("button")?.focus();
   }
 
@@ -1396,6 +1411,12 @@
       element.querySelector(".pane-title").textContent = "外部要求";
       element.querySelector(".close-pane").title = "サイドバーを閉じる";
       element.querySelector(".close-pane").setAttribute("aria-label", "サイドバーを閉じる");
+      pane.view.externalNotice = document.createElement("span");
+      pane.view.externalNotice.className = "external-pending-notice";
+      pane.view.externalNotice.textContent = "外部要求を処理中・保留中";
+      pane.view.externalNotice.setAttribute("role", "status");
+      pane.view.externalNotice.hidden = lastExternalAccepted <= lastExternalCompleted;
+      element.append(pane.view.externalNotice);
     }
     element.querySelector(".close-pane").addEventListener("click", () => pane.kind === "sidebar" ? hideSidebar() : closePane(pane));
     pane.view.input.addEventListener("pointerdown", event => {
@@ -1404,7 +1425,17 @@
       pane.view.input.focus();
       pane.view.input.setSelectionRange(0, pane.view.input.value.length);
     });
-    pane.view.input.addEventListener("keydown", event => { if (event.key === "Enter" && !event.isComposing) go(); });
+    pane.view.input.addEventListener("keydown", event => {
+      if (event.isComposing) return;
+      if (event.key === "Enter") go();
+      else if (event.key === "Escape" && pane.kind === "sidebar" && !pane.pendingDirectory &&
+               pane.view.input.value !== (pane.hasLocation ? displayPath(pane.path) : "")) {
+        event.preventDefault();
+        hideCompletion(pane);
+        pane.view.input.value = pane.hasLocation ? displayPath(pane.path) : "";
+        setTimeout(showExternalCandidate, 0);
+      }
+    });
     pane.view.input.addEventListener("compositionstart", () => { pane.composingPath = true; });
     pane.view.input.addEventListener("compositionend", () => { pane.composingPath = false; setTimeout(showExternalCandidate, 0); });
     pane.view.input.addEventListener("input", () => setTimeout(showExternalCandidate, 0));
@@ -1470,10 +1501,18 @@
   }
 
   window.dirGroup = {
-    externalAccepted(_sequence) {},
+    externalAccepted(sequence) {
+      if (!Number.isSafeInteger(sequence) || sequence <= lastExternalCompleted) return;
+      lastExternalAccepted = Math.max(lastExternalAccepted, sequence);
+      showSidebar(false, false);
+      updateExternalNotice();
+    },
     openExternalRequest(request) {
       if (!request || !Number.isSafeInteger(request.sequence) || typeof request.path !== "string" || !request.listing) return;
       if (request.sequence <= lastExternalCompleted || externalCandidate) return;
+      lastExternalAccepted = Math.max(lastExternalAccepted, request.sequence);
+      showSidebar(false, false);
+      updateExternalNotice();
       externalCandidate = request;
       showExternalCandidate();
     },
@@ -1514,7 +1553,7 @@
       const renderStarted = measuring ? performance.now() : 0;
       if (measuring) reportStartup("list-receive", { paneId: response.paneId, readyState: document.readyState });
       const preserveInput = document.activeElement === pane.view.input &&
-        (pending?.external ? pane.view.input.value !== displayPath(pane.path) :
+        (pending?.external ? pane.view.input.value !== (pane.hasLocation ? displayPath(pane.path) : "") :
           (pane.submittingPath === undefined || pane.view.input.value !== pane.submittingPath));
       pane.submittingPath = undefined;
       if (response.error) {
@@ -1655,7 +1694,12 @@
   };
 
   function hideSidebar() {
+    if (!normalPanes().length) {
+      window.webkit.messageHandlers.closeWindow.postMessage({});
+      return;
+    }
     sidebar.hidden = true;
+    sidebarResizer.hidden = true;
     sidebarButton.setAttribute("aria-expanded", "false");
     if (activePane === sidebarPane) {
       const next = maximizedPaneId ? panes.get(maximizedPaneId) : visiblePanes()[0];
@@ -1670,11 +1714,44 @@
       sidebar.replaceChildren(sidebarPane.view.element);
     }
     sidebar.hidden = false;
+    sidebarResizer.hidden = false;
     sidebarButton.setAttribute("aria-expanded", "true");
     if (focus) focusPane(sidebarPane);
   }
 
   sidebarButton.addEventListener("click", () => sidebar.hidden ? showSidebar() : hideSidebar());
+  function addNormalAt(path) {
+    const visible = visiblePanes();
+    const source = activePane?.kind === "normal" && visible.includes(activePane) ? activePane : visible[0];
+    addPane("horizontal", source || null, path);
+  }
+  addNormalButton.addEventListener("click", () => addNormalAt("~"));
+  openSidebarNormalButton.addEventListener("click", () => {
+    if (sidebarPane?.hasLocation) addNormalAt(sidebarPane.path);
+  });
+  sidebarResizer.addEventListener("pointerdown", event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    sidebarResizer.setPointerCapture(event.pointerId);
+  });
+  sidebarResizer.addEventListener("pointermove", event => {
+    if (!sidebarResizer.hasPointerCapture(event.pointerId)) return;
+    const bounds = sidebar.parentElement.getBoundingClientRect();
+    sidebarWidth = Math.round(Math.max(140, Math.min(4000, bounds.width - 80, bounds.right - event.clientX)));
+    sidebar.style.flexBasis = `${sidebarWidth}px`;
+  });
+  sidebarResizer.addEventListener("pointerup", event => {
+    if (!sidebarResizer.hasPointerCapture(event.pointerId)) return;
+    sidebarResizer.releasePointerCapture(event.pointerId);
+    saveViewSettings();
+  });
+  sidebarResizer.addEventListener("keydown", event => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    sidebarWidth = Math.max(140, Math.min(4000, sidebarWidth + (event.key === "ArrowLeft" ? 20 : -20)));
+    sidebar.style.flexBasis = `${sidebarWidth}px`;
+    saveViewSettings();
+  });
 
   const initial = (initialPaths === null ? defaultPaths.slice(0, startupPaneCount) : initialPaths).map(path => makePane(path));
   if (initial.length === 1) layout = paneNode(initial[0]);
