@@ -7,7 +7,8 @@ from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parent
-ENTRY_NAME = "io.github.tuyomori_cyber.Dpane.desktop"
+ENTRY_NAME = "io.github.tuyomori_cyber.Dpane.Development.desktop"
+LEGACY_ENTRY_NAME = "io.github.tuyomori_cyber.Dpane.desktop"
 
 
 def data_home() -> Path:
@@ -29,13 +30,13 @@ def exec_argument(value: str) -> str:
     return desktop_string('"' + quoted + '"')
 
 
-def entry(root: Path = ROOT) -> bytes:
+def entry(root: Path = ROOT, *, legacy: bool = False) -> bytes:
     executable = root / "dpane"
     icon = root / "icon/window-128.png"
     if not executable.is_file() or not os.access(executable, os.X_OK) or not icon.is_file():
         raise ValueError("実行可能な dpane またはアイコンが見つかりません")
     return ("[Desktop Entry]\n"
-            "Type=Application\nName=Dpane\n"
+            f"Type=Application\nName={'Dpane' if legacy else 'Dpane Development'}\n"
             "Comment=Browse folders in multiple panes\n"
             "Comment[ja]=複数ペインでフォルダを表示\n"
             f"Exec={exec_argument(str(executable))}\n"
@@ -54,9 +55,10 @@ def install() -> Path:
     return destination
 
 
-def uninstall() -> Path:
-    destination = data_home() / "applications" / ENTRY_NAME
-    if destination.is_symlink() or not destination.is_file() or destination.read_bytes() != entry():
+def uninstall(*, legacy: bool = False) -> Path:
+    destination = data_home() / "applications" / (LEGACY_ENTRY_NAME if legacy else ENTRY_NAME)
+    expected = entry(legacy=True) if legacy else entry()
+    if destination.is_symlink() or not destination.is_file() or destination.read_bytes() != expected:
         raise ValueError("登録ファイルがないか内容が異なるため削除しません")
     destination.unlink()
     return destination
@@ -64,10 +66,10 @@ def uninstall() -> Path:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Dpaneのユーザー用アプリメニュー登録")
-    parser.add_argument("action", choices=("install", "uninstall"))
+    parser.add_argument("action", choices=("install", "uninstall", "uninstall-legacy"))
     args = parser.parse_args()
     try:
-        path = install() if args.action == "install" else uninstall()
+        path = install() if args.action == "install" else uninstall(legacy=args.action == "uninstall-legacy")
     except (OSError, ValueError) as error:
         print(f"登録操作に失敗しました: {error}", file=sys.stderr)
         return 1

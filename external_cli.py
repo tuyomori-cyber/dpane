@@ -10,13 +10,16 @@ import time
 
 from gi.repository import Gio, GLib
 
+from application_profile import PROFILE
 import external_targets
 
-BUS_NAME = "local.dirgroup.webui"
+PROTOCOL_VERSION = 1
+BUS_NAME = PROFILE.application_id
 OBJECT_PATH = "/local/dirgroup/webui/External"
 INTERFACE = "local.dirgroup.webui.External"
 INTROSPECTION = """<node><interface name='local.dirgroup.webui.External'>
 <method name='Ready'/>
+<method name='GetProtocolVersion'><arg type='u' direction='out'/></method>
 <method name='Submit'><arg type='s' direction='in'/><arg type='s' direction='out'/></method>
 </interface></node>"""
 
@@ -65,6 +68,14 @@ def main(arguments: list[str]) -> int:
     except (GLib.Error, OSError, ValueError) as error:
         print(f"Dpane: GUIを起動または接続できません。要求は送信されていません: {error}", file=sys.stderr)
         return 3
+    try:
+        version = _call(bus, destination, "GetProtocolVersion", result_type="(u)", timeout=1000).unpack()[0]
+    except (GLib.Error, ValueError, TypeError, IndexError, AttributeError) as error:
+        print(f"Dpane: 接続先の通信バージョンを確認できません。要求は送信されていません: {error}", file=sys.stderr)
+        return 3
+    if type(version) is not int or version != PROTOCOL_VERSION:
+        print(f"Dpane: 接続先の通信バージョンが非対応です（接続先: {version}、必要: {PROTOCOL_VERSION}）。要求は送信されていません。", file=sys.stderr)
+        return 1
     try:
         payload = json.dumps({"arguments": arguments, "cwd": cwd}, ensure_ascii=True)
         reply = _call(bus, destination, "Submit", GLib.Variant("(s)", (payload,)), "(s)", timeout=2147483647)

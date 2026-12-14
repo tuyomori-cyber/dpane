@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-FILES = ("dpane", "app.py", "bookmarks.py", "error_log.py", "external_batch_validation.py",
+FILES = ("dpane", "app.py", "application_profile.py", "bookmarks.py", "error_log.py", "external_batch_validation.py",
          "external_cli.py", "external_requests.py", "external_targets.py", "file_icons.py",
          "file_operations.py", "keybindings.py", "path_completion.py", "validation_slots.py",
          "validation_worker.py", "desktop_launch.py")

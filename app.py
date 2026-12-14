@@ -27,6 +27,7 @@ from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, JavaScriptCore, WebKit
 
 import file_operations  # noqa: E402
 import path_completion  # noqa: E402
+from application_profile import PROFILE  # noqa: E402
 import bookmarks  # noqa: E402
 import keybindings  # noqa: E402
 import file_icons  # noqa: E402
@@ -146,11 +147,11 @@ def validate_view_settings(value: object) -> dict[str, object]:
 
 
 def settings_path() -> Path:
-    return Path(GLib.get_user_config_dir()) / "dpane" / "settings.json"
+    return Path(GLib.get_user_config_dir()) / PROFILE.config_name / "settings.json"
 
 
 def error_log_path() -> Path:
-    return Path(GLib.get_user_state_dir()) / "dpane" / "errors.json"
+    return Path(GLib.get_user_state_dir()) / PROFILE.state_name / "errors.json"
 
 
 def initial_pane_ids(window: object) -> set[str]:
@@ -1222,7 +1223,7 @@ class DirGroupWindow(Gtk.ApplicationWindow):
 
 class DirGroupApplication(Gtk.Application):
     def __init__(self, empty_start: bool = False) -> None:
-        super().__init__(application_id="local.dirgroup.webui", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        super().__init__(application_id=PROFILE.application_id, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.initial_paths: list[str] | None = [] if empty_start else None
         self.initial_errors: list[external_targets.TargetResult] = []
         self.shutting_down = False
@@ -1240,6 +1241,9 @@ class DirGroupApplication(Gtk.Application):
     def on_external_method(self, _connection, _sender, _path, _interface, method, parameters, invocation) -> None:
         if method == "Ready":
             invocation.return_value(GLib.Variant("()", ()))
+            return
+        if method == "GetProtocolVersion":
+            invocation.return_value(GLib.Variant("(u)", (external_cli.PROTOCOL_VERSION,)))
             return
         if method != "Submit":
             return

@@ -19,17 +19,36 @@ class ExternalCliTests(unittest.TestCase):
         response = Mock()
         response.unpack.return_value = (json.dumps({"code": 1, "message": "rejected\n"}),)
         with patch.object(external_cli.Gio, "bus_get_sync"), patch.object(external_cli, "_owner", return_value=":1.1"), \
-             patch.object(external_cli, "_call", side_effect=[None, response]) as call, contextlib.redirect_stderr(io.StringIO()) as err:
+             patch.object(external_cli, "_call", side_effect=[None, GLib.Variant("(u)", (1,)), response]) as call, contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(external_cli.main(["/a", "/missing"]), 1)
             self.assertEqual(err.getvalue(), "rejected\n")
-            self.assertEqual(call.call_count, 2)
+            self.assertEqual(call.call_count, 3)
 
     def test_lost_reply_is_unknown_and_never_resent(self):
         with patch.object(external_cli.Gio, "bus_get_sync"), patch.object(external_cli, "_owner", return_value=":1.1"), \
-             patch.object(external_cli, "_call", side_effect=[None, GLib.Error("disconnected")]) as call, contextlib.redirect_stderr(io.StringIO()) as err:
+             patch.object(external_cli, "_call", side_effect=[None, GLib.Variant("(u)", (1,)), GLib.Error("disconnected")]) as call, contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(external_cli.main(["/a"]), 3)
-            self.assertEqual(call.call_count, 2)
+            self.assertEqual(call.call_count, 3)
             self.assertIn("重複", err.getvalue())
+
+    def test_incompatible_version_rejects_without_submit(self):
+        with patch.object(external_cli.Gio, "bus_get_sync"), patch.object(external_cli, "_owner", return_value=":1.1"), \
+             patch.object(external_cli, "_call", side_effect=[None, GLib.Variant("(u)", (2,))]) as call, contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(external_cli.main(["/a"]), 1)
+            self.assertIn("送信されていません", err.getvalue())
+            self.assertEqual([c.args[2] for c in call.call_args_list], ["Ready", "GetProtocolVersion"])
+
+    def test_old_or_unreachable_server_never_receives_submit(self):
+        with patch.object(external_cli.Gio, "bus_get_sync"), patch.object(external_cli, "_owner", return_value=":1.1"), \
+             patch.object(external_cli, "_call", side_effect=[None, GLib.Error("unknown method")]) as call, contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(external_cli.main(["/a"]), 3)
+            self.assertIn("送信されていません", err.getvalue())
+            self.assertEqual(call.call_count, 2)
+
+    def test_gui_reports_protocol_version(self):
+        invocation = Mock()
+        app.DirGroupApplication.on_external_method(Mock(), None, None, None, None, "GetProtocolVersion", None, invocation)
+        self.assertEqual(invocation.return_value.call_args.args[0].unpack(), (1,))
 
     def test_shutdown_rejection_is_returned_without_queueing(self):
         application = Mock()

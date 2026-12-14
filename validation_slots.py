@@ -3,6 +3,8 @@ import fcntl
 import os
 import stat
 
+from application_profile import PROFILE
+
 
 class SlotError(Exception):
     pass
@@ -22,10 +24,10 @@ def acquire_slot():
         if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
             raise SlotError("ランタイムディレクトリの所有者または権限が不正です。")
         try:
-            os.mkdir("dpane-validation-slots", 0o700, dir_fd=runtime_fd)
+            os.mkdir(PROFILE.validation_slots_name, 0o700, dir_fd=runtime_fd)
         except FileExistsError:
             pass
-        directory_fd = os.open("dpane-validation-slots", directory_flags, dir_fd=runtime_fd)
+        directory_fd = os.open(PROFILE.validation_slots_name, directory_flags, dir_fd=runtime_fd)
         info = os.fstat(directory_fd)
         if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
             raise SlotError("検証スロットのディレクトリが不正です。")

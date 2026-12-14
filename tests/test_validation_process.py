@@ -73,7 +73,7 @@ class ValidationProcessTests(unittest.TestCase):
         self.assertEqual(replies[0].arguments, ("missing",))
 
     def test_symlink_slot_rejected(self):
-        directory = Path(self.tmp.name) / "dpane-validation-slots"
+        directory = Path(self.tmp.name) / "dpane-dev-validation-slots"
         directory.mkdir(mode=0o700)
         (directory / "slot-0.lock").symlink_to("elsewhere")
         with self.assertRaises(validation_slots.SlotError):

@@ -59,6 +59,30 @@ class DesktopRegistrationTests(unittest.TestCase):
                 registration.uninstall()
             self.assertEqual(path.read_text(), "user modified entry")
 
+    def test_development_registration_preserves_formal_id(self):
+        directory = self.base / "data" / "applications"
+        directory.mkdir(parents=True)
+        formal = directory / registration.LEGACY_ENTRY_NAME
+        formal.write_text("foreign entry")
+        with patch.object(registration, "entry", lambda: original_entry(self.root)):
+            path = registration.install()
+            self.assertEqual(path.name, registration.ENTRY_NAME)
+            self.assertEqual(formal.read_text(), "foreign entry")
+            registration.uninstall()
+            self.assertEqual(formal.read_text(), "foreign entry")
+
+    def test_legacy_removal_requires_exact_match(self):
+        directory = self.base / "data" / "applications"
+        directory.mkdir(parents=True)
+        legacy = directory / registration.LEGACY_ENTRY_NAME
+        legacy.write_bytes(original_entry(self.root, legacy=True))
+        with patch.object(registration, "entry", lambda *, legacy=False: original_entry(self.root, legacy=legacy)):
+            self.assertEqual(registration.uninstall(legacy=True), legacy)
+            legacy.write_text("foreign entry")
+            with self.assertRaises(ValueError):
+                registration.uninstall(legacy=True)
+            self.assertEqual(legacy.read_text(), "foreign entry")
+
     def test_reject_invalid_exec_path(self):
         for name in ("with=equals", "with\nnewline", "with%percent", 'with"quote', "with\\slash", "with$dollar", "with`backtick"):
             with self.assertRaises(ValueError):
