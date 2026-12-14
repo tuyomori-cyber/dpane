@@ -100,6 +100,7 @@ cd dpane
 - [TODO](todo.md)・[作業報告](report/webUI-report.md)
 - [ファイル操作の安全性テスト](tests/file_operation_safety/実機テスト仕様書.md)
 - [起動時間の計測手順](specification/起動時間計測手順.md)
+- [ドキュメントサイトのローカル生成](website/README.md)
 
 旧称は `dir-group-webUI` です。起動スクリプトはシステムのPythonから `app.py` を呼び出します。`dpane` をPATHへインストールする設定は含まれていません。
 

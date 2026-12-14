@@ -1,0 +1,15 @@
+:root {
+  --md-primary-fg-color: #263f68;
+  --md-accent-fg-color: #245eb0;
+}
+
+.md-typeset h1 {
+  color: #243b60;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+}
+
+.md-typeset img {
+  border-radius: 0.4rem;
+}
+

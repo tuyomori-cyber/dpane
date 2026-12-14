@@ -1,0 +1,32 @@
+[project]
+site_name = "Dpane"
+site_description = "Xubuntu / Xfce向けの複数ペインファイル管理アプリ"
+docs_dir = "docs"
+site_dir = "site"
+repo_url = "https://github.com/tuyomori-cyber/dpane"
+repo_name = "GitHub"
+extra_css = ["assets/extra.css"]
+nav = [
+  { "ホーム" = "index.md" },
+  { "使い方" = [
+    { "はじめに" = "README.md" },
+    { "操作ガイド" = "docs/操作ガイド.md" },
+  ] },
+  { "開発資料" = [
+    { "統合仕様書 v1.0.0" = "specification/specification_v1.0.0.md" },
+    { "ロードマップ" = "specification/roadmap.md" },
+    { "詳細設計" = "docs/design/README.md" },
+    { "アプリとペイン管理" = "docs/design/アプリ構成とペイン管理.md" },
+    { "外部要求と受付" = "docs/design/外部要求と受付.md" },
+    { "受入試験" = "tests/受入試験仕様_v1.0.0.md" },
+  ] },
+]
+
+[project.theme]
+language = "ja"
+features = ["navigation.sections", "navigation.top", "content.code.copy"]
+
+[[project.theme.palette]]
+scheme = "default"
+primary = "indigo"
+accent = "blue"
