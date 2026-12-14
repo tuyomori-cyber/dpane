@@ -95,6 +95,7 @@ cd dpane
 
 ## 開発情報
 
+- [リリースノート（v0.4.4本文案）](release-notes.md)
 - [現行仕様書 v1.0.0（リリース準備中）](specification/specification_v1.0.0.md)
 - [v1.0.0ロードマップ](specification/roadmap.md)・[詳細設計](docs/design/README.md)・[受入試験仕様](tests/受入試験仕様_v1.0.0.md)
 - [TODO](todo.md)・[作業報告](report/webUI-report.md)

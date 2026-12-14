@@ -19,6 +19,7 @@ GITHUB = "https://github.com/tuyomori-cyber/dpane/blob/main/"
 # from them point to their GitHub source instead of being silently published.
 PAGES = (
     "README.md",
+    "release-notes.md",
     "docs/操作ガイド.md",
     "docs/design/README.md",
     "docs/design/アプリ構成とペイン管理.md",

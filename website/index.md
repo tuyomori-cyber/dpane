@@ -16,6 +16,7 @@ Dpaneは、Xubuntu / Xfce向けに開発中のファイル管理アプリです�
 
 - [インストールと基本操作](README.md)
 - [詳しい操作ガイド](docs/操作ガイド.md)
+- [リリースノート（v0.4.4本文案）](release-notes.md)
 - [v1.0.0 統合仕様書](specification/specification_v1.0.0.md)
 - [v1.0.0 ロードマップ](specification/roadmap.md)
 

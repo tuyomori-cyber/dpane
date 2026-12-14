@@ -12,6 +12,7 @@ nav = [
     { "はじめに" = "README.md" },
     { "操作ガイド" = "docs/操作ガイド.md" },
   ] },
+  { "リリースノート" = "release-notes.md" },
   { "開発資料" = [
     { "統合仕様書 v1.0.0" = "specification/specification_v1.0.0.md" },
     { "ロードマップ" = "specification/roadmap.md" },
