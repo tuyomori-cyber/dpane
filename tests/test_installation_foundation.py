@@ -91,6 +91,23 @@ class FoundationTests(unittest.TestCase):
             foundation.recover_pending()
         self.assertEqual(record.read_bytes(), before)
 
+    def test_diagnosis_reports_lock_conflict_without_modification(self):
+        lock = foundation.initialize()
+        os.close(lock)
+        target = self.anchor / foundation.LOCK
+        target.rename(self.home / 'old-lock')
+        before = foundation.inspect()
+        self.assertEqual(before['issues'], ['missing:' + foundation.LOCK])
+        self.assertFalse(target.exists())
+        target.symlink_to(self.anchor / foundation.JOURNAL)
+        self.assertEqual(foundation.inspect()['issues'], ['invalid:' + foundation.LOCK])
+        self.assertTrue(target.is_symlink())
+        target.unlink()
+        target.write_text('foreign')
+        target.chmod(0o600)
+        self.assertEqual(foundation.inspect()['issues'], ['mismatch:' + foundation.LOCK])
+        self.assertEqual(target.read_text(), 'foreign')
+
     def test_other_xdg_process_cannot_acquire_until_holder_dies(self):
         code = '''import os, sys
 from types import SimpleNamespace

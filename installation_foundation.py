@@ -90,7 +90,7 @@ def _unique_pairs(pairs):
 
 
 def _read(directory, name=JOURNAL):
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+    fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
     try:
         info = _regular(fd)
         with os.fdopen(fd, 'rb', closefd=False) as stream:
@@ -132,10 +132,10 @@ def _finish_staged(parent, anchor, pending_info):
                 or len(record['identity']) != 4
                 or any(type(x) is not int or x < 0 for x in record['identity'])):
             raise FoundationError('確定前の記録が不正です')
-        staged_fd = os.open(STAGED, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=anchor)
+        staged_fd = os.open(STAGED, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=anchor)
         if not _same(staged_info, _regular(staged_fd)):
             raise FoundationError('確定前の記録が変更されました')
-        lock_fd = os.open(LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=anchor)
+        lock_fd = os.open(LOCK, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=anchor)
         lock_info = _regular(lock_fd)
         anchor_info = _directory(anchor, private=True)
         if record['identity'] != [anchor_info.st_dev, anchor_info.st_ino, lock_info.st_dev, lock_info.st_ino]:
@@ -177,7 +177,7 @@ def _complete(parent, anchor):
     try:
         # A process may have died while publishing pending; make the bytes and
         # directory entry durable before relying on them for recovery.
-        record_fd = os.open(JOURNAL, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=anchor)
+        record_fd = os.open(JOURNAL, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=anchor)
         record_info = _regular(record_fd)
         if not _same(initial, record_info):
             raise FoundationError('管理記録が変更されました')
@@ -267,7 +267,7 @@ def acquire(*, exclusive=False):
                 or any(type(x) is not int or x < 0 for x in record['identity'])
                 or _entries(anchor) != {JOURNAL, LOCK}):
             raise FoundationError('管理記録が未完了または不正です')
-        lock_fd = os.open(LOCK, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=anchor)
+        lock_fd = os.open(LOCK, os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=anchor)
         lock_info = _regular(lock_fd)
         info = _directory(anchor, private=True)
         if record['identity'] != [info.st_dev, info.st_ino, lock_info.st_dev, lock_info.st_ino]:
@@ -317,7 +317,33 @@ def inspect():
             status = 'committed-unverified'
         else:
             status = 'invalid-record'
-        return {'status': status, 'entries': names}
+        result = {'status': status, 'entries': names}
+        issues = []
+        if status == 'pending-unverified':
+            allowed = {JOURNAL, LOCK, STAGED}
+            issues.extend('unexpected:' + name for name in names if name not in allowed)
+            if STAGED in names and LOCK not in names:
+                issues.append('missing:' + LOCK)
+        elif status == 'committed-unverified':
+            issues.extend('unexpected:' + name for name in names if name not in {JOURNAL, LOCK})
+            if LOCK not in names:
+                issues.append('missing:' + LOCK)
+            else:
+                lock_fd = None
+                try:
+                    lock_fd = os.open(LOCK, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=anchor)
+                    lock_info = _regular(lock_fd)
+                    anchor_info = os.fstat(anchor)
+                    if record['identity'] != [anchor_info.st_dev, anchor_info.st_ino, lock_info.st_dev, lock_info.st_ino]:
+                        issues.append('mismatch:' + LOCK)
+                except (OSError, FoundationError):
+                    issues.append('invalid:' + LOCK)
+                finally:
+                    if lock_fd is not None:
+                        os.close(lock_fd)
+        if issues:
+            result['issues'] = issues
+        return result
     except (OSError, ValueError, TypeError, installation_paths.InstallationPathError) as error:
         raise FoundationError(f'診断できません: {error}') from error
     finally:
