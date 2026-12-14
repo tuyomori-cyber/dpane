@@ -1,0 +1,76 @@
+"""Experiments with GIO defaults in disposable XDG directories only."""
+
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+class DefaultAppProbe(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="dpane-default-probe-")
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.config = self.root / "config"
+        self.apps = self.root / "data/applications"
+        self.config.mkdir()
+        self.apps.mkdir(parents=True)
+        for name in ("other", "dpane-probe"):
+            (self.apps / f"{name}.desktop").write_text(
+                f"[Desktop Entry]\nType=Application\nName={name}\nExec=/bin/true %U\nMimeType=inode/directory;\n")
+        subprocess.run(["update-desktop-database", str(self.apps)], check=True)
+        self.env = dict(os.environ, XDG_DATA_HOME=str(self.root / "data"),
+                        XDG_DATA_DIRS=str(self.root / "empty"), XDG_CONFIG_HOME=str(self.config),
+                        XDG_CONFIG_DIRS=str(self.root / "empty"), XDG_CURRENT_DESKTOP="XFCE")
+
+    def gio(self, source):
+        return subprocess.check_output(["/usr/bin/python3", "-c", "from gi.repository import Gio\n" + source],
+                                       env=self.env, text=True).strip()
+
+    def default(self):
+        return self.gio('a=Gio.AppInfo.get_default_for_type("inode/directory", False); print(a.get_id() if a else "none")')
+
+    def select(self):
+        self.gio('a=Gio.DesktopAppInfo.new("dpane-probe.desktop"); assert a; assert a.set_as_default_for_type("inode/directory")')
+
+    def test_existing_explicit_default_snapshot_restore(self):
+        config = self.config / "mimeapps.list"
+        original = b"[Default Applications]\ninode/directory=other.desktop;\ntext/plain=other.desktop;\n"
+        config.write_bytes(original)
+        self.assertEqual(self.default(), "other.desktop")
+        self.select()
+        self.assertEqual(self.default(), "dpane-probe.desktop")
+        changed = config.read_bytes()
+        self.assertNotEqual(changed, original)
+        self.assertIn(b"text/plain=other.desktop;", changed)
+        # Safe only here: no outside writer exists in this disposable fixture.
+        config.write_bytes(original)
+        self.assertEqual(config.read_bytes(), original)
+        self.assertEqual(self.default(), "other.desktop")
+
+    def test_absent_file_is_created_and_restore_requires_absence(self):
+        config = self.config / "mimeapps.list"
+        baseline = self.default()
+        self.assertFalse(config.exists())
+        self.select()
+        self.assertTrue(config.is_file())
+        self.assertEqual(self.default(), "dpane-probe.desktop")
+        config.unlink()  # This fixture owns the file, no concurrent writer.
+        self.assertFalse(config.exists())
+        self.assertEqual(self.default(), baseline)
+
+    def test_detect_external_edit_before_whole_file_restore(self):
+        config = self.config / "mimeapps.list"
+        config.write_text("[Default Applications]\ninode/directory=other.desktop;\n")
+        self.select()
+        after_our_change = config.read_bytes()
+        with config.open("ab") as stream:
+            stream.write(b"text/plain=external.desktop;\n")
+        self.assertNotEqual(config.read_bytes(), after_our_change)
+        # A blind snapshot restore here would erase the external edit.
+        self.assertIn(b"text/plain=external.desktop;", config.read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()
