@@ -27,6 +27,62 @@ RUNTIME_FILES = (
     'icon/window-64.png', 'icon/window-128.png',
 )
 
+ENTRY_SUPPORT = ('installation_paths.py', 'installation_foundation.py',
+                 'installation_registry.py', 'installation_launch.py')
+
+
+def build_entry_candidate(destination, install_destination, *, source_root=ROOT):
+    """Build an uninstalled fixed-entry candidate in a new directory.
+
+    This does not establish ownership or make the bundle safe to install.
+    Partial outputs are retained on failure.
+    """
+    install_destination = os.fspath(install_destination)
+    if (not isinstance(install_destination, str) or not os.path.isabs(install_destination)
+            or '\0' in install_destination
+            or any(part == '..' for part in install_destination.split('/'))
+            or Path(install_destination).name in ('', '.', '..')):
+        raise ValueError('配置先には正規の絶対パスが必要です')
+    source_root = Path(source_root)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    with ExitStack() as stack:
+        root = os.open(source_root, flags)
+        stack.callback(os.close, root)
+        files = []
+        for source_name, output_name in [
+            ('packaging/release/fixed_entry.py', 'dpane-entry'),
+            *((name, name) for name in ENTRY_SUPPORT),
+        ]:
+            parent = os.dup(root)
+            try:
+                parts = Path(source_name).parts
+                for component in parts[:-1]:
+                    child = os.open(component, flags, dir_fd=parent)
+                    os.close(parent)
+                    parent = child
+                fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                             dir_fd=parent)
+            finally:
+                os.close(parent)
+            stack.callback(os.close, fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f'配布元が通常ファイルではありません: {source_name}')
+            files.append((fd, output_name))
+        destination = Path(destination)
+        destination.mkdir(mode=0o700)
+        for fd, name in files:
+            with os.fdopen(os.dup(fd), 'rb') as source:
+                content = source.read()
+            if name == 'dpane-entry':
+                marker = b'DESTINATION = None'
+                if content.count(marker) != 1:
+                    raise ValueError('入口の設定位置が不正です')
+                content = content.replace(marker, ('DESTINATION = ' + repr(install_destination)).encode())
+            target = destination / name
+            with target.open('xb') as output:
+                output.write(content)
+            os.chmod(target, 0o700 if name == 'dpane-entry' else 0o600)
+
 
 def build_payload(destination, *, source_root=ROOT):
     """Copy the explicit runtime inventory; never replace an existing output."""

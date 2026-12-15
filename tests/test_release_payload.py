@@ -16,6 +16,95 @@ SPEC.loader.exec_module(builder)
 
 
 class ReleasePayloadTests(unittest.TestCase):
+    def test_entry_candidate_is_self_contained_and_fixes_destination(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            destination = base / "本体 ' $"
+            bundle = base / 'entry'
+            builder.build_entry_candidate(bundle, destination)
+            self.assertEqual({p.name for p in bundle.iterdir()},
+                             {'dpane-entry', *builder.ENTRY_SUPPORT})
+            tree = ast.parse((bundle / 'dpane-entry').read_text())
+            setting = next(node for node in tree.body if isinstance(node, ast.Assign)
+                           and any(isinstance(t, ast.Name) and t.id == 'DESTINATION'
+                                   for t in node.targets))
+            self.assertEqual(ast.literal_eval(setting.value), str(destination))
+            for name in builder.ENTRY_SUPPORT:
+                tree = ast.parse((bundle / name).read_text())
+                local_imports = {n.module.split('.')[0] for n in ast.walk(tree)
+                                 if isinstance(n, ast.ImportFrom) and n.level == 0 and n.module}
+                local_imports.update(alias.name.split('.')[0] for n in ast.walk(tree)
+                                     if isinstance(n, ast.Import) for alias in n.names)
+                local_modules = {p.stem for p in ROOT.glob('*.py')}
+                self.assertFalse((local_imports & local_modules)
+                                 - {Path(p).stem for p in builder.ENTRY_SUPPORT})
+            self.assertEqual((bundle / 'dpane-entry').stat().st_mode & 0o777, 0o700)
+            self.assertTrue(all((bundle / name).stat().st_mode & 0o777 == 0o600
+                                for name in builder.ENTRY_SUPPORT))
+
+    def test_entry_candidate_refuses_existing_output_invalid_paths_and_source_links(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            output = base / 'entry'
+            output.mkdir()
+            (output / 'keep').write_text('keep')
+            with self.assertRaises(FileExistsError):
+                builder.build_entry_candidate(output, base / 'install')
+            self.assertEqual((output / 'keep').read_text(), 'keep')
+            for invalid in ('relative', '/tmp/../bad', '/tmp/\0bad'):
+                with self.assertRaises(ValueError):
+                    builder.build_entry_candidate(base / 'new', invalid)
+            source = base / 'source'
+            (source / 'packaging/release').mkdir(parents=True)
+            shutil.copyfile(ROOT / 'packaging/release/fixed_entry.py',
+                            source / 'packaging/release/fixed_entry.py')
+            for name in builder.ENTRY_SUPPORT:
+                shutil.copyfile(ROOT / name, source / name)
+            (source / builder.ENTRY_SUPPORT[0]).unlink()
+            (source / builder.ENTRY_SUPPORT[0]).symlink_to(ROOT / builder.ENTRY_SUPPORT[0])
+            with self.assertRaises(OSError):
+                builder.build_entry_candidate(base / 'new', base / 'install', source_root=source)
+            self.assertFalse((base / 'new').exists())
+
+    def test_entry_forwards_arguments_while_verifier_context_is_active(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            bundle = base / 'entry'
+            runtime = base / 'runtime'
+            runtime.mkdir()
+            builder.build_entry_candidate(bundle, base / 'install')
+            # Replace only the verifier in this isolated test so no account
+            # installation or user state is accessed.
+            (bundle / 'installation_launch.py').write_text(
+                'from contextlib import contextmanager\n'
+                'from pathlib import Path\n'
+                'class LaunchError(Exception): pass\n'
+                '@contextmanager\n'
+                'def verified_runtime(destination):\n'
+                f'    assert str(destination) == {str(base / "install")!r}\n'
+                f'    marker = Path({str(base / "locked")!r})\n'
+                '    marker.touch()\n'
+                '    try:\n'
+                f'        yield Path({str(runtime)!r})\n'
+                '    finally:\n'
+                '        marker.unlink()\n')
+            (runtime / 'helper.py').write_text('VALUE = 1\n')
+            (runtime / 'dpane-main').write_text(
+                'import sys\nimport helper\nfrom pathlib import Path\n'
+                f'assert Path({str(base / "locked")!r}).exists()\n'
+                'print(repr(sys.argv[1:]))\n')
+            hostile = base / 'hostile'
+            hostile.mkdir()
+            (hostile / 'installation_launch.py').write_text('raise RuntimeError("wrong import")\n')
+            result = subprocess.run([str(bundle / 'dpane-entry'), '空 白', "quote'"],
+                                    cwd=hostile, env=dict(os.environ, PYTHONPATH=str(hostile)),
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), repr(['空 白', "quote'"]))
+            self.assertFalse((base / 'locked').exists())
+            self.assertFalse((runtime / '__pycache__').exists())
+            self.assertFalse((bundle / '__pycache__').exists())
+
     def test_inventory_includes_local_python_imports(self):
         local_modules = {path.stem for path in ROOT.glob('*.py')}
         included = {Path(name).stem for name in builder.RUNTIME_FILES if name.endswith('.py')}

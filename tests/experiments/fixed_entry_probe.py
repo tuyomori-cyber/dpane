@@ -8,7 +8,6 @@ This is a probe, not a production launcher or a security boundary.
 import os
 from pathlib import Path
 import signal
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,32 +22,8 @@ import installation_paths
 import installation_registry as registry
 from tests.experiments.bound_installation_probe import BoundInstallation, BoundJournalError
 from tests.experiments import isolated_installation
-from tests.experiments.release_payload_probe import bind_test_entry, build_payload
+from tests.experiments.release_payload_probe import bind_test_entry, build_payload, builder
 
-
-ENTRY = '''#!/usr/bin/python3
-import os, runpy, sys
-from pathlib import Path
-from types import SimpleNamespace
-sys.path.insert(0, {support!r})
-import installation_paths
-from installation_launch import verified_runtime, LaunchError
-if not Path(installation_paths.__file__).resolve().is_relative_to(Path({support!r}).resolve()):
-    raise RuntimeError("entry loaded support code outside the isolated bundle")
-installation_paths.pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={home!r})
-try:
-    with verified_runtime(Path({destination!r})) as target:
-        # Child processes cannot use our close-on-exec directory descriptor.
-        target = target.resolve(strict=True)
-        if not (target / "dpane-main").is_file():
-            raise RuntimeError("invalid test current target")
-        sys.path.insert(0, str(target))
-        sys.argv[0] = str(target / "dpane-main")
-        runpy.run_path(sys.argv[0], run_name="__main__")
-except (LaunchError, OSError, RuntimeError) as error:
-    print("test entry: " + str(error), file=sys.stderr)
-    sys.exit(3)
-'''
 
 def main():
     from gi.repository import Gio, GLib
@@ -62,18 +37,19 @@ def main():
             directory.chmod(0o700)
         payload = base / "payload"
         build_payload(payload)
-        # The launch verifier has no dependency on the test installer.
+        # Exercise the independently built entry, replacing account lookup only
+        # in this temporary bundle so it cannot access the real installation.
         support = base / "entry-support"
-        for name in ("installation_paths.py", "installation_foundation.py", "installation_registry.py",
-                     "installation_launch.py"):
-            target = support / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / name, target)
         destination = home / "data" / "dpane"
         destination.parent.mkdir(mode=0o700)
-        entry = base / "fixed-entry"
-        entry.write_text(ENTRY.format(support=str(support), home=str(home), destination=str(destination)))
-        entry.chmod(0o700)
+        builder.build_entry_candidate(support, destination)
+        entry = support / 'dpane-entry'
+        source = entry.read_text()
+        test_setup = (f"sys.path.insert(0, {str(support)!r})\n"
+                      "import installation_paths\n"
+                      "from types import SimpleNamespace\n"
+                      f"installation_paths.pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(home)!r})\n")
+        entry.write_text(source.replace("if __name__ == '__main__':", test_setup + "\nif __name__ == '__main__':"))
         bind_test_entry(payload, entry)
         account = SimpleNamespace(pw_dir=str(home))
         with patch.object(installation_paths.pwd, "getpwuid", return_value=account):
