@@ -147,7 +147,9 @@ def validate_view_settings(value: object) -> dict[str, object]:
 
 
 def settings_path() -> Path:
-    return Path(GLib.get_user_config_dir()) / PROFILE.config_name / "settings.json"
+    directory = (Path(PROFILE.config_directory) if PROFILE.config_directory is not None
+                 else Path(GLib.get_user_config_dir()) / PROFILE.config_name)
+    return directory / "settings.json"
 
 
 def error_log_path() -> Path:

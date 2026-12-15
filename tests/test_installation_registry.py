@@ -1,6 +1,7 @@
 import os
 import importlib.util
 import json
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -16,6 +17,11 @@ import installation_paths
 import installation_registry as registry
 from tests.experiments.bound_installation_probe import BoundInstallation, BoundJournal, BoundJournalError
 from tests.experiments.isolated_installation import IsolatedInstallationError, IsolatedInstaller
+from tests.experiments.joint_first_install import JointFirstInstall, JointInstallError, verified_joint_runtime
+from tests.experiments.settings_copy import copy_settings, SettingsCopyError
+from tests.experiments.mime_restore_apply import apply as apply_mime_restore, MimeApplyError
+from tests.experiments.mime_recovery_journal import MimeRecoveryJournal, MimeJournalError
+from mime_restore_plan import plan_associations
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -771,7 +777,7 @@ with r.acquire() as h:
             Path(dst).mkdir(mode=0o700)
             (Path(dst) / 'file').write_text('partial')
             raise OSError('injected partial copy')
-        with patch('tests.experiments.isolated_installation.shutil.copytree', side_effect=partial_copy):
+        with patch('tests.experiments.isolated_installation._copy_tree_fd', side_effect=partial_copy):
             with self.assertRaises(OSError):
                 installation.install('1.0')
         partial = destination / 'versions/1.0.staging/file'
@@ -878,6 +884,746 @@ BoundInstallation(Path(sys.argv[2]), Path(sys.argv[3])).install('1.0')
             self.assertIn('operation.pending', handle.names())
         installation.resume_uninstall()
         self.assertFalse(destination.exists())
+
+    def _joint_first(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir(mode=0o700)
+        (source / 'file').write_text('payload')
+        entry = self.home / 'entry-source'
+        entry.mkdir(mode=0o700)
+        (entry / 'dpane-entry').write_text('entry')
+        (entry / 'dpane-entry').chmod(0o700)
+        return JointFirstInstall(source, entry, self.home / 'data')
+
+    def test_joint_first_commits_both_in_one_record_and_refuses_existing(self):
+        joint = self._joint_first()
+        joint.install('1.0')
+        with registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed'})
+            record = json.loads(handle.read('operation.committed')[0])
+            self.assertEqual(record['contract']['version'], '1.0')
+            self.assertIn('dpane-entry', record['contract']['entry_files'])
+            self.assertIn('file', record['runtime_files'])
+        with self.assertRaises(JointInstallError):
+            joint.install('1.1')
+
+    def test_joint_first_interruption_preserves_partial_and_rejects_resume(self):
+        joint = self._joint_first()
+        with self.assertRaises(IsolatedInstallationError):
+            joint.install('1.0', interrupt_after_stage=True)
+        with registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.pending'})
+        with self.assertRaises((OSError, installation_launch.LaunchError)):
+            joint.resume_completed()
+        self.assertTrue((joint.runtime / 'versions/1.0.staging').is_dir())
+        self.assertTrue(joint.entry.is_dir())
+        entry = joint.entry / 'dpane-entry'
+        entry.write_text('modified')
+        with self.assertRaises(installation_entry.EntryError):
+            joint.resume_stage()
+        entry.write_text('entry')
+        joint.resume_stage()
+        with verified_joint_runtime(joint.parent) as runtime:
+            self.assertEqual((runtime / 'file').read_text(), 'payload')
+
+    def test_joint_first_resume_requires_unchanged_complete_pair(self):
+        joint = self._joint_first()
+        with patch.object(registry.RegistryHandle, 'commit', side_effect=OSError('injected')):
+            with self.assertRaises(OSError):
+                joint.install('1.0')
+        entry = joint.entry / 'dpane-entry'
+        entry.write_text('modified')
+        with self.assertRaises(installation_entry.EntryError):
+            joint.resume_completed()
+        entry.write_text('entry')
+        joint.resume_completed()
+        with registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed'})
+
+    def test_joint_first_process_exit_after_intent_allows_explicit_cancel(self):
+        joint = self._joint_first()
+        code = '''import os,sys
+from types import SimpleNamespace
+from unittest.mock import patch
+import installation_paths
+from tests.experiments.joint_first_install import JointFirstInstall
+real_fstat, real_stat = os.fstat, os.stat
+mapped_uid = real_stat('/').st_uid
+def normalize(info):
+    if mapped_uid not in (0, os.getuid()) and info.st_uid == mapped_uid:
+        values = list(info)
+        values[4] = 0
+        return os.stat_result(values)
+    return info
+installation_paths.pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir=sys.argv[1])
+with patch.object(os, 'fstat', side_effect=lambda fd: normalize(real_fstat(fd))), \\
+     patch.object(os, 'stat', side_effect=lambda *a, **kw: normalize(real_stat(*a, **kw))), \\
+     patch('tests.experiments.joint_first_install._create_entry', side_effect=lambda *a, **kw: os._exit(79)):
+    JointFirstInstall(sys.argv[2], sys.argv[3], sys.argv[4]).install('1.0')
+'''
+        result = subprocess.run(['/usr/bin/python3', '-c', code, str(self.home),
+                                 str(joint.source), str(joint.entry_source), str(joint.parent)],
+                                cwd=ROOT, timeout=10)
+        self.assertEqual(result.returncode, 79)
+        with registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.pending'})
+        joint.cancel_unstarted()
+        joint.install('1.0')
+
+    def test_joint_first_sync_failure_keeps_partial_and_cannot_cancel(self):
+        joint = self._joint_first()
+        with patch('tests.experiments.joint_first_install._sync_tree', side_effect=OSError('sync')):
+            with self.assertRaises(OSError):
+                joint.install('1.0')
+        with self.assertRaises(JointInstallError):
+            joint.cancel_unstarted()
+        with registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.pending'})
+        self.assertTrue((joint.entry / 'dpane-entry').is_file())
+
+    def test_joint_first_refuses_existing_entry_without_record_or_change(self):
+        joint = self._joint_first()
+        joint.entry.mkdir(mode=0o700)
+        (joint.entry / 'foreign').write_text('preserve')
+        with self.assertRaises(JointInstallError):
+            joint.install('1.0')
+        self.assertEqual((joint.entry / 'foreign').read_text(), 'preserve')
+        with registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), set())
+
+    def test_joint_first_refuses_existing_forwarder_without_record(self):
+        joint = self._joint_first()
+        joint.forwarder.write_text('preserve')
+        with self.assertRaises(JointInstallError):
+            joint.install('1.0')
+        self.assertEqual(joint.forwarder.read_text(), 'preserve')
+        with registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), set())
+
+    def test_joint_forwarder_change_blocks_launch_and_update(self):
+        joint = self._joint_first()
+        joint.install('1.0')
+        joint.forwarder.write_text('modified')
+        with self.assertRaises(JointInstallError):
+            with verified_joint_runtime(joint.parent):
+                self.fail('modified forwarder accepted')
+        with self.assertRaises(JointInstallError):
+            joint.update('1.1')
+        with registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed'})
+
+    def test_joint_separate_forwarder_directory_lifecycle_and_wrong_directory_refusal(self):
+        first = self._joint_first()
+        bin_dir = self.home / 'bin'
+        bin_dir.mkdir(mode=0o700)
+        joint = JointFirstInstall(first.source, first.entry_source, first.parent, forwarder_dir=bin_dir)
+        joint.install('1.0')
+        self.assertTrue((bin_dir / 'dpane').is_file())
+        self.assertFalse((joint.parent / 'dpane').exists())
+        with self.assertRaises(JointInstallError):
+            with verified_joint_runtime(joint.parent):
+                self.fail('incorrect forwarder directory accepted')
+        joint.update('1.1')
+        joint.prune('1.0')
+        with verified_joint_runtime(joint.parent, bin_dir) as runtime:
+            self.assertEqual(runtime.name, '1.1')
+        joint.uninstall()
+        self.assertFalse((bin_dir / 'dpane').exists())
+        self.assertTrue(bin_dir.is_dir())
+
+    def test_joint_separate_forwarder_parent_replacement_stops_before_write(self):
+        from tests.experiments.joint_first_install import _create_entry
+        first = self._joint_first()
+        bin_dir = self.home / 'bin'
+        old_bin = self.home / 'old-bin'
+        bin_dir.mkdir(mode=0o700)
+        joint = JointFirstInstall(first.source, first.entry_source, first.parent, forwarder_dir=bin_dir)
+        def replace_parent(*args):
+            _create_entry(*args)
+            bin_dir.rename(old_bin)
+            bin_dir.mkdir(mode=0o700)
+        with patch('tests.experiments.joint_first_install._create_entry', side_effect=replace_parent):
+            with self.assertRaises(installation_paths.InstallationPathError):
+                joint.install('1.0')
+        self.assertEqual(list(bin_dir.iterdir()), [])
+        self.assertEqual(list(old_bin.iterdir()), [])
+        self.assertTrue(joint.entry.exists())
+
+    def test_joint_first_partial_entry_is_not_adopted(self):
+        joint = self._joint_first()
+        def partial(source, parent, inventory):
+            os.mkdir('entry', 0o700, dir_fd=parent)
+            raise OSError('injected partial copy')
+        with patch('tests.experiments.joint_first_install._create_entry', side_effect=partial):
+            with self.assertRaises(OSError):
+                joint.install('1.0')
+        with self.assertRaises(JointInstallError):
+            joint.cancel_unstarted()
+        with self.assertRaises((installation_entry.EntryError, FileNotFoundError)):
+            joint.resume_stage()
+        self.assertEqual(list(joint.entry.iterdir()), [])
+
+    def test_joint_runtime_verifies_pair_and_holds_shared_lock(self):
+        joint = self._joint_first()
+        joint.install('1.0')
+        with self.assertRaises(JointInstallError):
+            with verified_joint_runtime(joint.parent, require_fixed_config=True):
+                self.fail('unbound config accepted')
+        with verified_joint_runtime(joint.parent) as runtime:
+            self.assertEqual((runtime / 'file').read_text(), 'payload')
+            with self.assertRaises(registry.RegistryError):
+                registry.acquire()
+        (joint.entry / 'dpane-entry').write_text('modified')
+        with self.assertRaises(installation_entry.EntryError):
+            with verified_joint_runtime(joint.parent):
+                self.fail('modified entry accepted')
+        (joint.entry / 'dpane-entry').write_text('entry')
+        (joint.runtime / 'versions/1.0/file').write_text('modified')
+        with self.assertRaises(installation_launch.LaunchError):
+            with verified_joint_runtime(joint.parent):
+                self.fail('modified runtime accepted')
+
+    def test_joint_runtime_rejects_pending_first_install(self):
+        joint = self._joint_first()
+        with self.assertRaises(IsolatedInstallationError):
+            joint.install('1.0', interrupt_after_stage=True)
+        with self.assertRaises(JointInstallError):
+            with verified_joint_runtime(joint.parent):
+                self.fail('pending install accepted')
+
+    def test_joint_first_rejects_unrecorded_but_valid_extra_version(self):
+        joint = self._joint_first()
+        joint.install('1.0')
+        other = joint.runtime / 'versions/1.1'
+        shutil.copytree(joint.runtime / 'versions/1.0', other)
+        marker = other / '.dpane-isolated-install.json'
+        value = json.loads(marker.read_text())
+        value['version'] = '1.1'
+        marker.write_text(json.dumps(value))
+        with self.assertRaises(JointInstallError):
+            with verified_joint_runtime(joint.parent):
+                self.fail('unrecorded version accepted')
+        self.assertTrue(other.exists())
+
+    def test_joint_first_linked_commit_requires_matching_pair(self):
+        joint = self._joint_first()
+        real_unlink = os.unlink
+        def fail_pending(path, *args, **kwargs):
+            if path == 'operation.pending':
+                raise OSError('injected interruption after link')
+            return real_unlink(path, *args, **kwargs)
+        with patch.object(os, 'unlink', side_effect=fail_pending):
+            with self.assertRaises(registry.RegistryError):
+                joint.install('1.0')
+        with self.assertRaises(registry.RegistryError):
+            registry.acquire()
+        entry = joint.entry / 'dpane-entry'
+        entry.write_text('modified')
+        with self.assertRaises(installation_entry.EntryError):
+            joint.recover_linked_commit()
+        self.assertTrue((self.area / 'operation.pending').exists())
+        self.assertTrue((self.area / 'operation.committed').exists())
+        entry.write_text('entry')
+        joint.recover_linked_commit()
+        with verified_joint_runtime(joint.parent) as runtime:
+            self.assertEqual((runtime / 'file').read_text(), 'payload')
+
+    def test_independent_admin_recovers_checked_first_commit_without_runtime_imports(self):
+        from tests.experiments.release_payload_probe import builder
+        with registry.initialize():
+            pass
+        parent = self.home / '.local/lib/dpane'
+        parent.mkdir(mode=0o700, parents=True)
+        parent.parent.chmod(0o700)
+        bin_dir = self.home / '.local/bin'
+        bin_dir.mkdir(mode=0o700)
+        source = self.home / 'source'
+        source.mkdir(mode=0o700)
+        config = self.home / 'fixed-config/dpane'
+        profile = source / 'application_profile.py'
+        profile.write_text(f'CONFIG_DIR = {str(config)!r}\n')
+        profile.chmod(0o600)
+        entry = self.home / 'entry-source'
+        entry.mkdir(mode=0o700)
+        (entry / 'dpane-entry').write_text('entry')
+        (entry / 'dpane-entry').chmod(0o700)
+        joint = JointFirstInstall(source, entry, parent, forwarder_dir=bin_dir, config_directory=config)
+        real_unlink = os.unlink
+        def fail_pending(path, *args, **kwargs):
+            if path == 'operation.pending':
+                raise OSError('injected interruption after link')
+            return real_unlink(path, *args, **kwargs)
+        with patch.object(os, 'unlink', side_effect=fail_pending):
+            with self.assertRaises(registry.RegistryError):
+                joint.install('1.0')
+        admin_dir = self.home / 'independent-admin'
+        builder.build_admin_candidate(admin_dir)
+        admin = admin_dir / 'dpane-admin'
+        script = admin.read_text()
+        setup = ("import installation_paths, os\nfrom types import SimpleNamespace\n"
+                 f"installation_paths.pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(self.home)!r})\n"
+                 "real_stat, real_fstat = os.stat, os.fstat\n"
+                 "mapped_uid = real_stat('/').st_uid\n"
+                 "def normalize(info):\n"
+                 "    if mapped_uid not in (0, os.getuid()) and info.st_uid == mapped_uid:\n"
+                 "        values = list(info); values[4] = 0; return os.stat_result(values)\n"
+                 "    return info\n"
+                 "os.stat = lambda *a, **kw: normalize(real_stat(*a, **kw))\n"
+                 "os.fstat = lambda fd: normalize(real_fstat(fd))\n")
+        admin.write_text(script.replace("if __name__ == '__main__':", setup + "\nif __name__ == '__main__':"))
+        installed_entry = parent / 'entry' / 'dpane-entry'
+        original_entry = installed_entry.read_bytes()
+        installed_entry.write_bytes(b'modified')
+        refused = subprocess.run([str(admin), 'recover-first-commit'], cwd=self.home,
+                                 env=dict(os.environ, HOME='/unused', PYTHONPATH=''),
+                                 capture_output=True, text=True, timeout=20)
+        self.assertEqual(refused.returncode, 3, refused.stderr)
+        self.assertTrue((self.area / 'operation.pending').exists())
+        self.assertTrue((self.area / 'operation.committed').exists())
+        installed_entry.write_bytes(original_entry)
+        result = subprocess.run([str(admin), 'recover-first-commit'], cwd=self.home,
+                                env=dict(os.environ, HOME='/unused', PYTHONPATH=''),
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with verified_joint_runtime(parent, bin_dir, require_fixed_config=True) as runtime:
+            self.assertEqual(runtime.name, '1.0')
+
+    def test_joint_update_records_retained_version_and_preserves_entry(self):
+        joint = self._joint_first()
+        joint.install('1.0')
+        before = (joint.entry / 'dpane-entry').read_bytes()
+        (joint.source / 'file').write_text('new payload')
+        joint.update('1.1')
+        self.assertEqual((joint.entry / 'dpane-entry').read_bytes(), before)
+        with verified_joint_runtime(joint.parent) as runtime:
+            self.assertEqual((runtime / 'file').read_text(), 'new payload')
+        with registry.acquire(shared=True) as handle:
+            record = json.loads(handle.read('operation.committed')[0])
+            self.assertIn('1.0', record['retained'])
+        (joint.runtime / 'versions/1.0/file').write_text('tampered')
+        with self.assertRaises(installation_launch.LaunchError):
+            with verified_joint_runtime(joint.parent):
+                self.fail('modified retained version accepted')
+
+    def test_joint_update_rejects_config_directory_change_before_mutation(self):
+        first = self._joint_first()
+        config = self.home / 'custom config' / 'dpane'
+        profile = first.source / 'application_profile.py'
+        profile.write_text(f'CONFIG_DIR = {str(config)!r}\n')
+        profile.chmod(0o600)
+        joint = JointFirstInstall(first.source, first.entry_source, first.parent, config_directory=config)
+        joint.install('1.0')
+        with registry.acquire(shared=True) as handle:
+            record = json.loads(handle.read('operation.committed')[0])
+            self.assertEqual(record['config_directory'], str(config))
+        profile.write_text(f'CONFIG_DIR = {str(self.home / "different")!r}\n')
+        with self.assertRaises(JointInstallError):
+            joint.update('1.1')
+        self.assertEqual(os.readlink(joint.runtime / 'current'), 'versions/1.0')
+        with registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed'})
+
+    def test_joint_update_rejects_entry_change_and_pending_update(self):
+        joint = self._joint_first()
+        joint.install('1.0')
+        entry = joint.entry / 'dpane-entry'
+        entry.write_text('changed')
+        with self.assertRaises(installation_entry.EntryError):
+            joint.update('1.1')
+        entry.write_text('entry')
+        with self.assertRaises(IsolatedInstallationError):
+            joint.update('1.1', interrupt_after_stage=True)
+        self.assertEqual(os.readlink(joint.runtime / 'current'), 'versions/1.0')
+        with self.assertRaises(JointInstallError):
+            with verified_joint_runtime(joint.parent):
+                self.fail('pending update accepted')
+        with registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.pending', 'operation.committed'})
+        entry.write_text('changed')
+        with self.assertRaises(installation_entry.EntryError):
+            joint.resume_update()
+        self.assertEqual(os.readlink(joint.runtime / 'current'), 'versions/1.0')
+        entry.write_text('entry')
+        joint.resume_update()
+        with verified_joint_runtime(joint.parent) as runtime:
+            self.assertEqual(runtime.name, '1.1')
+
+    def test_joint_update_recovery_refuses_changed_retained_version(self):
+        joint = self._joint_first()
+        joint.install('1.0')
+        joint.update('1.1')
+        with self.assertRaises(IsolatedInstallationError):
+            joint.update('1.2', interrupt_after_stage=True)
+        (joint.runtime / 'versions/1.0/file').write_text('changed')
+        with self.assertRaises(installation_launch.LaunchError):
+            joint.resume_update()
+        self.assertEqual(os.readlink(joint.runtime / 'current'), 'versions/1.1')
+        self.assertTrue((joint.runtime / 'versions/1.2.staging').is_dir())
+
+    def test_joint_prune_removes_only_recorded_old_version(self):
+        joint = self._joint_first()
+        joint.install('1.0')
+        joint.update('1.1')
+        with self.assertRaises(JointInstallError):
+            joint.prune('1.1')
+        joint.prune('1.0')
+        self.assertFalse((joint.runtime / 'versions/1.0').exists())
+        with verified_joint_runtime(joint.parent) as runtime:
+            self.assertEqual(runtime.name, '1.1')
+        joint.update('1.2')
+        with verified_joint_runtime(joint.parent) as runtime:
+            self.assertEqual(runtime.name, '1.2')
+
+    def test_joint_prune_resume_checks_entry_and_preserves_unknown_files(self):
+        joint = self._joint_first()
+        joint.install('1.0')
+        joint.update('1.1')
+        def partial(path, allowed):
+            (Path(path) / 'file').unlink()
+            raise OSError('injected partial deletion')
+        with patch('tests.experiments.isolated_installation._remove_tree_synced', side_effect=partial):
+            with self.assertRaises(OSError):
+                joint.prune('1.0')
+        old = joint.runtime / 'versions/1.0'
+        foreign = old / 'foreign'
+        foreign.write_text('preserve')
+        with verified_joint_runtime(joint.parent) as runtime:
+            self.assertEqual(runtime.name, '1.1')
+        with self.assertRaises(IsolatedInstallationError):
+            joint.resume_prune()
+        self.assertEqual(foreign.read_text(), 'preserve')
+        foreign.unlink()
+        entry = joint.entry / 'dpane-entry'
+        entry.write_text('changed')
+        with self.assertRaises(installation_entry.EntryError):
+            joint.resume_prune()
+        entry.write_text('entry')
+        joint.resume_prune()
+        self.assertFalse(old.exists())
+        with verified_joint_runtime(joint.parent) as runtime:
+            self.assertEqual(runtime.name, '1.1')
+
+    def test_joint_uninstall_removes_only_recorded_trees_and_keeps_settings(self):
+        joint = self._joint_first()
+        settings = self.home / 'settings'
+        settings.write_text('preserve')
+        joint.install('1.0')
+        joint.update('1.1')
+        joint.uninstall()
+        self.assertFalse(joint.runtime.exists())
+        self.assertFalse(joint.entry.exists())
+        self.assertFalse(joint.forwarder.exists())
+        self.assertEqual(settings.read_text(), 'preserve')
+        with registry.acquire(shared=True) as handle:
+            self.assertEqual(json.loads(handle.read('operation.committed')[0])['operation'], 'uninstall')
+        with self.assertRaises(JointInstallError):
+            with verified_joint_runtime(joint.parent):
+                self.fail('removed installation accepted')
+
+    def test_joint_uninstall_rejects_unknown_entry_before_mutation(self):
+        joint = self._joint_first()
+        joint.install('1.0')
+        foreign = joint.entry / 'foreign'
+        foreign.write_text('preserve')
+        with self.assertRaises(installation_entry.EntryError):
+            joint.uninstall()
+        self.assertEqual(foreign.read_text(), 'preserve')
+        self.assertTrue(joint.runtime.exists())
+
+    def test_joint_uninstall_resumes_partial_entry_and_refuses_unknown(self):
+        joint = self._joint_first()
+        (joint.entry_source / 'support.py').write_text('support')
+        (joint.entry_source / 'support.py').chmod(0o600)
+        joint.install('1.0')
+        def partial(path, allowed):
+            (Path(path) / 'dpane-entry').unlink()
+            raise OSError('injected entry deletion interruption')
+        with patch('tests.experiments.joint_first_install._remove_tree_synced', side_effect=partial):
+            with self.assertRaises(OSError):
+                joint.uninstall()
+        self.assertFalse(joint.runtime.exists())
+        foreign = joint.entry / 'foreign'
+        foreign.write_text('preserve')
+        with self.assertRaises(JointInstallError):
+            joint.resume_uninstall()
+        self.assertEqual(foreign.read_text(), 'preserve')
+        foreign.unlink()
+        joint.resume_uninstall()
+        self.assertFalse(joint.entry.exists())
+
+    def test_joint_uninstall_resumes_partial_runtime(self):
+        joint = self._joint_first()
+        joint.install('1.0')
+        def partial(path, allowed):
+            (Path(path) / 'versions/1.0/file').unlink()
+            raise OSError('injected runtime deletion interruption')
+        with patch('tests.experiments.isolated_installation._remove_tree_synced', side_effect=partial):
+            with self.assertRaises(OSError):
+                joint.uninstall()
+        joint.resume_uninstall()
+        self.assertFalse(joint.runtime.exists())
+        self.assertFalse(joint.entry.exists())
+
+    def test_joint_uninstall_resumes_when_deletion_finished_before_commit(self):
+        joint = self._joint_first()
+        joint.install('1.0')
+        with patch.object(registry.RegistryHandle, 'commit', side_effect=OSError('injected commit failure')):
+            with self.assertRaises(OSError):
+                joint.uninstall()
+        self.assertFalse(joint.runtime.exists())
+        self.assertFalse(joint.entry.exists())
+        self.assertFalse(joint.forwarder.exists())
+        with self.assertRaises(JointInstallError):
+            with verified_joint_runtime(joint.parent):
+                self.fail('pending removal accepted')
+        joint.resume_uninstall()
+        with registry.acquire(shared=True) as handle:
+            self.assertEqual(json.loads(handle.read('operation.committed')[0])['operation'], 'uninstall')
+
+    def test_joint_first_each_sync_failure_preserves_settings_and_never_accepts_partial_pair(self):
+        def prepare(base):
+            home = base / 'home'
+            state = home / '.local/state'
+            state.mkdir(parents=True)
+            for directory in (home, home / '.local', state):
+                directory.chmod(0o700)
+            parent = home / 'data'
+            parent.mkdir(mode=0o700)
+            source = home / 'source'
+            source.mkdir(mode=0o700)
+            (source / 'file').write_text('payload')
+            entry = home / 'entry-source'
+            entry.mkdir(mode=0o700)
+            (entry / 'dpane-entry').write_text('entry')
+            (entry / 'dpane-entry').chmod(0o700)
+            (home / 'settings').write_text('preserve')
+            fd = foundation.initialize()
+            os.close(fd)
+            with registry.initialize():
+                pass
+            return home, JointFirstInstall(source, entry, parent)
+
+        real_sync = os.fsync
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            home = base / 'home'
+            with patch.object(installation_paths.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=str(home))):
+                _, joint = prepare(base)
+                calls = []
+                def count(fd):
+                    calls.append(1)
+                    return real_sync(fd)
+                with patch.object(os, 'fsync', side_effect=count):
+                    joint.install('1.0')
+                total = len(calls)
+        self.assertGreater(total, 10)
+        for failure in range(1, total + 1):
+            with self.subTest(sync=failure), tempfile.TemporaryDirectory() as temporary:
+                base = Path(temporary)
+                home = base / 'home'
+                with patch.object(installation_paths.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=str(home))):
+                    _, joint = prepare(base)
+                    count = [0]
+                    def fail(fd):
+                        count[0] += 1
+                        if count[0] == failure:
+                            raise OSError('injected sync failure')
+                        return real_sync(fd)
+                    with patch.object(os, 'fsync', side_effect=fail):
+                        with self.assertRaises(Exception):
+                            joint.install('1.0')
+                    self.assertEqual((home / 'settings').read_text(), 'preserve')
+                    try:
+                        with verified_joint_runtime(joint.parent) as runtime:
+                            self.assertEqual((runtime / 'file').read_text(), 'payload')
+                            self.assertEqual((joint.entry / 'dpane-entry').read_text(), 'entry')
+                            self.assertTrue(joint.forwarder.is_file())
+                    except (JointInstallError, registry.RegistryError, OSError,
+                            installation_entry.EntryError, installation_launch.LaunchError):
+                        pass
+
+    def test_settings_copy_only_allowlisted_files_and_preserves_existing_data(self):
+        source, target = self.home / 'old-config', self.home / 'new-config'
+        source.mkdir(mode=0o700)
+        target.mkdir(mode=0o700)
+        files = {'settings.json': b'{"uiScale": 100}\n',
+                 'bookmarks.json': b'{"version": 1, "bookmarks": [{"path": "/tmp"}]}\n',
+                 'keybindings.json': b'{}\n'}
+        for name, data in files.items():
+            (source / name).write_bytes(data)
+            (source / name).chmod(0o600)
+        (source / 'recovery.json').write_text('do not copy')
+        self.assertEqual(set(copy_settings(source, target)), set(files))
+        for name, data in files.items():
+            self.assertEqual((target / name).read_bytes(), data)
+        self.assertFalse((target / 'recovery.json').exists())
+        with self.assertRaises(SettingsCopyError):
+            copy_settings(source, target)
+        self.assertEqual((target / 'settings.json').read_bytes(), files['settings.json'])
+
+    def test_settings_copy_refuses_bad_source_before_writing(self):
+        source, target = self.home / 'old-config', self.home / 'new-config'
+        source.mkdir(mode=0o700)
+        target.mkdir(mode=0o700)
+        (source / 'settings.json').write_text('{"uiScale": 100}')
+        (source / 'settings.json').chmod(0o600)
+        bad = source / 'bookmarks.json'
+        bad.write_text('{"version": 2, "bookmarks": []}')
+        bad.chmod(0o600)
+        with self.assertRaises(SettingsCopyError):
+            copy_settings(source, target)
+        self.assertEqual(list(target.iterdir()), [])
+        bad.unlink()
+        bad.symlink_to(source / 'settings.json')
+        with self.assertRaises(OSError):
+            copy_settings(source, target)
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_mime_apply_preserves_unrelated_changes_and_conflicts(self):
+        config = self.home / 'mime-config'
+        config.mkdir(mode=0o700)
+        path = config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=other.desktop;\n'
+        applied = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        path.write_bytes(applied + b'text/plain=editor.desktop;\n')
+        path.chmod(0o600)
+        result = apply_mime_restore(config, before, applied)
+        self.assertEqual(result.status, 'restore-target')
+        self.assertEqual(path.read_bytes(), before + b'text/plain=editor.desktop;\n')
+        path.write_bytes(b'[Default Applications]\ninode/directory=third.desktop;\n')
+        result = apply_mime_restore(config, before, applied)
+        self.assertEqual(result.status, 'changed-by-others')
+        self.assertIn(b'third.desktop', path.read_bytes())
+
+    def test_mime_apply_detects_change_before_replace(self):
+        config = self.home / 'mime-config'
+        config.mkdir(mode=0o700)
+        path = config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=other.desktop;\n'
+        applied = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        other = b'[Default Applications]\ninode/directory=third.desktop;\n'
+        path.write_bytes(applied)
+        path.chmod(0o600)
+        def change(*args):
+            result = plan_associations(*args)
+            path.write_bytes(other)
+            return result
+        with patch('tests.experiments.mime_restore_apply.plan_associations', side_effect=change):
+            with self.assertRaises(MimeApplyError):
+                apply_mime_restore(config, before, applied)
+        self.assertEqual(path.read_bytes(), other)
+        self.assertTrue(any(p.name.startswith('.dpane-mime-') for p in config.iterdir()))
+
+    def test_mime_journal_recovers_target_and_retains_unrelated_later_changes(self):
+        config, state = self.home / 'mime-config', self.home / 'mime-recovery'
+        config.mkdir(mode=0o700)
+        state.mkdir(mode=0o700)
+        path = config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=other.desktop;\ntext/plain=old.desktop;\n'
+        applied = b'[Default Applications]\ninode/directory=dpane.desktop;\ntext/plain=old.desktop;\n'
+        path.write_bytes(before)
+        path.chmod(0o600)
+        journal = MimeRecoveryJournal(config, state)
+        journal.begin()
+        with self.assertRaises(MimeJournalError):
+            journal.restore()
+        path.write_bytes(applied)
+        journal.capture_applied()
+        path.write_bytes(applied.replace(b'text/plain=old.desktop;', b'text/plain=later.desktop;'))
+        result = journal.restore()
+        self.assertEqual(result.status, 'restore-target')
+        self.assertEqual(path.read_bytes(), before.replace(b'text/plain=old.desktop;', b'text/plain=later.desktop;'))
+        self.assertEqual({p.name for p in state.iterdir()}, {'before.json', 'applied.json'})
+
+    def test_mime_journal_stops_on_corruption_or_later_target_change(self):
+        config, state = self.home / 'mime-config', self.home / 'mime-recovery'
+        config.mkdir(mode=0o700)
+        state.mkdir(mode=0o700)
+        path = config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=other.desktop;\n'
+        applied = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        later = b'[Default Applications]\ninode/directory=third.desktop;\n'
+        path.write_bytes(before)
+        path.chmod(0o600)
+        journal = MimeRecoveryJournal(config, state)
+        journal.begin()
+        path.write_bytes(applied)
+        journal.capture_applied()
+        path.write_bytes(later)
+        self.assertEqual(journal.restore().status, 'changed-by-others')
+        self.assertEqual(path.read_bytes(), later)
+        (state / 'before.json').write_bytes(b'{}')
+        with self.assertRaises(MimeJournalError):
+            journal.restore()
+        self.assertEqual(path.read_bytes(), later)
+
+    def test_mime_journal_restores_isolated_gio_change(self):
+        config, state = self.home / 'mime-config', self.home / 'mime-recovery'
+        config.mkdir(mode=0o700)
+        state.mkdir(mode=0o700)
+        apps = self.home / 'data/applications'
+        apps.mkdir(mode=0o700)
+        for name in ('other', 'dpane-probe'):
+            (apps / f'{name}.desktop').write_text(
+                f'[Desktop Entry]\nType=Application\nName={name}\nExec=/bin/true %U\nMimeType=inode/directory;\n')
+        subprocess.run(['update-desktop-database', str(apps)], check=True)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_CONFIG_DIRS=str(self.home / 'empty'),
+                   XDG_DATA_HOME=str(self.home / 'data'), XDG_DATA_DIRS=str(self.home / 'empty'),
+                   XDG_CURRENT_DESKTOP='XFCE')
+        path = config / 'mimeapps.list'
+        path.write_bytes(b'[Default Applications]\ninode/directory=other.desktop;\ntext/plain=old.desktop;\n')
+        path.chmod(0o600)
+        journal = MimeRecoveryJournal(config, state)
+        journal.begin()
+        code = ('from gi.repository import Gio; a=Gio.DesktopAppInfo.new("dpane-probe.desktop"); '
+                'assert a and a.set_as_default_for_type("inode/directory")')
+        subprocess.run(['/usr/bin/python3', '-c', code], env=env, check=True)
+        journal.capture_applied()
+        path.write_bytes(path.read_bytes().replace(b'text/plain=old.desktop;', b'text/plain=later.desktop;'))
+        result = journal.restore()
+        self.assertEqual(result.status, 'restore-target')
+        query = ('from gi.repository import Gio; a=Gio.AppInfo.get_default_for_type("inode/directory", False); '
+                 'print(a.get_id() if a else "none")')
+        output = subprocess.check_output(['/usr/bin/python3', '-c', query], env=env, text=True).strip()
+        self.assertEqual(output, 'other.desktop')
+        self.assertIn(b'text/plain=later.desktop;', path.read_bytes())
+
+    def test_mime_journal_reports_prior_file_absence_without_deleting_new_file(self):
+        config, state = self.home / 'mime-config', self.home / 'mime-recovery'
+        config.mkdir(mode=0o700)
+        state.mkdir(mode=0o700)
+        path = config / 'mimeapps.list'
+        journal = MimeRecoveryJournal(config, state)
+        journal.begin()
+        path.write_bytes(b'[Default Applications]\ninode/directory=dpane.desktop;\n')
+        path.chmod(0o600)
+        journal.capture_applied()
+        result = journal.restore()
+        self.assertEqual(result.status, 'restore-target')
+        self.assertTrue(result.prior_file_absent)
+        self.assertTrue(path.exists())
+        self.assertNotIn(b'inode/directory=', path.read_bytes())
+
+    def test_linked_recovery_rechecks_bytes_after_validator(self):
+        with registry.initialize() as handle:
+            handle.create('operation.pending', b'first')
+            pending = handle.read('operation.pending')
+            real_unlink = os.unlink
+            def fail_pending(path, *args, **kwargs):
+                if path == 'operation.pending':
+                    raise OSError('injected')
+                return real_unlink(path, *args, **kwargs)
+            with patch.object(os, 'unlink', side_effect=fail_pending):
+                with self.assertRaises(registry.RegistryError):
+                    handle.commit(pending)
+        def change(data):
+            (self.area / 'operation.pending').write_bytes(b'changed')
+        with self.assertRaises(registry.RegistryError):
+            registry.recover_first_commit(validate=change)
+        self.assertTrue((self.area / 'operation.pending').exists())
+        self.assertTrue((self.area / 'operation.committed').exists())
 
     def test_delete_helper_preserves_unknown_entry(self):
         from tests.experiments.isolated_installation import _remove_tree_synced

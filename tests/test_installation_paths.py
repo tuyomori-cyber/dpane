@@ -55,6 +55,18 @@ class InstallationPathsTests(unittest.TestCase):
                 with self.assertRaises(paths.InstallationPathError):
                     paths.management_directory()
 
+    def test_initial_config_uses_absolute_xdg_or_account_home_once(self):
+        with patch.object(paths.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir='/home/account')), \
+             patch.dict(os.environ, {'HOME': '/other', 'XDG_CONFIG_HOME': '/tmp/設定'}, clear=True):
+            self.assertEqual(paths.initial_config_directory(), Path('/tmp/設定/dpane'))
+            os.environ['XDG_CONFIG_HOME'] = 'relative'
+            self.assertEqual(paths.initial_config_directory(), Path('/home/account/.config/dpane'))
+            os.environ['XDG_CONFIG_HOME'] = ''
+            self.assertEqual(paths.initial_config_directory(), Path('/home/account/.config/dpane'))
+            os.environ['XDG_CONFIG_HOME'] = '/tmp/../unsafe'
+            with self.assertRaises(paths.InstallationPathError):
+                paths.initial_config_directory()
+
 
 class ExistingManagementDirectoryTests(unittest.TestCase):
     def setUp(self):

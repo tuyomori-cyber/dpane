@@ -171,6 +171,27 @@ def management_directory():
     return Path(home) / '.local' / 'state' / 'dpane-installation'
 
 
+def initial_config_directory():
+    """Choose a candidate once; the installer must persist and validate it.
+
+    Relative or empty XDG values are ignored. The fallback is the account
+    database home, not the caller's HOME. This function does not create paths.
+    """
+    xdg = os.environ.get('XDG_CONFIG_HOME', '')
+    if xdg and os.path.isabs(xdg):
+        if '\0' in xdg or any(part == '..' for part in xdg.split('/')):
+            raise InstallationPathError('XDG設定ディレクトリが不正です')
+        return Path(xdg) / 'dpane'
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError as error:
+        raise InstallationPathError('ユーザーのホームを取得できません') from error
+    if (not isinstance(home, str) or not home or not os.path.isabs(home) or '\0' in home
+            or any(part == '..' for part in home.split('/'))):
+        raise InstallationPathError('ユーザーのホームが不正です')
+    return Path(home) / '.config' / 'dpane'
+
+
 def open_management_directory():
     """Open an existing fixed location without following its descendant links.
 

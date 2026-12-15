@@ -29,8 +29,10 @@ class ReleasePayloadTests(unittest.TestCase):
                 self.assertIn('dpane-candidate/runtime/dpane', names)
                 self.assertIn('dpane-candidate/admin/dpane-admin', names)
                 self.assertIn('dpane-candidate/entry/installation_launch.py', names)
+                self.assertIn('dpane-candidate/entry/installation_joint.py', names)
                 entry = archive.extractfile('dpane-candidate/entry/dpane-entry').read()
-                self.assertIn(b'DESTINATION = None', entry)
+            self.assertIn(b'PARENT = None', entry)
+            self.assertIn(b'FORWARDER_DIR = None', entry)
             original = target.read_bytes()
             with self.assertRaises(FileExistsError):
                 builder.build_archive_candidate(target)
@@ -72,6 +74,33 @@ class ReleasePayloadTests(unittest.TestCase):
             self.assertEqual((bundle / 'dpane-entry').stat().st_mode & 0o777, 0o700)
             self.assertTrue(all((bundle / name).stat().st_mode & 0o777 == 0o600
                                 for name in builder.ENTRY_SUPPORT))
+
+    def test_joint_entry_candidate_binds_paths_and_has_no_test_package_dependency(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            bundle = base / 'entry'
+            install = base / "lib ' space"
+            bin_dir = base / 'bin'
+            builder.build_entry_candidate(bundle, install, joint=True, forwarder_dir=bin_dir)
+            tree = ast.parse((bundle / 'dpane-entry').read_text())
+            values = {target.id: ast.literal_eval(node.value)
+                      for node in tree.body if isinstance(node, ast.Assign)
+                      for target in node.targets if isinstance(target, ast.Name)
+                      and target.id in ('PARENT', 'FORWARDER_DIR')}
+            self.assertEqual(values, {'PARENT': str(install), 'FORWARDER_DIR': str(bin_dir)})
+            for path in bundle.iterdir():
+                tree = ast.parse(path.read_text())
+                imports = {node.module.split('.')[0] for node in ast.walk(tree)
+                           if isinstance(node, ast.ImportFrom) and node.module}
+                imports.update(alias.name.split('.')[0] for node in ast.walk(tree)
+                               if isinstance(node, ast.Import) for alias in node.names)
+                self.assertNotIn('tests', imports)
+            unconfigured = base / 'unconfigured'
+            builder.build_entry_candidate(unconfigured, None, joint=True)
+            result = subprocess.run([str(unconfigured / 'dpane-entry')], capture_output=True,
+                                    text=True, timeout=10)
+            self.assertEqual(result.returncode, 3)
+            self.assertIn('未設定', result.stderr)
 
     def test_unconfigured_entry_cannot_start(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -195,6 +224,29 @@ class ReleasePayloadTests(unittest.TestCase):
                 builder.build_payload(target)
             self.assertEqual(marker.read_text(), 'keep')
             self.assertEqual(list(target.iterdir()), [marker])
+
+    def test_bound_config_directory_is_not_changed_by_runtime_xdg(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            payload = base / 'payload'
+            configured = base / "設定 ' fixed" / 'dpane'
+            builder.build_payload(payload, config_directory=configured)
+            command = ['/usr/bin/python3', '-c', 'import app; print(app.settings_path())']
+            for name in ('first', 'second'):
+                env = dict(os.environ, HOME=str(base / name), XDG_CONFIG_HOME=str(base / name / 'config'),
+                           PYTHONPATH='', PYTHONDONTWRITEBYTECODE='1')
+                result = subprocess.run(command, cwd=payload, env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), str(configured / 'settings.json'))
+            self.assertFalse(configured.exists())
+
+    def test_config_directory_binding_refuses_relative_or_parent_paths_before_copy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / 'payload'
+            for invalid in ('relative', '/tmp/../unsafe', '/tmp/\0unsafe'):
+                with self.subTest(value=invalid), self.assertRaises(ValueError):
+                    builder.build_payload(target, config_directory=invalid)
+                self.assertFalse(target.exists())
 
     def test_test_entry_forwards_arguments_and_refuses_existing_main(self):
         with tempfile.TemporaryDirectory() as temp:

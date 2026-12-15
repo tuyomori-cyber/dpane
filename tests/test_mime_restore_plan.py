@@ -1,6 +1,6 @@
 import unittest
 
-from mime_restore_plan import MimePlanError, plan
+from mime_restore_plan import MimePlanError, plan, plan_associations
 
 
 class MimeRestorePlanTests(unittest.TestCase):
@@ -35,6 +35,44 @@ class MimeRestorePlanTests(unittest.TestCase):
                         applied + b'[Default Applications]\r\n', b'\xff', b'key=value\n'):
             with self.subTest(current=current), self.assertRaises(MimePlanError):
                 plan(before, applied, current)
+
+    def test_associations_restores_all_target_keys_preserving_other_changes(self):
+        before = (b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+                  b'[Added Associations]\ninode/directory=thunar.desktop;\n'
+                  b'[Removed Associations]\ninode/directory=other.desktop;\n')
+        applied = (b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+                   b'[Added Associations]\ninode/directory=dpane.desktop;thunar.desktop;\n'
+                   b'[Removed Associations]\n')
+        current = applied + b'text/plain=other.desktop;\n'
+        result = plan_associations(before, applied, current)
+        self.assertEqual(result.status, 'restore-target')
+        self.assertEqual(result.content, before + b'text/plain=other.desktop;\n')
+
+    def test_associations_preserves_prior_absence_and_detects_conflict(self):
+        applied = (b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+                   b'[Added Associations]\ninode/directory=dpane.desktop;\n')
+        result = plan_associations(None, applied, applied + b'text/plain=editor.desktop;\n')
+        self.assertTrue(result.prior_file_absent)
+        self.assertEqual(result.content, b'[Default Applications]\n[Added Associations]\ntext/plain=editor.desktop;\n')
+        current = applied.replace(b'dpane.desktop;\n', b'other.desktop;\n', 1)
+        result = plan_associations(None, applied, current)
+        self.assertEqual(result.status, 'changed-by-others')
+        self.assertEqual(result.content, current)
+
+    def test_associations_handles_missing_section_crlf_and_rejects_duplicates(self):
+        before = b'[Removed Associations]\r\ninode/directory=old.desktop;\r\n'
+        applied = b'[Default Applications]\r\ninode/directory=dpane.desktop;\r\n'
+        result = plan_associations(before, applied, applied)
+        self.assertEqual(result.content, b'[Default Applications]\r\n[Removed Associations]\r\ninode/directory=old.desktop;\r\n')
+        for current in (applied + b'[Added Associations]\ninode/directory=a;\ninode/directory=b;\n',
+                        applied + b'[Removed Associations]\n[Removed Associations]\n', b'\xff'):
+            with self.subTest(current=current), self.assertRaises(MimePlanError):
+                plan_associations(before, applied, current)
+
+    def test_associations_no_target_change_does_not_create_absent_file(self):
+        result = plan_associations(None, None, None)
+        self.assertEqual(result.status, 'unchanged')
+        self.assertIsNone(result.content)
 
 
 if __name__ == '__main__':

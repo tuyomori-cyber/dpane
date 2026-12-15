@@ -14,6 +14,7 @@ class ApplicationProfile:
     cache_name: str
     validation_slots_name: str
     desktop_integration_allowed: bool
+    config_directory: str | None = None
 
 
 PROFILE = ApplicationProfile(

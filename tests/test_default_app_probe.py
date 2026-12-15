@@ -5,8 +5,10 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import mime_restore_plan
+from tests.experiments.mime_restore_apply import apply as apply_mime_restore
 
 
 class DefaultAppProbe(unittest.TestCase):
@@ -89,6 +91,64 @@ class DefaultAppProbe(unittest.TestCase):
         # still needs safe writes, precedence and association handling.
         config.write_bytes(result.content)
         self.assertEqual(self.default(), 'other.desktop')
+
+    def test_isolated_gio_three_key_restore_preserves_unrelated_change(self):
+        config = self.config / 'mimeapps.list'
+        original = (b'[Default Applications]\ninode/directory=other.desktop;\n'
+                    b'[Added Associations]\ninode/directory=other.desktop;\n'
+                    b'text/plain=other.desktop;\n')
+        config.write_bytes(original)
+        self.select()
+        applied = config.read_bytes()
+        current = applied.replace(b'text/plain=other.desktop;', b'text/plain=external.desktop;')
+        result = mime_restore_plan.plan_associations(original, applied, current)
+        self.assertEqual(result.status, 'restore-target')
+        self.assertIn(b'text/plain=external.desktop;', result.content)
+        config.write_bytes(result.content)
+        self.assertEqual(self.default(), 'other.desktop')
+        self.assertNotIn(b'dpane-probe.desktop', result.content)
+
+    def test_isolated_gio_later_target_change_stops_three_key_restore(self):
+        config = self.config / 'mimeapps.list'
+        original = b'[Default Applications]\ninode/directory=other.desktop;\n'
+        config.write_bytes(original)
+        self.select()
+        applied = config.read_bytes()
+        current = applied.replace(b'inode/directory=dpane-probe.desktop;',
+                                  b'inode/directory=other.desktop;', 1)
+        self.assertNotEqual(current, applied)
+        result = mime_restore_plan.plan_associations(original, applied, current)
+        self.assertEqual(result.status, 'changed-by-others')
+        self.assertEqual(result.content, current)
+
+    def test_isolated_gio_three_key_apply_uses_temporary_files_and_restores_default(self):
+        self.config.chmod(0o700)
+        path = self.config / 'mimeapps.list'
+        original = (b'[Default Applications]\ninode/directory=other.desktop;\n'
+                    b'[Added Associations]\ninode/directory=other.desktop;\n'
+                    b'text/plain=other.desktop;\n')
+        path.write_bytes(original)
+        path.chmod(0o600)
+        self.select()
+        applied = path.read_bytes()
+        path.write_bytes(applied.replace(b'text/plain=other.desktop;', b'text/plain=external.desktop;'))
+        path.chmod(0o600)
+        real_fstat, real_stat = os.fstat, os.stat
+        mapped_uid = real_stat('/').st_uid
+        class RootStat:
+            def __init__(self, info):
+                self.info = info
+            def __getattr__(self, name):
+                return 0 if name == 'st_uid' else getattr(self.info, name)
+        def normalize(info):
+            return RootStat(info) if mapped_uid not in (0, os.getuid()) and info.st_uid == mapped_uid else info
+        with patch.object(os, 'fstat', side_effect=lambda fd: normalize(real_fstat(fd))), \
+             patch.object(os, 'stat', side_effect=lambda *a, **kw: normalize(real_stat(*a, **kw))):
+            result = apply_mime_restore(self.config, original, applied)
+        self.assertEqual(result.status, 'restore-target')
+        self.assertEqual(self.default(), 'other.desktop')
+        self.assertIn(b'text/plain=external.desktop;', path.read_bytes())
+        self.assertNotIn(b'dpane-probe.desktop', path.read_bytes())
 
 
 if __name__ == "__main__":

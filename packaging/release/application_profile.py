@@ -5,6 +5,9 @@ environment variables do not select an identity.
 """
 from dataclasses import dataclass
 
+# A future installer binds this before computing the payload inventory.
+CONFIG_DIR = None
+
 
 @dataclass(frozen=True)
 class ApplicationProfile:
@@ -14,6 +17,7 @@ class ApplicationProfile:
     cache_name: str
     validation_slots_name: str
     desktop_integration_allowed: bool
+    config_directory: str | None = None
 
 
 PROFILE = ApplicationProfile(
@@ -23,4 +27,5 @@ PROFILE = ApplicationProfile(
     cache_name="dpane",
     validation_slots_name="dpane-validation-slots",
     desktop_integration_allowed=True,
+    config_directory=CONFIG_DIR,
 )

@@ -30,8 +30,11 @@ RUNTIME_FILES = (
 )
 
 ENTRY_SUPPORT = ('installation_paths.py', 'installation_foundation.py',
-                 'installation_registry.py', 'installation_launch.py')
-ADMIN_SUPPORT = ('installation_paths.py', 'installation_foundation.py', 'installation_registry.py')
+                 'installation_registry.py', 'installation_launch.py',
+                 'installation_contract.py', 'installation_entry.py', 'installation_joint.py')
+ADMIN_SUPPORT = ('installation_paths.py', 'installation_foundation.py', 'installation_registry.py',
+                 'installation_launch.py', 'installation_contract.py', 'installation_entry.py',
+                 'installation_joint.py')
 
 
 def build_admin_candidate(destination, *, source_root=ROOT):
@@ -69,7 +72,7 @@ def build_admin_candidate(destination, *, source_root=ROOT):
             os.chmod(destination / name, 0o700 if name == 'dpane-admin' else 0o600)
 
 
-def build_entry_candidate(destination, install_destination, *, source_root=ROOT):
+def build_entry_candidate(destination, install_destination, *, source_root=ROOT, joint=False, forwarder_dir=None):
     """Build an uninstalled fixed-entry candidate in a new directory.
 
     This does not establish ownership or make the bundle safe to install.
@@ -82,6 +85,14 @@ def build_entry_candidate(destination, install_destination, *, source_root=ROOT)
             or any(part == '..' for part in install_destination.split('/'))
             or Path(install_destination).name in ('', '.', '..'))):
         raise ValueError('配置先には正規の絶対パスが必要です')
+    if forwarder_dir is not None:
+        forwarder_dir = os.fspath(forwarder_dir)
+    if (joint and ((install_destination is None) != (forwarder_dir is None))
+            or (not joint and forwarder_dir is not None)
+            or (forwarder_dir is not None and (not isinstance(forwarder_dir, str)
+                or not os.path.isabs(forwarder_dir) or '\0' in forwarder_dir
+                or any(part == '..' for part in forwarder_dir.split('/'))))):
+        raise ValueError('転送ファイルの親には正規の絶対パスが必要です')
     source_root = Path(source_root)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     with ExitStack() as stack:
@@ -89,7 +100,7 @@ def build_entry_candidate(destination, install_destination, *, source_root=ROOT)
         stack.callback(os.close, root)
         files = []
         for source_name, output_name in [
-            ('packaging/release/fixed_entry.py', 'dpane-entry'),
+            ('packaging/release/joint_entry.py' if joint else 'packaging/release/fixed_entry.py', 'dpane-entry'),
             *((name, name) for name in ENTRY_SUPPORT),
         ]:
             parent = os.dup(root)
@@ -113,11 +124,14 @@ def build_entry_candidate(destination, install_destination, *, source_root=ROOT)
             with os.fdopen(os.dup(fd), 'rb') as source:
                 content = source.read()
             if name == 'dpane-entry':
-                marker = b'DESTINATION = None'
-                if content.count(marker) != 1:
-                    raise ValueError('入口の設定位置が不正です')
-                if install_destination is not None:
-                    content = content.replace(marker, ('DESTINATION = ' + repr(install_destination)).encode())
+                values = ((b'PARENT = None', 'PARENT', install_destination),
+                          (b'FORWARDER_DIR = None', 'FORWARDER_DIR', forwarder_dir)) if joint else (
+                              (b'DESTINATION = None', 'DESTINATION', install_destination),)
+                for marker, variable, value in values:
+                    if content.count(marker) != 1:
+                        raise ValueError('入口の設定位置が不正です')
+                    if value is not None:
+                        content = content.replace(marker, (variable + ' = ' + repr(value)).encode())
             target = destination / name
             with target.open('xb') as output:
                 output.write(content)
@@ -129,7 +143,7 @@ def build_archive_candidate(output, *, source_root=ROOT):
     with tempfile.TemporaryDirectory(prefix='dpane-archive-') as temporary:
         root = Path(temporary)
         build_payload(root / 'runtime', source_root=source_root)
-        build_entry_candidate(root / 'entry', None, source_root=source_root)
+        build_entry_candidate(root / 'entry', None, source_root=source_root, joint=True)
         build_admin_candidate(root / 'admin', source_root=source_root)
         # Exclusive creation preserves an existing archive. A failed build may
         # leave a partial new archive for inspection, never silently replace it.
@@ -149,8 +163,14 @@ def build_archive_candidate(output, *, source_root=ROOT):
                     raise ValueError('配布候補に不正な項目があります')
 
 
-def build_payload(destination, *, source_root=ROOT):
+def build_payload(destination, *, source_root=ROOT, config_directory=None):
     """Copy the explicit runtime inventory; never replace an existing output."""
+    if config_directory is not None:
+        config_directory = os.fspath(config_directory)
+        if (not isinstance(config_directory, str) or not os.path.isabs(config_directory)
+                or '\0' in config_directory or any(part == '..' for part in config_directory.split('/'))
+                or Path(config_directory).name in ('', '.', '..')):
+            raise ValueError('設定先には正規の絶対パスが必要です')
     source_root = Path(source_root)
     destination = Path(destination)
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -181,7 +201,14 @@ def build_payload(destination, *, source_root=ROOT):
             target = destination / name
             target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with os.fdopen(os.dup(fd), 'rb') as source, target.open('xb') as output:
-                shutil.copyfileobj(source, output)
+                if name == 'application_profile.py' and config_directory is not None:
+                    data = source.read()
+                    marker = b'CONFIG_DIR = None'
+                    if data.count(marker) != 1:
+                        raise ValueError('設定先の埋込み位置が不正です')
+                    output.write(data.replace(marker, ('CONFIG_DIR = ' + repr(config_directory)).encode()))
+                else:
+                    shutil.copyfileobj(source, output)
             os.chmod(target, 0o700 if name == 'dpane' else 0o600)
 
 

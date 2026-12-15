@@ -82,6 +82,21 @@ class IsolatedInstallationTests(unittest.TestCase):
         with self.assertRaises(IsolatedInstallationError):
             self.installer.install("1.0")
 
+    def test_source_change_after_manifest_preserves_stage_and_blocks_commit(self):
+        from tests.experiments.isolated_installation import _copy_tree_fd
+        journal_dir = self.home / 'journal'
+        journal_dir.mkdir(mode=0o700)
+        journal = IsolatedJournal(journal_dir, self.destination)
+        def change_source(source, stage):
+            (Path(source) / 'ui/index.html').write_text('changed')
+            _copy_tree_fd(source, stage)
+        with patch('tests.experiments.isolated_installation._copy_tree_fd', side_effect=change_source):
+            with self.assertRaises(IsolatedInstallationError):
+                self.installer.install('1.0', before_mutation=journal.begin, after_mutation=journal.finish)
+        self.assertTrue(journal.pending.exists())
+        self.assertFalse(journal.committed.exists())
+        self.assertTrue((self.destination / 'versions/1.0.staging/ui/index.html').exists())
+
     def test_interrupted_update_retains_current_and_blocks_later_update(self):
         self.installer.install("1.0")
         with self.assertRaises(IsolatedInstallationError):
@@ -363,11 +378,11 @@ from tests.experiments import isolated_installation as install
 from tests.experiments.isolated_install_journal import IsolatedJournal
 installation_paths.pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir=sys.argv[1])
 journal = IsolatedJournal(Path(sys.argv[4]), Path(sys.argv[3]))
-original = install.shutil.copytree
+original = install._copy_tree_fd
 def stop(*args, **kwargs):
     original(*args, **kwargs)
     os._exit(73)
-install.shutil.copytree = stop
+install._copy_tree_fd = stop
 install.IsolatedInstaller(Path(sys.argv[2]), Path(sys.argv[3])).install(
     "1.0", before_mutation=journal.begin, after_mutation=journal.finish)
 '''
@@ -531,7 +546,8 @@ installer.install("1.1", before_mutation=journal.begin, after_mutation=journal.f
         self.installer.install("1.0", before_mutation=journal.begin, after_mutation=journal.finish)
         original = os.fsync
         def fail_stage(fd):
-            if "1.1.staging" in os.readlink(f"/proc/self/fd/{fd}"):
+            if ("1.1.staging" in os.readlink(f"/proc/self/fd/{fd}")
+                    and (self.destination / 'versions/1.1.staging' / MARKER).exists()):
                 raise OSError("injected stage sync failure")
             return original(fd)
         with patch("tests.experiments.isolated_installation.os.fsync", side_effect=fail_stage):

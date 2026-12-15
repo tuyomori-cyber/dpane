@@ -264,14 +264,19 @@ def acquire(*, shared=False):
     return _open(create=False, exclusive=not shared)
 
 
-def recover_first_commit(expected_data):
+def recover_first_commit(expected_data=None, *, validate=None):
     """Finish only the known first-commit link/unlink interruption.
 
-    The caller must provide independently verified exact record bytes. Other
-    incomplete or ambiguous states are preserved and rejected.
+    The caller supplies independently verified exact record bytes, or a
+    validator that checks the bytes and associated state under the lock.
+    Other incomplete or ambiguous states are preserved and rejected.
     """
-    if not isinstance(expected_data, bytes) or len(expected_data) > MAX_RECORD_BYTES:
+    if ((expected_data is None and validate is None)
+            or (expected_data is not None and
+                (not isinstance(expected_data, bytes) or len(expected_data) > MAX_RECORD_BYTES))):
         raise RegistryError('復旧対象の内容が不正です')
+    if validate is not None and not callable(validate):
+        raise RegistryError('復旧検証が不正です')
     with _open(create=False, linked_recovery=True) as handle:
         fd = None
         try:
@@ -279,12 +284,28 @@ def recover_first_commit(expected_data):
                          dir_fd=handle.registry)
             with os.fdopen(fd, 'rb', closefd=False) as stream:
                 data = stream.read(MAX_RECORD_BYTES + 1)
-            if data != expected_data:
+            if len(data) > MAX_RECORD_BYTES or (expected_data is not None and data != expected_data):
                 raise RegistryError('復旧対象の内容が一致しません')
+            if validate is not None:
+                validate(data)
             os.fsync(fd)
             os.fsync(handle.registry)
             handle.validate()
             info = os.fstat(fd)
+            if not foundation._same(info, os.stat('operation.pending', dir_fd=handle.registry,
+                                                  follow_symlinks=False)):
+                raise RegistryError('復旧対象が置換されました')
+            os.lseek(fd, 0, os.SEEK_SET)
+            with os.fdopen(os.dup(fd), 'rb') as stream:
+                if stream.read(MAX_RECORD_BYTES + 1) != data:
+                    raise RegistryError('復旧対象の内容が変更されました')
+            if validate is not None:
+                validate(data)
+            handle.validate()
+            os.lseek(fd, 0, os.SEEK_SET)
+            with os.fdopen(os.dup(fd), 'rb') as stream:
+                if stream.read(MAX_RECORD_BYTES + 1) != data:
+                    raise RegistryError('復旧対象の内容が変更されました')
             if not foundation._same(info, os.stat('operation.pending', dir_fd=handle.registry,
                                                   follow_symlinks=False)):
                 raise RegistryError('復旧対象が置換されました')

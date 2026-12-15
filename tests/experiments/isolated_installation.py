@@ -12,7 +12,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
 
 import installation_foundation as foundation
@@ -244,6 +243,94 @@ def _regular_files(directory: Path) -> dict[str, dict]:
     return result
 
 
+def _copy_tree_fd(source: Path, stage: Path) -> None:
+    """Copy a test payload with pinned directories and no link traversal."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    source_fd = os.open(source, flags)
+    parent_fd = stage_fd = None
+    try:
+        source_info = os.fstat(source_fd)
+        if not foundation._same(source_info, os.stat(source, follow_symlinks=False)):
+            raise IsolatedInstallationError('配置元が置換されました')
+        parent_fd = _open_directory(stage.parent)
+        os.mkdir(stage.name, 0o700, dir_fd=parent_fd)
+        stage_fd = os.open(stage.name, flags, dir_fd=parent_fd)
+        stage_info = os.fstat(stage_fd)
+        if not foundation._same(stage_info, os.stat(stage.name, dir_fd=parent_fd, follow_symlinks=False)):
+            raise IsolatedInstallationError('ステージが置換されました')
+
+        def copy_directory(src, dst):
+            names = sorted(os.listdir(src))
+            for name in names:
+                initial = os.stat(name, dir_fd=src, follow_symlinks=False)
+                if initial.st_uid != os.getuid():
+                    raise IsolatedInstallationError('配置元の所有者が不正です')
+                if stat.S_ISDIR(initial.st_mode):
+                    child = os.open(name, flags, dir_fd=src)
+                    try:
+                        if not foundation._same(initial, os.fstat(child)):
+                            raise IsolatedInstallationError('配置元が置換されました')
+                        os.mkdir(name, 0o700, dir_fd=dst)
+                        target = os.open(name, flags, dir_fd=dst)
+                        try:
+                            os.fchmod(target, stat.S_IMODE(initial.st_mode))
+                            copy_directory(child, target)
+                            os.fsync(target)
+                        finally:
+                            os.close(target)
+                        if not foundation._same(initial, os.stat(name, dir_fd=src, follow_symlinks=False)):
+                            raise IsolatedInstallationError('配置元が置換されました')
+                    finally:
+                        os.close(child)
+                elif stat.S_ISREG(initial.st_mode) and initial.st_nlink == 1:
+                    child = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=src)
+                    try:
+                        opened = os.fstat(child)
+                        if not foundation._same(initial, opened):
+                            raise IsolatedInstallationError('配置元が置換されました')
+                        target = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                         0o600, dir_fd=dst)
+                        try:
+                            os.fchmod(target, stat.S_IMODE(opened.st_mode))
+                            while True:
+                                chunk = os.read(child, 65536)
+                                if not chunk:
+                                    break
+                                view = memoryview(chunk)
+                                while view:
+                                    written = os.write(target, view)
+                                    if written <= 0:
+                                        raise OSError('short write')
+                                    view = view[written:]
+                            os.fsync(target)
+                        finally:
+                            os.close(target)
+                        after = os.fstat(child)
+                        if ((opened.st_mode, opened.st_uid, opened.st_nlink, opened.st_size,
+                             opened.st_mtime_ns, opened.st_ctime_ns)
+                                != (after.st_mode, after.st_uid, after.st_nlink, after.st_size,
+                                    after.st_mtime_ns, after.st_ctime_ns)
+                                or not foundation._same(opened, os.stat(name, dir_fd=src, follow_symlinks=False))):
+                            raise IsolatedInstallationError('配置元が読込中に変更されました')
+                    finally:
+                        os.close(child)
+                else:
+                    raise IsolatedInstallationError('配置元に不正な項目があります')
+            if names != sorted(os.listdir(src)):
+                raise IsolatedInstallationError('配置元の一覧が変更されました')
+            os.fsync(dst)
+
+        copy_directory(source_fd, stage_fd)
+        os.fsync(parent_fd)
+        if (not foundation._same(source_info, os.stat(source, follow_symlinks=False))
+                or not foundation._same(stage_info, os.stat(stage.name, dir_fd=parent_fd, follow_symlinks=False))):
+            raise IsolatedInstallationError('配置元またはステージが置換されました')
+    finally:
+        for fd in (stage_fd, parent_fd, source_fd):
+            if fd is not None:
+                os.close(fd)
+
+
 class IsolatedInstaller:
     """A fail-closed test composition around the foundation's exclusive lock."""
 
@@ -354,8 +441,10 @@ class IsolatedInstaller:
                 if after_mutation:
                     after_mutation()
                 return
-            shutil.copytree(self.source, stage, symlinks=False)
+            _copy_tree_fd(self.source, stage)
             files = _regular_files(stage)
+            if files != source_files:
+                raise IsolatedInstallationError('配置元とコピーが一致しません')
             _write_marker(stage / MARKER, {"schema": 1, "version": version, "files": files})
             self._validate_installed_version(stage, version)
             _sync_tree(stage)
