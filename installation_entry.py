@@ -8,10 +8,23 @@ from pathlib import Path
 
 import installation_launch
 import installation_paths
+import installation_contract
 
 
 class EntryError(Exception):
     pass
+
+
+def validate_recorded_entry(path, contract):
+    """Check compatibility and contents; caller must hold the registry lock.
+
+    A matching inventory alone is not evidence that this entry is managed.
+    """
+    try:
+        installation_contract.validate(contract)
+    except installation_contract.ContractError as error:
+        raise EntryError(f'入口の契約が不正です: {error}') from error
+    validate_entry_bundle(path, contract['entry_files'])
 
 
 def validate_entry_bundle(path, expected):

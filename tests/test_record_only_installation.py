@@ -100,6 +100,46 @@ with patch(sys.argv[2], side_effect=stop):
         self.assertEqual(set(p.name for p in self.root.iterdir()), {'versions'})
         self.assertEqual((self.root / 'versions/1.0/app').read_text(), 'first')
 
+    def test_runtime_holds_lock_for_entire_use_and_releases_after_exception(self):
+        self.initial()
+        with self.assertRaisesRegex(RuntimeError, 'test exit'):
+            with self.instance.runtime() as target:
+                self.assertEqual((target / 'app').read_text(), 'first')
+                with self.assertRaises(registry.RegistryError):
+                    self.instance.install(self.source, '1.1')
+                raise RuntimeError('test exit')
+        self.instance.install(self.source, '1.1')
+        self.assertEqual(self.instance.active(), '1.1')
+
+    def test_first_commit_interrupted_between_link_and_unlink_is_not_adopted(self):
+        real_link = os.link
+        def interrupt(*args, **kwargs):
+            real_link(*args, **kwargs)
+            raise OSError('first commit interrupted')
+        with patch('installation_registry.os.link', side_effect=interrupt):
+            with self.assertRaises(registry.RegistryError):
+                self.instance.install(self.source, '1.0')
+        self.assertTrue((self.root / 'versions/1.0/app').exists())
+        with self.assertRaises(registry.RegistryError):
+            self.instance.active()
+        with self.assertRaises(registry.RegistryError):
+            self.instance.resume()
+
+    def test_first_install_complete_stage_can_resume_but_partial_stage_cannot(self):
+        with patch('tests.experiments.record_only_installation._sync_tree', side_effect=OSError('stop')):
+            with self.assertRaises(OSError):
+                self.instance.install(self.source, '1.0')
+        with self.assertRaises(PrototypeError):
+            self.instance.active()
+        staged = self.root / 'versions/1.0.staging/app'
+        staged.write_text('partial')
+        with self.assertRaises(PrototypeError):
+            self.instance.resume()
+        self.assertEqual(staged.read_text(), 'partial')
+        staged.write_text('first')
+        self.instance.resume()
+        self.assertEqual(self.instance.active(), '1.0')
+
     def test_pending_complete_stage_requires_explicit_resume(self):
         self.initial()
         with patch('tests.experiments.record_only_installation._sync_tree', side_effect=OSError('sync')):

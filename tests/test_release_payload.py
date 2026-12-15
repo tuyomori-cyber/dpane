@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
@@ -16,6 +17,36 @@ SPEC.loader.exec_module(builder)
 
 
 class ReleasePayloadTests(unittest.TestCase):
+    def test_archive_candidate_contains_unconfigured_entry_and_independent_admin(self):
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / 'dpane.tar.gz'
+            builder.build_archive_candidate(target)
+            with tarfile.open(target, 'r:gz') as archive:
+                members = archive.getmembers()
+                names = {m.name for m in members}
+                self.assertTrue(all(m.isfile() or m.isdir() for m in members))
+                self.assertEqual(len(members), len(names))
+                self.assertIn('dpane-candidate/runtime/dpane', names)
+                self.assertIn('dpane-candidate/admin/dpane-admin', names)
+                self.assertIn('dpane-candidate/entry/installation_launch.py', names)
+                entry = archive.extractfile('dpane-candidate/entry/dpane-entry').read()
+                self.assertIn(b'DESTINATION = None', entry)
+            original = target.read_bytes()
+            with self.assertRaises(FileExistsError):
+                builder.build_archive_candidate(target)
+            self.assertEqual(target.read_bytes(), original)
+
+    def test_admin_candidate_is_independent_and_refuses_existing_output(self):
+        with tempfile.TemporaryDirectory() as temp:
+            bundle = Path(temp) / 'admin'
+            builder.build_admin_candidate(bundle)
+            self.assertEqual({p.name for p in bundle.iterdir()},
+                             {'dpane-admin', *builder.ADMIN_SUPPORT})
+            self.assertEqual((bundle / 'dpane-admin').stat().st_mode & 0o777, 0o700)
+            with self.assertRaises(FileExistsError):
+                builder.build_admin_candidate(bundle)
+            self.assertTrue((bundle / 'dpane-admin').is_file())
+
     def test_entry_candidate_is_self_contained_and_fixes_destination(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
@@ -41,6 +72,15 @@ class ReleasePayloadTests(unittest.TestCase):
             self.assertEqual((bundle / 'dpane-entry').stat().st_mode & 0o777, 0o700)
             self.assertTrue(all((bundle / name).stat().st_mode & 0o777 == 0o600
                                 for name in builder.ENTRY_SUPPORT))
+
+    def test_unconfigured_entry_cannot_start(self):
+        with tempfile.TemporaryDirectory() as temp:
+            bundle = Path(temp) / 'entry'
+            builder.build_entry_candidate(bundle, None)
+            result = subprocess.run([str(bundle / 'dpane-entry')], capture_output=True,
+                                    text=True, timeout=10)
+            self.assertEqual(result.returncode, 3)
+            self.assertIn('未設定', result.stderr)
 
     def test_entry_candidate_refuses_existing_output_invalid_paths_and_source_links(self):
         with tempfile.TemporaryDirectory() as temp:

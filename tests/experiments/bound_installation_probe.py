@@ -153,12 +153,13 @@ class BoundJournal:
 
 class BoundInstallation:
     """Every operation keeps the registry lock and its journal callbacks."""
-    def __init__(self, source, destination):
+    def __init__(self, source, destination, *, preflight=None):
         raw = os.fspath(destination)
         if (not isinstance(raw, str) or not raw.startswith('/') or '\0' in raw
                 or any(part == '..' for part in raw.split('/'))):
             raise installation_paths.InstallationPathError('絶対配置先パスが必要です')
         self.source, self.destination = Path(source), Path(raw)
+        self.preflight = preflight
         if self.destination.name in ('', '.', '..'):
             raise installation_paths.InstallationPathError('配置先名が不正です')
 
@@ -170,6 +171,10 @@ class BoundInstallation:
                 def check_parent():
                     installation_paths.verify_directory_path(self.destination.parent, parent)
                 check_parent()
+                if self.preflight is not None:
+                    self.preflight(handle, method, args)
+                    handle.validate()
+                    check_parent()
                 journal = BoundJournal(handle, self.destination, access_destination=access,
                                        parent_check=check_parent)
                 installer = IsolatedInstaller(self.source, access, borrowed_lock=handle.lock_fd)

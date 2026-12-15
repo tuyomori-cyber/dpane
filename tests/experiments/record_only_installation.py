@@ -6,6 +6,7 @@ the sole source of the active version. This is not a production installer.
 """
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 import shutil
 
@@ -115,11 +116,9 @@ class RecordOnly:
                 os.close(fd)
         return target, names
 
-    def active(self):
-        """A shared lock protects validation; return only after lock is released.
-
-        This test helper does not execute a program or provide a runtime lock.
-        """
+    @contextmanager
+    def runtime(self):
+        """Hold the shared lock and pinned directories throughout a test run."""
         with registry.acquire(shared=True) as handle:
             committed, pending = self._records(handle)
             if committed is None:
@@ -140,11 +139,16 @@ class RecordOnly:
                     if self._records(handle) != (committed, pending):
                         raise PrototypeError('record changed during verification')
                     handle.validate()
-                    return record['version']
+                    yield Path('/proc/self/fd') / str(versions) / record['version']
                 finally:
                     os.close(versions)
             finally:
                 os.close(root)
+
+    def active(self):
+        """Return a snapshot; callers executing code must use runtime()."""
+        with self.runtime() as runtime:
+            return runtime.name
 
     def install(self, source, version):
         launch._version(version)

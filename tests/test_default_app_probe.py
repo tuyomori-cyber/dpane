@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
+import mime_restore_plan
+
 
 class DefaultAppProbe(unittest.TestCase):
     def setUp(self):
@@ -70,6 +72,23 @@ class DefaultAppProbe(unittest.TestCase):
         self.assertNotEqual(config.read_bytes(), after_our_change)
         # A blind snapshot restore here would erase the external edit.
         self.assertIn(b"text/plain=external.desktop;", config.read_bytes())
+
+
+    def test_isolated_gio_target_restore_preserves_unrelated_changes(self):
+        config = self.config / 'mimeapps.list'
+        original = b'[Default Applications]\ninode/directory=other.desktop;\ntext/plain=other.desktop;\n'
+        config.write_bytes(original)
+        self.select()
+        applied = config.read_bytes()
+        current = applied.replace(b'text/plain=other.desktop;', b'text/plain=external.desktop;')
+        self.assertNotEqual(current, applied)
+        result = mime_restore_plan.plan(original, applied, current)
+        self.assertEqual(result.status, 'restore-target')
+        self.assertIn(b'text/plain=external.desktop;', result.content)
+        # Only this disposable fixture applies the proposed bytes. Real use
+        # still needs safe writes, precedence and association handling.
+        config.write_bytes(result.content)
+        self.assertEqual(self.default(), 'other.desktop')
 
 
 if __name__ == "__main__":

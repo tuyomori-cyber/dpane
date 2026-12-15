@@ -1,4 +1,6 @@
 import os
+import importlib.util
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -7,6 +9,8 @@ import unittest
 from unittest.mock import patch
 
 import installation_foundation as foundation
+import installation_contract
+import installation_entry
 import installation_launch
 import installation_paths
 import installation_registry as registry
@@ -312,6 +316,119 @@ with r.acquire() as h:
         self.assertFalse(destination.exists())
         with registry.acquire() as handle:
             self.assertIn(b'"uninstall"', handle.read('operation.committed')[0])
+
+    def test_entry_contract_preflight_refuses_update_before_mutation(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir(mode=0o700)
+        (source / 'file').write_text('version 1')
+        entry = self.home / 'entry'
+        entry.mkdir(mode=0o700)
+        (entry / 'dpane-entry').write_text('entry')
+        (entry / 'dpane-entry').chmod(0o700)
+        fd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            inventory = installation_launch._manifest(fd)
+        finally:
+            os.close(fd)
+        old = {'schema': 1, 'entry_format': 1, 'record_format': 1, 'payload_abi': 1,
+               'version': '1.0', 'entry_files': inventory}
+        candidate = {**old, 'version': '1.1'}
+        destination = self.home / 'data/dpane'
+        BoundInstallation(source, destination).install('1.0')
+        (source / 'file').write_text('version 2')
+        def preflight(handle, method, args):
+            self.assertTrue(handle.exclusive)
+            self.assertEqual((method, args), ('install', ('1.1',)))
+            installation_contract.validate_update(old, candidate)
+            installation_entry.validate_recorded_entry(entry, old)
+        guarded = BoundInstallation(source, destination, preflight=preflight)
+        candidate['payload_abi'] = 2
+        with self.assertRaises(installation_contract.ContractError):
+            guarded.install('1.1')
+        self.assertFalse((self.area / 'operation.pending').exists())
+        self.assertEqual(os.readlink(destination / 'current'), 'versions/1.0')
+        candidate['payload_abi'] = 1
+        (entry / 'dpane-entry').write_text('changed')
+        with self.assertRaises(installation_entry.EntryError):
+            guarded.install('1.1')
+        self.assertFalse((self.area / 'operation.pending').exists())
+        (entry / 'dpane-entry').write_text('entry')
+        guarded.install('1.1')
+        self.assertEqual(os.readlink(destination / 'current'), 'versions/1.1')
+
+    def test_isolated_update_interruption_and_uninstall_preserve_both_profiles(self):
+        with registry.initialize():
+            pass
+        config = self.home / 'custom-config'
+        contents = {}
+        for profile in ('dpane', 'dpane-dev'):
+            directory = config / profile
+            directory.mkdir(parents=True, mode=0o700)
+            for name, value in (('settings.json', '{"showHidden": true}'),
+                                ('bookmarks.json', '{"version": 1, "bookmarks": []}'),
+                                ('keybindings.json', '{}')):
+                path = directory / name
+                path.write_text(value, encoding='utf-8')
+                contents[path] = path.read_bytes()
+        source = self.home / 'source'
+        source.mkdir(mode=0o700)
+        (source / 'file').write_text('version 1')
+        destination = self.home / 'data/dpane'
+        installation = BoundInstallation(source, destination)
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(config)}):
+            installation.install('1.0')
+            (source / 'file').write_text('version 2')
+            with self.assertRaises(IsolatedInstallationError):
+                installation.install('1.1', interrupt_after_stage=True)
+            installation.resume_update()
+            installation.uninstall()
+        for path, expected in contents.items():
+            self.assertEqual(path.read_bytes(), expected)
+
+    def test_independent_admin_diagnoses_without_mutation_and_reports_lock_conflict(self):
+        with registry.initialize():
+            pass
+        builder_spec = importlib.util.spec_from_file_location(
+            'admin_test_builder', ROOT / 'packaging/release/build_payload.py')
+        builder = importlib.util.module_from_spec(builder_spec)
+        builder_spec.loader.exec_module(builder)
+        bundle = self.home / 'standalone-admin'
+        builder.build_admin_candidate(bundle)
+        entry = bundle / 'dpane-admin'
+        test_setup = ("from types import SimpleNamespace\n"
+                      "import installation_paths\n"
+                      f"installation_paths.pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(self.home)!r})\n"
+                      "real_stat, real_fstat = os.stat, os.fstat\n"
+                      "mapped = real_stat('/').st_uid\n"
+                      "def normalized(info):\n"
+                      "    if mapped != 0 and mapped != os.getuid() and info.st_uid == mapped:\n"
+                      "        values = list(info); values[4] = 0; return os.stat_result(values)\n"
+                      "    return info\n"
+                      "os.stat = lambda *a, **kw: normalized(real_stat(*a, **kw))\n"
+                      "os.fstat = lambda fd: normalized(real_fstat(fd))\n")
+        content = entry.read_text()
+        entry.write_text(content.replace("if __name__ == '__main__':",
+                                         'import os\n' + test_setup + "\nif __name__ == '__main__':"))
+        before = {p.name: p.read_bytes() for p in self.area.iterdir()}
+        def run_admin():
+            result = subprocess.run([str(entry), 'inspect'], cwd=self.home,
+                                    env=dict(os.environ, PYTHONPATH='/nonexistent'),
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+        snapshot = run_admin()
+        self.assertEqual(snapshot['lock'], 'shared')
+        self.assertFalse(snapshot['authorizes_recovery'])
+        self.assertEqual(snapshot['registry']['status'], 'present-unverified')
+        with registry.acquire():
+            snapshot = run_admin()
+            self.assertEqual(snapshot['lock'], 'unavailable')
+            self.assertFalse(snapshot['authorizes_recovery'])
+            self.assertEqual(snapshot['registry']['status'], 'present-unverified')
+        self.assertEqual({p.name: p.read_bytes() for p in self.area.iterdir()}, before)
+        self.assertFalse((bundle / '__pycache__').exists())
 
     def test_independent_launch_verifies_record_and_holds_shared_lock(self):
         with registry.initialize():

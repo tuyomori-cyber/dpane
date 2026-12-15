@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import tarfile
+import tempfile
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -29,6 +31,42 @@ RUNTIME_FILES = (
 
 ENTRY_SUPPORT = ('installation_paths.py', 'installation_foundation.py',
                  'installation_registry.py', 'installation_launch.py')
+ADMIN_SUPPORT = ('installation_paths.py', 'installation_foundation.py', 'installation_registry.py')
+
+
+def build_admin_candidate(destination, *, source_root=ROOT):
+    """Build an independent read-only diagnostic candidate in a new directory."""
+    source_root = Path(source_root)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    with ExitStack() as stack:
+        root = os.open(source_root, flags)
+        stack.callback(os.close, root)
+        files = []
+        for source_name, output_name in [
+            ('packaging/release/admin.py', 'dpane-admin'),
+            *((name, name) for name in ADMIN_SUPPORT),
+        ]:
+            parent = os.dup(root)
+            try:
+                parts = Path(source_name).parts
+                for component in parts[:-1]:
+                    child = os.open(component, flags, dir_fd=parent)
+                    os.close(parent)
+                    parent = child
+                fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                             dir_fd=parent)
+            finally:
+                os.close(parent)
+            stack.callback(os.close, fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f'配布元が通常ファイルではありません: {source_name}')
+            files.append((fd, output_name))
+        destination = Path(destination)
+        destination.mkdir(mode=0o700)
+        for fd, name in files:
+            with os.fdopen(os.dup(fd), 'rb') as source, (destination / name).open('xb') as output:
+                shutil.copyfileobj(source, output)
+            os.chmod(destination / name, 0o700 if name == 'dpane-admin' else 0o600)
 
 
 def build_entry_candidate(destination, install_destination, *, source_root=ROOT):
@@ -37,11 +75,12 @@ def build_entry_candidate(destination, install_destination, *, source_root=ROOT)
     This does not establish ownership or make the bundle safe to install.
     Partial outputs are retained on failure.
     """
-    install_destination = os.fspath(install_destination)
-    if (not isinstance(install_destination, str) or not os.path.isabs(install_destination)
+    if install_destination is not None:
+        install_destination = os.fspath(install_destination)
+    if (install_destination is not None and (not isinstance(install_destination, str) or not os.path.isabs(install_destination)
             or '\0' in install_destination
             or any(part == '..' for part in install_destination.split('/'))
-            or Path(install_destination).name in ('', '.', '..')):
+            or Path(install_destination).name in ('', '.', '..'))):
         raise ValueError('配置先には正規の絶対パスが必要です')
     source_root = Path(source_root)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -77,11 +116,37 @@ def build_entry_candidate(destination, install_destination, *, source_root=ROOT)
                 marker = b'DESTINATION = None'
                 if content.count(marker) != 1:
                     raise ValueError('入口の設定位置が不正です')
-                content = content.replace(marker, ('DESTINATION = ' + repr(install_destination)).encode())
+                if install_destination is not None:
+                    content = content.replace(marker, ('DESTINATION = ' + repr(install_destination)).encode())
             target = destination / name
             with target.open('xb') as output:
                 output.write(content)
             os.chmod(target, 0o700 if name == 'dpane-entry' else 0o600)
+
+
+def build_archive_candidate(output, *, source_root=ROOT):
+    """Create a test archive; it is not yet an installable release artifact."""
+    with tempfile.TemporaryDirectory(prefix='dpane-archive-') as temporary:
+        root = Path(temporary)
+        build_payload(root / 'runtime', source_root=source_root)
+        build_entry_candidate(root / 'entry', None, source_root=source_root)
+        build_admin_candidate(root / 'admin', source_root=source_root)
+        # Exclusive creation preserves an existing archive. A failed build may
+        # leave a partial new archive for inspection, never silently replace it.
+        with open(output, 'xb') as stream, tarfile.open(fileobj=stream, mode='w:gz') as archive:
+            for path in sorted(root.rglob('*')):
+                relative = path.relative_to(root)
+                info = archive.gettarinfo(str(path), arcname=str(Path('dpane-candidate') / relative))
+                info.uid = info.gid = 0
+                info.uname = info.gname = ''
+                info.mtime = 0
+                if info.isfile():
+                    with path.open('rb') as source:
+                        archive.addfile(info, source)
+                elif info.isdir():
+                    archive.addfile(info)
+                else:
+                    raise ValueError('配布候補に不正な項目があります')
 
 
 def build_payload(destination, *, source_root=ROOT):
@@ -157,10 +222,15 @@ def bind_test_entry(destination, entry):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('destination', help='新規作成する配布候補ディレクトリ')
+    parser.add_argument('--archive-candidate', action='store_true',
+                        help='未完成の試験用tar.gzを作成する（正式配布用ではありません）')
+    parser.add_argument('destination', help='新規作成する配布候補ディレクトリまたはtar.gz')
     args = parser.parse_args()
     try:
-        build_payload(args.destination)
+        if args.archive_candidate:
+            build_archive_candidate(args.destination)
+        else:
+            build_payload(args.destination)
     except (OSError, ValueError) as error:
         parser.exit(1, f'配布候補を作成できません: {error}\n')
 

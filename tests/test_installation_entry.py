@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import installation_entry
 import installation_launch
+import installation_contract
 
 
 class EntryValidationTests(unittest.TestCase):
@@ -58,6 +59,21 @@ class EntryValidationTests(unittest.TestCase):
         support.unlink()
         with self.assertRaises(installation_entry.EntryError):
             installation_entry.validate_entry_bundle(self.bundle, self.expected)
+
+    def test_recorded_entry_rejects_incompatible_contract_and_modified_bundle(self):
+        record = {'schema': installation_contract.SCHEMA,
+                  'entry_format': installation_contract.ENTRY_FORMAT,
+                  'record_format': installation_contract.RECORD_FORMAT,
+                  'payload_abi': installation_contract.PAYLOAD_ABI,
+                  'version': '1.0', 'entry_files': self.expected}
+        installation_entry.validate_recorded_entry(self.bundle, record)
+        record['entry_format'] = 2
+        with self.assertRaises(installation_entry.EntryError):
+            installation_entry.validate_recorded_entry(self.bundle, record)
+        record['entry_format'] = 1
+        (self.bundle / 'support.py').write_text('modified')
+        with self.assertRaises(installation_entry.EntryError):
+            installation_entry.validate_recorded_entry(self.bundle, record)
 
     def test_refuses_link_and_replacement_during_scan(self):
         support = self.bundle / 'support.py'
