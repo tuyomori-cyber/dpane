@@ -7,6 +7,39 @@ from unittest.mock import patch
 import installation_paths as paths
 
 
+def _compete_for_foundation(home, barrier, release, results):
+    import installation_foundation as foundation
+    real_fstat, real_stat = os.fstat, os.stat
+    mapped_uid = real_stat('/').st_uid
+    def normalize(info):
+        if mapped_uid != 0 and mapped_uid != os.getuid() and info.st_uid == mapped_uid:
+            values = list(info)
+            values[4] = 0
+            return os.stat_result(values)
+        return info
+    try:
+        with patch.object(paths.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=home)), \
+             patch.object(paths.os, 'fstat', side_effect=lambda fd: normalize(real_fstat(fd))), \
+             patch.object(paths.os, 'stat', side_effect=lambda *a, **kw: normalize(real_stat(*a, **kw))):
+            fd = paths.prepare_shared_directories(home, ['.local', 'state'])
+            identity = (os.fstat(fd).st_dev, os.fstat(fd).st_ino)
+            os.close(fd)
+            barrier.wait(timeout=10)
+            try:
+                fd = foundation.initialize()
+            except foundation.FoundationError:
+                results.put(('rejected', identity))
+            else:
+                try:
+                    results.put(('initialized', identity))
+                    if not release.wait(timeout=10):
+                        raise RuntimeError('release timed out')
+                finally:
+                    os.close(fd)
+    except BaseException as error:
+        results.put(('error', repr(error)))
+
+
 class InstallationPathsTests(unittest.TestCase):
     def test_account_home_ignores_environment(self):
         with patch.object(paths.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir='/home/test user')), \
@@ -184,6 +217,57 @@ class SecureDirectoryTests(unittest.TestCase):
                 first, second = list(pool.map(lambda _: prepare(), range(2)))
             self.assertEqual(first, second)
 
+    def test_processes_prepare_shared_parents_and_compete_for_foundation(self):
+        import multiprocessing
+        import queue
+        import tempfile
+        import installation_foundation as foundation
+        with tempfile.TemporaryDirectory() as temp:
+            context = multiprocessing.get_context('spawn')
+            barrier = context.Barrier(2)
+            release = context.Event()
+            results = context.Queue()
+
+            processes = [context.Process(target=_compete_for_foundation,
+                                         args=(temp, barrier, release, results)) for _ in range(2)]
+            for process in processes:
+                process.start()
+            try:
+                observed = [results.get(timeout=15), results.get(timeout=15)]
+            except queue.Empty:
+                self.fail('initialization processes did not report in time')
+            finally:
+                release.set()
+                for process in processes:
+                    process.join(timeout=15)
+                    if process.is_alive():
+                        process.terminate()
+                        process.join()
+            self.assertEqual(sorted(result[0] for result in observed), ['initialized', 'rejected'], observed)
+            self.assertEqual(observed[0][1], observed[1][1])
+            self.assertTrue(all(process.exitcode == 0 for process in processes))
+            with patch.object(paths.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=temp)):
+                fd = foundation.acquire(exclusive=True)
+                os.close(fd)
+
+    def test_shared_bootstrap_detects_parent_replacement_before_next_child(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            replacement = base / 'replacement'
+            replacement.mkdir(mode=0o700)
+            original_verify = paths.verify_directory_path
+            def replace_after_first_child(path, fd):
+                if Path(path) == base / '.local' and not (base / 'old').exists():
+                    (base / '.local').rename(base / 'old')
+                    replacement.rename(base / '.local')
+                return original_verify(path, fd)
+            with patch.object(paths, 'verify_directory_path', side_effect=replace_after_first_child):
+                with self.assertRaises(paths.InstallationPathError):
+                    paths.prepare_shared_directories(temp, ['.local', 'state'])
+            self.assertFalse((base / '.local/state').exists())
+            self.assertFalse((base / 'old/state').exists())
+
     def test_shared_bootstrap_each_sync_failure_can_be_retried(self):
         import tempfile
         real_fsync = os.fsync
@@ -251,7 +335,7 @@ paths.prepare_shared_directories(sys.argv[1], ['.local', 'state'])
             other = home / '.local/share/other-app'
             other.write_text('keep')
             source = home / 'source'
-            source.mkdir()
+            source.mkdir(mode=0o700)
             (source / 'file').write_text('payload')
             with patch.object(paths.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=str(home))):
                 lock = foundation.initialize()

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import installation_registry as registry
 import installation_paths
+import installation_launch
 from tests.experiments.isolated_installation import IsolatedInstaller
 
 
@@ -103,6 +104,16 @@ class BoundJournal:
         current = self._read('operation.committed') if 'operation.committed' in self.handle.names() else None
         if current != self.previous:
             raise BoundJournalError('完了記録が変更されました')
+        if self.started[0]['operation'] == 'install':
+            installation_launch.validate_install_candidate(
+                self.access_destination, self.started[0]['version'], self.started[0]['details'])
+            self.parent_check()
+        elif self.started[0]['operation'] == 'prune':
+            if self.previous is None or self.previous[0]['operation'] != 'install':
+                raise BoundJournalError('稼働版の完了記録がありません')
+            installation_launch.validate_install_candidate(
+                self.access_destination, self.previous[0]['version'], self.previous[0]['details'])
+            self.parent_check()
         pending = self._raw(('operation.pending', self.started))
         if self.started[0]['operation'] == 'prune':
             self.handle.remove('operation.pending', pending)
@@ -114,17 +125,29 @@ class BoundJournal:
     def cancel_pending(self, committed, pending):
         if self.recovery_records() != (committed, pending):
             raise BoundJournalError('復旧中に操作記録が変更されました')
+        if committed[0]['operation'] == 'install':
+            installation_launch.validate_install_candidate(
+                self.access_destination, committed[0]['version'], committed[0]['details'])
+            self.parent_check()
         self.handle.remove('operation.pending', self._raw(('operation.pending', pending)))
 
     def finish_recovered(self, committed, pending):
         if self.recovery_records() != (committed, pending):
             raise BoundJournalError('復旧中に操作記録が変更されました')
+        if pending[0]['operation'] == 'install':
+            installation_launch.validate_install_candidate(
+                self.access_destination, pending[0]['version'], pending[0]['details'])
+            self.parent_check()
         self.handle.commit(self._raw(('operation.pending', pending)),
                            self._raw(('operation.committed', committed)))
 
     def finish_recovered_first(self, pending):
         if self.first_record() != pending:
             raise BoundJournalError('初回操作の記録が変更されました')
+        if pending[0]['operation'] == 'install':
+            installation_launch.validate_install_candidate(
+                self.access_destination, pending[0]['version'], pending[0]['details'])
+            self.parent_check()
         self.handle.commit(self._raw(('operation.pending', pending)))
 
 
@@ -161,6 +184,13 @@ class BoundInstallation:
                 os.close(parent)
 
     def install(self, version, **kwargs):
+        # Reject a source whose directories the independent launcher would
+        # refuse before starting a transaction or changing the installation.
+        source_fd = installation_paths.open_existing_directory(self.source)
+        try:
+            installation_launch._manifest(source_fd)
+        finally:
+            os.close(source_fd)
         return self._execute('install', version, **kwargs)
 
     def uninstall(self):

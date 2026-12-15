@@ -1,17 +1,11 @@
-"""Build a release-profile runtime candidate for isolated tests only."""
-from pathlib import Path
-import shutil
+"""Build the release runtime candidate for isolated tests only."""
+import importlib.util
 
-from tests.experiments.install_tree_probe import FILES, ROOT
+from tests.experiments.install_tree_probe import ROOT
 
+spec = importlib.util.spec_from_file_location('dpane_release_builder', ROOT / 'packaging/release/build_payload.py')
+builder = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(builder)
 
-def build_payload(destination: Path) -> None:
-    """Copy the known runtime files and substitute the release profile."""
-    destination.mkdir()
-    for name in FILES:
-        source = (ROOT / "packaging/release/application_profile.py"
-                  if name == "application_profile.py" else ROOT / name)
-        shutil.copy2(source, destination / name)
-    for name in ("ui", "icon"):
-        shutil.copytree(ROOT / name, destination / name,
-                        ignore=shutil.ignore_patterns("__pycache__"))
+build_payload = builder.build_payload
+bind_test_entry = builder.bind_test_entry

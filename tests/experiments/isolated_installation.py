@@ -278,7 +278,7 @@ class IsolatedInstaller:
             raise IsolatedInstallationError("配置先の管理記録が不正です")
         return value
 
-    def _validate_root(self, *, allow_next=False) -> None:
+    def _validate_root(self, *, allow_next=False, create=False) -> None:
         if self.destination.exists():
             if self.destination.is_symlink() or not self.destination.is_dir():
                 raise IsolatedInstallationError("配置先がディレクトリではありません")
@@ -301,6 +301,8 @@ class IsolatedInstaller:
             active = self.destination / VERSIONS / parts[1]
             self._validate_installed_version(active, parts[1])
         else:
+            if not create:
+                raise IsolatedInstallationError("配置先がありません")
             self.destination.mkdir(mode=0o700, parents=True)
             (self.destination / VERSIONS).mkdir(mode=0o700)
             _write_marker(self.destination / MARKER, {"schema": 1, "kind": "isolated-install"})
@@ -334,7 +336,7 @@ class IsolatedInstaller:
                 raise IsolatedInstallationError("配置元に管理記録があります")
             if before_mutation:
                 before_mutation("install", version, source_files)
-            self._validate_root()
+            self._validate_root(create=True)
             versions = self.destination / VERSIONS
             for existing in versions.iterdir():
                 self._validate_version(existing.name)

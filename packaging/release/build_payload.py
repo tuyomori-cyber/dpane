@@ -1,0 +1,113 @@
+#!/usr/bin/python3
+"""Build a release runtime candidate in a new, caller-specified directory.
+
+This creates no launcher or installer and does not register the application.
+An incomplete output is retained on failure and must not be installed.
+"""
+import argparse
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import shutil
+import stat
+
+
+ROOT = Path(__file__).resolve().parents[2]
+RUNTIME_FILES = (
+    'dpane', 'app.py', 'application_profile.py', 'bookmarks.py', 'error_log.py',
+    'external_batch_validation.py', 'external_cli.py', 'external_requests.py',
+    'external_targets.py', 'file_icons.py', 'file_operations.py', 'keybindings.py',
+    'path_completion.py', 'validation_slots.py', 'validation_worker.py', 'desktop_launch.py',
+    'ui/index.html', 'ui/startup-minimal.html', 'ui/style.css', 'ui/app.js',
+    'ui/icons/archive.svg', 'ui/icons/audio.svg', 'ui/icons/broken-link.svg',
+    'ui/icons/code.svg', 'ui/icons/document.svg', 'ui/icons/executable.svg',
+    'ui/icons/image.svg', 'ui/icons/link.svg', 'ui/icons/text.svg',
+    'ui/icons/unknown.svg', 'ui/icons/video.svg',
+    'icon/window-16.png', 'icon/window-32.png', 'icon/window-48.png',
+    'icon/window-64.png', 'icon/window-128.png',
+)
+
+
+def build_payload(destination, *, source_root=ROOT):
+    """Copy the explicit runtime inventory; never replace an existing output."""
+    source_root = Path(source_root)
+    destination = Path(destination)
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    with ExitStack() as stack:
+        root_fd = os.open(source_root, directory_flags)
+        stack.callback(os.close, root_fd)
+        sources = []
+        for name in RUNTIME_FILES:
+            relative = ('packaging/release/application_profile.py'
+                        if name == 'application_profile.py' else name)
+            parts = Path(relative).parts
+            parent_fd = os.dup(root_fd)
+            try:
+                for component in parts[:-1]:
+                    child = os.open(component, directory_flags, dir_fd=parent_fd)
+                    os.close(parent_fd)
+                    parent_fd = child
+                fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                             dir_fd=parent_fd)
+            finally:
+                os.close(parent_fd)
+            stack.callback(os.close, fd)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError(f'配布元が通常ファイルではありません: {relative}')
+            sources.append((fd, name))
+        destination.mkdir(mode=0o700)
+        for fd, name in sources:
+            target = destination / name
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with os.fdopen(os.dup(fd), 'rb') as source, target.open('xb') as output:
+                shutil.copyfileobj(source, output)
+            os.chmod(target, 0o700 if name == 'dpane' else 0o600)
+
+
+def bind_test_entry(destination, entry):
+    """Bind a candidate to an absolute test entry before its manifest is made.
+
+    This is an isolated-test helper, not a production entry installation.
+    On interruption it preserves the partial candidate for inspection.
+    """
+    entry = os.fspath(entry)
+    if (not isinstance(entry, str) or not os.path.isabs(entry) or '\0' in entry
+            or any(part == '..' for part in entry.split('/'))):
+        raise ValueError('試験用入口には絶対パスが必要です')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    directory = os.open(destination, flags)
+    try:
+        info = os.stat('dpane', dir_fd=directory, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError('配布候補の起動ファイルが不正です')
+        # link() refuses an existing name; do not replace an unknown file.
+        os.link('dpane', 'dpane-main', src_dir_fd=directory, dst_dir_fd=directory,
+                follow_symlinks=False)
+        linked = os.stat('dpane-main', dir_fd=directory, follow_symlinks=False)
+        current = os.stat('dpane', dir_fd=directory, follow_symlinks=False)
+        if ((linked.st_dev, linked.st_ino) != (info.st_dev, info.st_ino)
+                or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
+                or not stat.S_ISREG(linked.st_mode) or linked.st_nlink != 2):
+            raise ValueError('起動ファイルが結合中に変更されました')
+        os.unlink('dpane', dir_fd=directory)
+        fd = os.open('dpane', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o700, dir_fd=directory)
+        with os.fdopen(fd, 'w', encoding='utf-8') as output:
+            output.write('#!/usr/bin/python3\nimport os, sys\n'
+                         f'os.execv({entry!r}, [{entry!r}, *sys.argv[1:]])\n')
+    finally:
+        os.close(directory)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('destination', help='新規作成する配布候補ディレクトリ')
+    args = parser.parse_args()
+    try:
+        build_payload(args.destination)
+    except (OSError, ValueError) as error:
+        parser.exit(1, f'配布候補を作成できません: {error}\n')
+
+
+if __name__ == '__main__':
+    main()

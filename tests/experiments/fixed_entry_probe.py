@@ -8,6 +8,7 @@ This is a probe, not a production launcher or a security boundary.
 import os
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,55 +23,32 @@ import installation_paths
 import installation_registry as registry
 from tests.experiments.bound_installation_probe import BoundInstallation, BoundJournalError
 from tests.experiments import isolated_installation
-from tests.experiments.release_payload_probe import build_payload
+from tests.experiments.release_payload_probe import bind_test_entry, build_payload
 
 
 ENTRY = '''#!/usr/bin/python3
 import os, runpy, sys
 from pathlib import Path
 from types import SimpleNamespace
-sys.path.insert(0, {repository!r})
+sys.path.insert(0, {support!r})
 import installation_paths
-import installation_registry as registry
-from tests.experiments.bound_installation_probe import BoundJournal, BoundJournalError
-from tests.experiments.isolated_installation import IsolatedInstaller, IsolatedInstallationError
+from installation_launch import verified_runtime, LaunchError
+if not Path(installation_paths.__file__).resolve().is_relative_to(Path({support!r}).resolve()):
+    raise RuntimeError("entry loaded support code outside the isolated bundle")
 installation_paths.pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={home!r})
 try:
-    handle = registry.acquire(shared=True)
-except registry.RegistryError as error:
+    with verified_runtime(Path({destination!r})) as target:
+        # Child processes cannot use our close-on-exec directory descriptor.
+        target = target.resolve(strict=True)
+        if not (target / "dpane-main").is_file():
+            raise RuntimeError("invalid test current target")
+        sys.path.insert(0, str(target))
+        sys.argv[0] = str(target / "dpane-main")
+        runpy.run_path(sys.argv[0], run_name="__main__")
+except (LaunchError, OSError, RuntimeError) as error:
     print("test entry: " + str(error), file=sys.stderr)
     sys.exit(3)
-try:
-    logical = Path({destination!r})
-    parent = installation_paths.open_existing_directory(logical.parent)
-    access = Path('/proc/self/fd') / str(parent) / logical.name
-    current = access / "current"
-    def check_parent(): installation_paths.verify_directory_path(logical.parent, parent)
-    check_parent()
-    journal = BoundJournal(handle, logical, access_destination=access, parent_check=check_parent)
-    IsolatedInstaller(access, access).validate_for_launch(journal)
-    target = current.resolve(strict=True)
-    versions = access / "versions"
-    if target.parent != versions.resolve() or not (target / "dpane-main").is_file():
-        raise RuntimeError("invalid test current target")
-    check_parent()
-    sys.path.insert(0, str(target))
-    sys.argv[0] = str(target / "dpane-main")
-    runpy.run_path(sys.argv[0], run_name="__main__")
-except (IsolatedInstallationError, BoundJournalError, registry.RegistryError,
-        installation_paths.InstallationPathError, OSError, RuntimeError) as error:
-    print("test entry: " + str(error), file=sys.stderr)
-    sys.exit(3)
-finally:
-    if 'parent' in locals(): os.close(parent)
-    handle.close()
 '''
-
-FORWARD = '''#!/usr/bin/python3
-import os, sys
-os.execv({entry!r}, [{entry!r}, *sys.argv[1:]])
-'''
-
 
 def main():
     from gi.repository import Gio, GLib
@@ -84,14 +62,19 @@ def main():
             directory.chmod(0o700)
         payload = base / "payload"
         build_payload(payload)
-        (payload / "dpane").rename(payload / "dpane-main")
+        # The launch verifier has no dependency on the test installer.
+        support = base / "entry-support"
+        for name in ("installation_paths.py", "installation_foundation.py", "installation_registry.py",
+                     "installation_launch.py"):
+            target = support / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, target)
         destination = home / "data" / "dpane"
         destination.parent.mkdir(mode=0o700)
         entry = base / "fixed-entry"
-        entry.write_text(ENTRY.format(repository=str(ROOT), home=str(home), destination=str(destination)))
+        entry.write_text(ENTRY.format(support=str(support), home=str(home), destination=str(destination)))
         entry.chmod(0o700)
-        (payload / "dpane").write_text(FORWARD.format(entry=str(entry)))
-        (payload / "dpane").chmod(0o700)
+        bind_test_entry(payload, entry)
         account = SimpleNamespace(pw_dir=str(home))
         with patch.object(installation_paths.pwd, "getpwuid", return_value=account):
             fd = foundation.initialize()
@@ -147,6 +130,15 @@ def main():
                         if time.monotonic() >= deadline:
                             raise RuntimeError("GUI lock did not release")
                         time.sleep(0.05)
+                missing_copy = destination.with_name("dpane-missing-test")
+                destination.rename(missing_copy)
+                try:
+                    missing = subprocess.run([str(entry), "--invalid-option"], env=env,
+                                             capture_output=True, text=True, timeout=10)
+                    if missing.returncode != 3 or destination.exists():
+                        raise RuntimeError("entry created or accepted a missing installation")
+                finally:
+                    missing_copy.rename(destination)
                 installer.install("1.1")
                 def interrupt_cleanup(path, allowed):
                     (Path(path) / "ui/index.html").unlink()
@@ -173,7 +165,7 @@ def main():
                                          capture_output=True, text=True, timeout=10)
                 if blocked.returncode != 3 or "未完了" not in blocked.stderr:
                     raise RuntimeError(f"entry did not reject pending operation: {blocked.stderr}")
-                print("PASS: lock handoff, GUI blocks update/deletion, cleanup recovery, pending update blocks entry")
+                print("PASS: lock handoff, GUI blocks updates, missing install stays missing, cleanup recovery, pending update blocks entry")
             finally:
                 if gui_pid is not None:
                     try:

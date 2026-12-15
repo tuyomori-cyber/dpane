@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import installation_foundation as foundation
+import installation_launch
 import installation_paths
 import installation_registry as registry
 from tests.experiments.bound_installation_probe import BoundInstallation, BoundJournal, BoundJournalError
@@ -295,7 +296,7 @@ with r.acquire() as h:
         with registry.initialize():
             pass
         source = self.home / 'source'
-        source.mkdir()
+        source.mkdir(mode=0o700)
         (source / 'file').write_text('version 1')
         destination = self.home / 'data/dpane'
         installation = BoundInstallation(source, destination)
@@ -312,11 +313,95 @@ with r.acquire() as h:
         with registry.acquire() as handle:
             self.assertIn(b'"uninstall"', handle.read('operation.committed')[0])
 
+    def test_independent_launch_verifies_record_and_holds_shared_lock(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir(mode=0o700)
+        (source / 'file').write_text('payload')
+        destination = self.home / 'data/dpane'
+        installation = BoundInstallation(source, destination)
+        installation.install('1.0')
+        with installation_launch.verified_runtime(destination) as runtime:
+            self.assertEqual((runtime / 'file').read_text(), 'payload')
+            with self.assertRaises(registry.RegistryError):
+                installation.install('1.1')
+        installation.install('1.1')
+        with installation_launch.verified_runtime(destination) as runtime:
+            self.assertEqual((runtime / 'file').read_text(), 'payload')
+        (destination / 'versions/1.1/file').write_text('changed')
+        with self.assertRaises(installation_launch.LaunchError):
+            with installation_launch.verified_runtime(destination):
+                self.fail('changed runtime was accepted')
+
+    def test_independent_launch_rejects_missing_and_pending_without_creating(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir(mode=0o700)
+        (source / 'file').write_text('payload')
+        destination = self.home / 'data/dpane'
+        installation = BoundInstallation(source, destination)
+        installation.install('1.0')
+        moved = self.home / 'data/saved'
+        destination.rename(moved)
+        with self.assertRaises(installation_launch.LaunchError):
+            with installation_launch.verified_runtime(destination):
+                self.fail('missing runtime was accepted')
+        self.assertFalse(destination.exists())
+        moved.rename(destination)
+        with self.assertRaises(IsolatedInstallationError):
+            installation.install('1.1', interrupt_after_stage=True)
+        with self.assertRaises(installation_launch.LaunchError):
+            with installation_launch.verified_runtime(destination):
+                self.fail('pending update was accepted')
+
+    def test_independent_launch_rejects_symlink_inside_runtime(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir(mode=0o700)
+        (source / 'file').write_text('payload')
+        destination = self.home / 'data/dpane'
+        BoundInstallation(source, destination).install('1.0')
+        (destination / 'versions/1.0/unexpected').symlink_to(source / 'file')
+        with self.assertRaises(installation_launch.LaunchError):
+            with installation_launch.verified_runtime(destination):
+                self.fail('unexpected link was accepted')
+
+    def test_independent_launch_rejects_changed_management_record(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir(mode=0o700)
+        (source / 'file').write_text('payload')
+        destination = self.home / 'data/dpane'
+        BoundInstallation(source, destination).install('1.0')
+        record = self.area / 'operation.committed'
+        record.write_text('{"schema":1,"schema":1}')
+        with self.assertRaises(installation_launch.LaunchError):
+            with installation_launch.verified_runtime(destination):
+                self.fail('corrupted record was accepted')
+
+    def test_independent_launch_preserves_exception_from_runtime(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir(mode=0o700)
+        (source / 'file').write_text('payload')
+        destination = self.home / 'data/dpane'
+        BoundInstallation(source, destination).install('1.0')
+        with self.assertRaisesRegex(OSError, 'application error'):
+            with installation_launch.verified_runtime(destination):
+                raise OSError('application error')
+        with registry.acquire():
+            pass
+
     def test_bound_interrupted_update_requires_recovery(self):
         with registry.initialize():
             pass
         source = self.home / 'source'
-        source.mkdir()
+        source.mkdir(mode=0o700)
         (source / 'file').write_text('payload')
         destination = self.home / 'data/dpane'
         installation = BoundInstallation(source, destination)
@@ -334,7 +419,7 @@ with r.acquire() as h:
         with registry.initialize():
             pass
         source = self.home / 'source'
-        source.mkdir()
+        source.mkdir(mode=0o700)
         (source / 'file').write_text('payload')
         destination = self.home / 'data/dpane'
         installation = BoundInstallation(source, destination)
@@ -347,7 +432,7 @@ with r.acquire() as h:
         with registry.initialize():
             pass
         source = self.home / 'source'
-        source.mkdir()
+        source.mkdir(mode=0o700)
         (source / 'file').write_text('payload')
         data = self.home / 'data'
         data.rename(self.home / 'actual-data')
@@ -362,7 +447,7 @@ with r.acquire() as h:
         with registry.initialize():
             pass
         source = self.home / 'source'
-        source.mkdir()
+        source.mkdir(mode=0o700)
         (source / 'file').write_text('payload')
         with self.assertRaises(installation_paths.InstallationPathError):
             BoundInstallation(source, self.home / 'missing/dpane').install('1.0')
@@ -379,15 +464,15 @@ with r.acquire() as h:
         with registry.initialize():
             pass
         source = self.home / 'source'
-        source.mkdir()
+        source.mkdir(mode=0o700)
         (source / 'file').write_text('payload')
         data = self.home / 'data'
         original = installation_paths.open_existing_directory
         calls = []
         def replace(path):
             fd = original(path)
-            calls.append(1)
-            if len(calls) == 1:
+            if Path(path) == data and not calls:
+                calls.append(1)
                 data.rename(self.home / 'old-data')
                 data.mkdir(mode=0o700)
             return fd
@@ -399,12 +484,128 @@ with r.acquire() as h:
         with registry.acquire() as handle:
             self.assertNotIn('operation.pending', handle.names())
 
+    def test_bound_install_rejects_unlaunchable_source_before_journal(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir(mode=0o700)
+        nested = source / 'nested'
+        nested.mkdir(mode=0o700)
+        (nested / 'file').write_text('payload')
+        destination = self.home / 'data/dpane'
+        nested.chmod(0o777)
+        with self.assertRaises(installation_launch.LaunchError):
+            BoundInstallation(source, destination).install('1.0')
+        self.assertFalse(destination.exists())
+        with registry.acquire() as handle:
+            self.assertNotIn('operation.pending', handle.names())
+
+    def test_bound_install_rejects_unlaunchable_version_before_commit(self):
+        from tests.experiments import isolated_installation
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir(mode=0o700)
+        (source / 'file').write_text('payload')
+        destination = self.home / 'data/dpane'
+        original_sync = isolated_installation._sync_tree
+        def change_mode(stage):
+            original_sync(stage)
+            Path(stage).chmod(0o777)
+        with patch.object(isolated_installation, '_sync_tree', side_effect=change_mode):
+            with self.assertRaises(installation_launch.LaunchError):
+                BoundInstallation(source, destination).install('1.0')
+        with registry.acquire() as handle:
+            self.assertIn('operation.pending', handle.names())
+            self.assertNotIn('operation.committed', handle.names())
+
+    def test_first_install_recovery_rechecks_version_before_commit(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir(mode=0o700)
+        (source / 'file').write_text('payload')
+        destination = self.home / 'data/dpane'
+        installation = BoundInstallation(source, destination)
+        with self.assertRaises(IsolatedInstallationError):
+            installation.install('1.0', interrupt_after_stage=True)
+        (destination / 'versions/1.0.staging').chmod(0o777)
+        with self.assertRaises(installation_launch.LaunchError):
+            installation.resume_first_install()
+        with registry.acquire() as handle:
+            self.assertIn('operation.pending', handle.names())
+            self.assertNotIn('operation.committed', handle.names())
+
+    def test_prune_keeps_pending_if_active_version_changes_during_cleanup(self):
+        from tests.experiments import isolated_installation
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir(mode=0o700)
+        (source / 'file').write_text('payload')
+        destination = self.home / 'data/dpane'
+        installation = BoundInstallation(source, destination)
+        installation.install('1.0')
+        installation.install('1.1')
+        original_remove = isolated_installation._remove_tree_synced
+        def corrupt_active(path, allowed):
+            original_remove(path, allowed)
+            (destination / 'versions/1.1/file').write_text('changed')
+        with patch.object(isolated_installation, '_remove_tree_synced', side_effect=corrupt_active):
+            with self.assertRaises(installation_launch.LaunchError):
+                installation.prune('1.0')
+        with registry.acquire() as handle:
+            self.assertIn('operation.pending', handle.names())
+
+    def test_update_keeps_pending_if_old_version_changes_before_commit(self):
+        from tests.experiments import isolated_installation
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir(mode=0o700)
+        (source / 'file').write_text('payload')
+        destination = self.home / 'data/dpane'
+        installation = BoundInstallation(source, destination)
+        installation.install('1.0')
+        original_sync = isolated_installation._sync_tree
+        def corrupt_old(stage):
+            original_sync(stage)
+            (destination / 'versions/1.0/file').write_text('changed')
+        with patch.object(isolated_installation, '_sync_tree', side_effect=corrupt_old):
+            with self.assertRaises(installation_launch.LaunchError):
+                installation.install('1.1')
+        with registry.acquire() as handle:
+            self.assertIn('operation.pending', handle.names())
+            self.assertIn(b'"version": "1.0"', handle.read('operation.committed')[0])
+
+    def test_candidate_verification_rejects_versions_directory_replacement(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir(mode=0o700)
+        (source / 'file').write_text('payload')
+        destination = self.home / 'data/dpane'
+        BoundInstallation(source, destination).install('1.0')
+        with registry.acquire() as handle:
+            expected = BoundJournal(handle, destination)._read('operation.committed')[0]['details']
+        original = installation_launch._validate_version
+        def replace_during_validation(fd, version):
+            files = original(fd, version)
+            versions = destination / 'versions'
+            versions.rename(destination / 'old-versions')
+            versions.mkdir(mode=0o700)
+            return files
+        with patch.object(installation_launch, '_validate_version', side_effect=replace_during_validation):
+            with self.assertRaises(installation_launch.LaunchError):
+                installation_launch.validate_install_candidate(destination, '1.0', expected)
+        self.assertEqual(list((destination / 'versions').iterdir()), [])
+
     def test_parent_replacement_before_commit_leaves_pending_and_new_parent_untouched(self):
         from tests.experiments import isolated_installation
         with registry.initialize():
             pass
         source = self.home / 'source'
-        source.mkdir()
+        source.mkdir(mode=0o700)
         (source / 'file').write_text('payload')
         data = self.home / 'data'
         original = isolated_installation._sync_tree
@@ -424,7 +625,7 @@ with r.acquire() as h:
         with registry.initialize():
             pass
         source = self.home / 'source'
-        source.mkdir()
+        source.mkdir(mode=0o700)
         (source / 'file').write_text('payload')
         destination = self.home / 'data/dpane'
         installation = BoundInstallation(source, destination)
@@ -445,7 +646,7 @@ with r.acquire() as h:
         with registry.initialize():
             pass
         source = self.home / 'source'
-        source.mkdir()
+        source.mkdir(mode=0o700)
         (source / 'file').write_text('payload')
         destination = self.home / 'data/dpane'
         installation = BoundInstallation(source, destination)
@@ -494,7 +695,7 @@ BoundInstallation(Path(sys.argv[2]), Path(sys.argv[3])).install('1.0')
                 for path in (home, home / '.local', state):
                     path.chmod(0o700)
                 source = home / 'source'
-                source.mkdir()
+                source.mkdir(mode=0o700)
                 (home / 'data').mkdir(mode=0o700)
                 (source / 'file').write_text('payload')
                 destination = home / 'data/dpane'
@@ -515,7 +716,7 @@ BoundInstallation(Path(sys.argv[2]), Path(sys.argv[3])).install('1.0')
         with registry.initialize():
             pass
         source = self.home / 'source'
-        source.mkdir()
+        source.mkdir(mode=0o700)
         (source / 'file').write_text('payload')
         destination = self.home / 'data/dpane'
         config = self.home / 'settings'
@@ -542,7 +743,7 @@ BoundInstallation(Path(sys.argv[2]), Path(sys.argv[3])).install('1.0')
         with registry.initialize():
             pass
         source = self.home / 'source'
-        source.mkdir()
+        source.mkdir(mode=0o700)
         (source / 'file').write_text('payload')
         destination = self.home / 'data/dpane'
         installation = BoundInstallation(source, destination)

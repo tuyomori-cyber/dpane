@@ -286,6 +286,16 @@ install.IsolatedInstaller(Path(sys.argv[2]), Path(sys.argv[3])).prune(
         for name in ("config", "state", "data", "cache"):
             self.assertFalse((self.home / ("xdg-" + name)).exists())
 
+    def test_launch_with_missing_installation_does_not_create_anything(self):
+        class Journal:
+            def launch_records(self):
+                return ({'operation': 'install', 'version': '1.0', 'details': {}}, None)
+
+        self.assertFalse(self.destination.exists())
+        with self.assertRaises(IsolatedInstallationError):
+            self.installer.validate_for_launch(Journal())
+        self.assertFalse(self.destination.exists())
+
     def test_intent_is_written_before_mutation_and_blocks_retry_after_failure(self):
         journal_dir = self.home / "journal"
         journal_dir.mkdir(mode=0o700)
@@ -470,7 +480,7 @@ from tests.experiments.isolated_install_journal import IsolatedJournal
 installation_paths.pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir=sys.argv[1])
 journal = IsolatedJournal(Path(sys.argv[4]), Path(sys.argv[3]))
 installer = install.IsolatedInstaller(Path(sys.argv[2]), Path(sys.argv[3]))
-installer._validate_root = lambda: os._exit(77)
+installer._validate_root = lambda **kwargs: os._exit(77)
 installer.install("1.1", before_mutation=journal.begin, after_mutation=journal.finish)
 '''
         result = subprocess.run(["/usr/bin/python3", "-c", code, str(self.home), str(self.source),
