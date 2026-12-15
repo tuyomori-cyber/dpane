@@ -69,5 +69,202 @@ class ExistingManagementDirectoryTests(unittest.TestCase):
             paths.open_management_directory()
 
 
+class SecureDirectoryTests(unittest.TestCase):
+    def setUp(self):
+        # Some sandboxes map system-owned ancestors to the unprivileged
+        # overflow UID. Simulate the usual root ownership without weakening
+        # the path policy for an actual filesystem.
+        real_fstat, real_stat = os.fstat, os.stat
+        mapped_uid = real_stat('/').st_uid
+        def normalize(info):
+            if mapped_uid != 0 and info.st_uid == mapped_uid:
+                values = list(info)
+                values[4] = 0
+                return os.stat_result(values)
+            return info
+        fstat = patch.object(paths.os, 'fstat', side_effect=lambda fd: normalize(real_fstat(fd)))
+        stat_patch = patch.object(paths.os, 'stat', side_effect=lambda *a, **kw: normalize(real_stat(*a, **kw)))
+        fstat.start()
+        stat_patch.start()
+        self.addCleanup(fstat.stop)
+        self.addCleanup(stat_patch.stop)
+
+    def test_existing_path_without_links(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp) / '空白 日本語'
+            directory.mkdir(mode=0o700)
+            fd = paths.open_existing_directory(directory)
+            try:
+                self.assertEqual(os.fstat(fd).st_ino, directory.stat().st_ino)
+            finally:
+                os.close(fd)
+
+    def test_rejects_relative_parent_traversal_link_and_unsafe_permissions(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            directory = base / 'private'
+            directory.mkdir(mode=0o700)
+            link = base / 'link'
+            link.symlink_to(directory, target_is_directory=True)
+            for value in ('relative', f'{temp}/private/../private', str(link), str(base / 'missing')):
+                with self.subTest(path=value), self.assertRaises(paths.InstallationPathError):
+                    paths.open_existing_directory(value)
+            directory.chmod(0o777)
+            with self.assertRaises(paths.InstallationPathError):
+                paths.open_existing_directory(directory)
+
+    def test_create_child_requires_explicit_existing_and_preserves_failed_creation(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            parent = paths.open_existing_directory(temp)
+            self.addCleanup(os.close, parent)
+            child, created = paths.create_child_directory(parent, 'new')
+            os.close(child)
+            self.assertTrue(created)
+            with self.assertRaises(paths.InstallationPathError):
+                paths.create_child_directory(parent, 'new')
+            child, created = paths.create_child_directory(parent, 'new', allow_existing=True)
+            os.close(child)
+            self.assertFalse(created)
+            with patch.object(paths.os, 'fsync', side_effect=OSError('injected')):
+                with self.assertRaises(paths.InstallationPathError):
+                    paths.create_child_directory(parent, 'interrupted')
+            self.assertTrue((Path(temp) / 'interrupted').is_dir())
+            with self.assertRaises(paths.InstallationPathError):
+                paths.create_child_directory(parent, 'interrupted')
+            (Path(temp) / 'link').symlink_to(Path(temp) / 'new', target_is_directory=True)
+            with self.assertRaises(paths.InstallationPathError):
+                paths.create_child_directory(parent, 'link', allow_existing=True)
+
+    def test_prepare_shared_ancestors_preserves_other_application_data(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            fd = paths.prepare_shared_directories(temp, ['.local', 'share'])
+            os.close(fd)
+            other = Path(temp) / '.local/share/other-app'
+            other.write_text('keep')
+            fd = paths.prepare_shared_directories(temp, ['.local', 'share'])
+            os.close(fd)
+            self.assertEqual(other.read_text(), 'keep')
+
+    def test_shared_bootstrap_sync_failure_retains_and_can_reuse_ancestor(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            with patch.object(paths.os, 'fsync', side_effect=OSError('injected')):
+                with self.assertRaises(paths.InstallationPathError):
+                    paths.prepare_shared_directories(temp, ['.local', 'state'])
+            self.assertTrue((Path(temp) / '.local').is_dir())
+            fd = paths.prepare_shared_directories(temp, ['.local', 'state'])
+            os.close(fd)
+            self.assertTrue((Path(temp) / '.local/state').is_dir())
+
+    def test_shared_bootstrap_rejects_link_and_invalid_names_before_creation(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / 'link').symlink_to(temp, target_is_directory=True)
+            for names in (['link', 'child'], ['new', '..'], ['new', 'a/b']):
+                with self.subTest(names=names), self.assertRaises(paths.InstallationPathError):
+                    paths.prepare_shared_directories(temp, names)
+            self.assertFalse((Path(temp) / 'new').exists())
+            self.assertFalse((Path(temp) / 'child').exists())
+
+    def test_concurrent_shared_bootstrap(self):
+        import concurrent.futures
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            def prepare():
+                fd = paths.prepare_shared_directories(temp, ['.local', 'state'])
+                try:
+                    return os.fstat(fd).st_ino
+                finally:
+                    os.close(fd)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                first, second = list(pool.map(lambda _: prepare(), range(2)))
+            self.assertEqual(first, second)
+
+    def test_shared_bootstrap_each_sync_failure_can_be_retried(self):
+        import tempfile
+        real_fsync = os.fsync
+        for point in range(1, 9):
+            with self.subTest(point=point), tempfile.TemporaryDirectory() as temp:
+                count = 0
+                def fail_at_point(fd):
+                    nonlocal count
+                    count += 1
+                    if count == point:
+                        raise OSError('injected sync failure')
+                    return real_fsync(fd)
+                with patch.object(paths.os, 'fsync', side_effect=fail_at_point):
+                    with self.assertRaises(paths.InstallationPathError):
+                        paths.prepare_shared_directories(temp, ['.local', 'state'])
+                fd = paths.prepare_shared_directories(temp, ['.local', 'state'])
+                os.close(fd)
+
+    def test_shared_bootstrap_process_exit_after_each_sync_can_be_retried(self):
+        import subprocess
+        import sys
+        import tempfile
+        script = '''
+import os, sys
+import installation_paths as paths
+real_fstat, real_stat, real_fsync = os.fstat, os.stat, os.fsync
+mapped_uid = real_stat('/').st_uid
+def normalize(info):
+    if mapped_uid != 0 and mapped_uid != os.getuid() and info.st_uid == mapped_uid:
+        values = list(info)
+        values[4] = 0
+        return os.stat_result(values)
+    return info
+os.fstat = lambda fd: normalize(real_fstat(fd))
+os.stat = lambda *a, **kw: normalize(real_stat(*a, **kw))
+count = 0
+def exit_after_sync(fd):
+    global count
+    real_fsync(fd)
+    count += 1
+    if count == int(sys.argv[2]):
+        os._exit(42)
+os.fsync = exit_after_sync
+paths.prepare_shared_directories(sys.argv[1], ['.local', 'state'])
+'''
+        for point in range(1, 9):
+            with self.subTest(point=point), tempfile.TemporaryDirectory() as temp:
+                result = subprocess.run([sys.executable, '-c', script, temp, str(point)],
+                                        check=False, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 42, result.stderr)
+                fd = paths.prepare_shared_directories(temp, ['.local', 'state'])
+                os.close(fd)
+
+    def test_shared_bootstrap_then_isolated_install_preserves_shared_parents(self):
+        import tempfile
+        import installation_foundation as foundation
+        import installation_registry as registry
+        from tests.experiments.bound_installation_probe import BoundInstallation
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp) / 'home'
+            home.mkdir(mode=0o700)
+            for names in (['.local', 'state'], ['.local', 'share']):
+                fd = paths.prepare_shared_directories(home, names)
+                os.close(fd)
+            other = home / '.local/share/other-app'
+            other.write_text('keep')
+            source = home / 'source'
+            source.mkdir()
+            (source / 'file').write_text('payload')
+            with patch.object(paths.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=str(home))):
+                lock = foundation.initialize()
+                os.close(lock)
+                with registry.initialize():
+                    pass
+                installation = BoundInstallation(source, home / '.local/share/dpane')
+                installation.install('1.0')
+                installation.uninstall()
+            self.assertEqual(other.read_text(), 'keep')
+            self.assertTrue((home / '.local/state').is_dir())
+            self.assertTrue((home / '.local/share').is_dir())
+
+
 if __name__ == '__main__':
     unittest.main()

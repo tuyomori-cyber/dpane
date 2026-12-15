@@ -1,0 +1,577 @@
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import installation_foundation as foundation
+import installation_paths
+import installation_registry as registry
+from tests.experiments.bound_installation_probe import BoundInstallation, BoundJournal, BoundJournalError
+from tests.experiments.isolated_installation import IsolatedInstallationError, IsolatedInstaller
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class RegistryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / 'home'
+        self.state = self.home / '.local/state'
+        self.state.mkdir(parents=True)
+        for path in (self.home, self.home / '.local', self.state):
+            path.chmod(0o700)
+        (self.home / 'data').mkdir(mode=0o700)
+        # Model real root ownership for the sandbox's overflow-mapped system
+        # ancestors while retaining real UID checks on temporary home entries.
+        real_fstat, real_stat = os.fstat, os.stat
+        mapped_uid = real_stat('/').st_uid
+        def normalize(info):
+            if mapped_uid != 0 and mapped_uid != os.getuid() and info.st_uid == mapped_uid:
+                values = list(info)
+                values[4] = 0
+                return os.stat_result(values)
+            return info
+        fstat = patch.object(installation_paths.os, 'fstat', side_effect=lambda fd: normalize(real_fstat(fd)))
+        stat_patch = patch.object(installation_paths.os, 'stat', side_effect=lambda *a, **kw: normalize(real_stat(*a, **kw)))
+        fstat.start()
+        stat_patch.start()
+        self.addCleanup(fstat.stop)
+        self.addCleanup(stat_patch.stop)
+        account = patch.object(installation_paths.pwd, 'getpwuid',
+                               return_value=SimpleNamespace(pw_dir=str(self.home)))
+        account.start()
+        self.addCleanup(account.stop)
+        fd = foundation.initialize()
+        os.close(fd)
+        self.area = self.state / registry.REGISTRY
+
+    def test_fixed_location_and_lifetime_lock_ignore_xdg(self):
+        with patch.dict(os.environ, {'HOME': '/unused', 'XDG_STATE_HOME': '/unused/state'}):
+            with registry.initialize() as handle:
+                handle.validate()
+                self.assertTrue((self.area / registry.RECORD).is_file())
+                with self.assertRaises(registry.RegistryError):
+                    registry.acquire()
+                with self.assertRaises(foundation.FoundationError):
+                    foundation.acquire()
+            with registry.acquire() as handle:
+                handle.validate()
+        fd = foundation.acquire()
+        os.close(fd)
+
+    def test_inspect_does_not_lock_create_or_modify_records(self):
+        self.assertEqual(registry.inspect(), {'status': 'absent'})
+        with registry.initialize() as handle:
+            handle.create('operation.pending', b'test')
+            record = self.area / 'operation.pending'
+            before = (record.read_bytes(), record.stat().st_mtime_ns, sorted(p.name for p in self.area.iterdir()))
+            snapshot = registry.inspect()
+            after = (record.read_bytes(), record.stat().st_mtime_ns, sorted(p.name for p in self.area.iterdir()))
+            self.assertEqual(before, after)
+            self.assertEqual(snapshot['status'], 'present-unverified')
+            self.assertIn('operation.pending', snapshot['entries'])
+            self.assertEqual(snapshot['issues'], [])
+            # The exclusive registry lock is still held; inspection took no lock.
+            with self.assertRaises(registry.RegistryError):
+                registry.acquire()
+
+    def test_inspect_reports_unexpected_and_bad_operation_entry(self):
+        with registry.initialize():
+            pass
+        (self.area / 'unknown').write_text('preserve')
+        (self.area / 'operation.pending').symlink_to(self.home / 'missing')
+        snapshot = registry.inspect()
+        self.assertIn('unexpected:unknown', snapshot['issues'])
+        self.assertIn('invalid:operation.pending', snapshot['issues'])
+        self.assertEqual((self.area / 'unknown').read_text(), 'preserve')
+
+    def test_shared_handles_coexist_and_cannot_write_or_allow_update(self):
+        with registry.initialize() as handle:
+            handle.create('operation.pending', b'test')
+        with registry.acquire(shared=True) as first, registry.acquire(shared=True) as second:
+            self.assertEqual(first.read('operation.pending')[0], b'test')
+            with self.assertRaises(registry.RegistryError):
+                first.create('operation.committed', b'forbidden')
+            with self.assertRaises(registry.RegistryError):
+                second.remove('operation.pending', second.read('operation.pending'))
+            with self.assertRaises(registry.RegistryError):
+                registry.acquire()
+        with registry.acquire() as handle:
+            handle.remove('operation.pending', handle.read('operation.pending'))
+
+    def test_existing_or_incomplete_area_is_never_adopted(self):
+        self.area.mkdir(mode=0o700)
+        with self.assertRaises(registry.RegistryError):
+            registry.initialize()
+        with self.assertRaises(registry.RegistryError):
+            registry.acquire()
+        self.assertEqual(list(self.area.iterdir()), [])
+
+    def test_link_permissions_extra_entry_and_replacement_are_rejected(self):
+        with registry.initialize():
+            pass
+        self.area.chmod(0o755)
+        with self.assertRaises(registry.RegistryError):
+            registry.acquire()
+        self.area.chmod(0o700)
+        extra = self.area / 'foreign'
+        extra.write_text('keep')
+        with self.assertRaises(registry.RegistryError):
+            registry.acquire()
+        self.assertEqual(extra.read_text(), 'keep')
+        extra.unlink()
+        self.area.rename(self.state / 'renamed')
+        self.area.symlink_to(self.state / 'renamed', target_is_directory=True)
+        with self.assertRaises(registry.RegistryError):
+            registry.acquire()
+
+    def test_corrupted_record_and_different_foundation_are_rejected(self):
+        with registry.initialize():
+            pass
+        record = self.area / registry.RECORD
+        original = record.read_bytes()
+        record.write_bytes(b'{broken')
+        with self.assertRaises(registry.RegistryError):
+            registry.acquire()
+        record.write_bytes(original)
+        anchor = self.state / foundation.ANCHOR
+        anchor.rename(self.state / 'old-anchor')
+        fd = foundation.initialize()
+        os.close(fd)
+        with self.assertRaises(registry.RegistryError):
+            registry.acquire()
+        self.assertEqual(record.read_bytes(), original)
+
+    def test_process_exit_before_record_preserves_unadopted_directory(self):
+        code = '''import os,sys
+from types import SimpleNamespace
+import installation_paths, installation_foundation, installation_registry
+installation_paths.pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir=sys.argv[1])
+installation_foundation._write_new = lambda *args: os._exit(81)
+installation_registry.initialize()
+'''
+        result = subprocess.run(['/usr/bin/python3', '-c', code, str(self.home)], cwd=ROOT, timeout=10)
+        self.assertEqual(result.returncode, 81)
+        with self.assertRaises(registry.RegistryError):
+            registry.acquire()
+        with self.assertRaises(registry.RegistryError):
+            registry.initialize()
+        self.assertTrue(self.area.is_dir())
+        self.assertEqual(list(self.area.iterdir()), [])
+
+    def test_held_handle_detects_replacement(self):
+        with registry.initialize() as handle:
+            self.area.rename(self.state / 'renamed')
+            self.area.mkdir(mode=0o700)
+            with self.assertRaises(registry.RegistryError):
+                handle.validate()
+
+    def test_record_access_uses_bound_area_and_refuses_existing_or_links(self):
+        with registry.initialize() as handle:
+            handle.create('operation.pending', b'pending')
+            data, identity = handle.read('operation.pending')
+            self.assertEqual(data, b'pending')
+            self.assertEqual(identity[1], (self.area / 'operation.pending').stat().st_ino)
+            with self.assertRaises(registry.RegistryError):
+                handle.create('operation.pending', b'overwrite')
+            with self.assertRaises(registry.RegistryError):
+                handle.create('../foreign', b'no')
+            self.assertEqual(handle.read('operation.pending')[0], b'pending')
+        with registry.acquire() as handle:
+            self.assertEqual(handle.read('operation.pending')[0], b'pending')
+        (self.area / 'operation.pending').unlink()
+        (self.area / 'operation.pending').symlink_to(self.home / 'foreign')
+        with self.assertRaises(registry.RegistryError):
+            registry.acquire()
+
+    def test_record_sync_failure_leaves_entry_and_releases_lock(self):
+        with registry.initialize() as handle:
+            real_fsync = os.fsync
+            def fail_record(fd):
+                if os.readlink(f'/proc/self/fd/{fd}').endswith('/operation.pending'):
+                    raise OSError('injected failure')
+                return real_fsync(fd)
+            with patch('installation_registry.os.fsync', side_effect=fail_record):
+                with self.assertRaises(registry.RegistryError):
+                    handle.create('operation.pending', b'pending')
+        with registry.acquire() as handle:
+            self.assertEqual(handle.read('operation.pending')[0], b'pending')
+            with self.assertRaises(registry.RegistryError):
+                handle.create('operation.pending', b'new')
+
+    def test_initialization_each_sync_failure_is_not_silently_adopted(self):
+        real_fsync = os.fsync
+        calls = []
+        def count(fd):
+            calls.append(1)
+            return real_fsync(fd)
+        with patch('installation_registry.os.fsync', side_effect=count):
+            with registry.initialize():
+                pass
+        total = len(calls)
+        self.assertGreaterEqual(total, 5)
+        for failure in range(1, total + 1):
+            with self.subTest(sync=failure), tempfile.TemporaryDirectory() as temp:
+                home = Path(temp) / 'home'
+                state = home / '.local/state'
+                state.mkdir(parents=True)
+                for path in (home, home / '.local', state):
+                    path.chmod(0o700)
+                with patch.object(installation_paths.pwd, 'getpwuid',
+                                  return_value=SimpleNamespace(pw_dir=str(home))):
+                    fd = foundation.initialize()
+                    os.close(fd)
+                    calls = []
+                    def fail(fd):
+                        calls.append(1)
+                        if len(calls) == failure:
+                            raise OSError('injected fsync failure')
+                        return real_fsync(fd)
+                    with patch('installation_registry.os.fsync', side_effect=fail):
+                        with self.assertRaises(registry.RegistryError):
+                            registry.initialize()
+                    area = state / registry.REGISTRY
+                    if not area.exists():
+                        with registry.initialize() as handle:
+                            handle.validate()
+                    elif not (area / registry.RECORD).exists():
+                        with self.assertRaises(registry.RegistryError):
+                            registry.acquire()
+                        self.assertEqual(list(area.iterdir()), [])
+                    else:
+                        with registry.acquire() as handle:
+                            handle.validate()
+
+    def test_commit_requires_exact_prior_records_and_never_overwrites_unknown(self):
+        with registry.initialize() as handle:
+            handle.create('operation.pending', b'first')
+            pending = handle.read('operation.pending')
+            handle.commit(pending)
+            old = handle.read('operation.committed')
+            handle.create('operation.pending', b'second')
+            next_pending = handle.read('operation.pending')
+            with self.assertRaises(registry.RegistryError):
+                handle.commit(next_pending)
+            with self.assertRaises(registry.RegistryError):
+                handle.commit((b'wrong', next_pending[1]), old)
+            self.assertEqual(handle.read('operation.committed'), old)
+            handle.commit(next_pending, old)
+            self.assertEqual(handle.read('operation.committed')[0], b'second')
+
+    def test_interruption_between_link_and_unlink_is_preserved_and_rejected(self):
+        code = '''import os,sys
+from types import SimpleNamespace
+import installation_paths, installation_registry as r
+installation_paths.pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir=sys.argv[1])
+with r.acquire() as h:
+    pending = h.read("operation.pending")
+    original = os.link
+    def stop(*args, **kwargs):
+        original(*args, **kwargs)
+        os._exit(82)
+    r.os.link = stop
+    h.commit(pending)
+'''
+        with registry.initialize() as handle:
+            handle.create('operation.pending', b'pending')
+        result = subprocess.run(['/usr/bin/python3', '-c', code, str(self.home)], cwd=ROOT, timeout=10)
+        self.assertEqual(result.returncode, 82)
+        self.assertEqual((self.area / 'operation.pending').read_bytes(), b'pending')
+        self.assertEqual((self.area / 'operation.committed').read_bytes(), b'pending')
+        with self.assertRaises(registry.RegistryError):
+            registry.acquire()
+        with self.assertRaises(registry.RegistryError):
+            registry.recover_first_commit(b'wrong')
+        registry.recover_first_commit(b'pending')
+        with registry.acquire() as handle:
+            self.assertEqual(handle.read('operation.committed')[0], b'pending')
+
+    def test_bound_install_update_cleanup_and_uninstall(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir()
+        (source / 'file').write_text('version 1')
+        destination = self.home / 'data/dpane'
+        installation = BoundInstallation(source, destination)
+        installation.install('1.0')
+        (source / 'file').write_text('version 2')
+        installation.install('1.1')
+        with registry.acquire() as handle:
+            journal = BoundJournal(handle, destination)
+            IsolatedInstaller(source, destination).validate_for_launch(journal)
+        installation.prune('1.0')
+        self.assertFalse((destination / 'versions/1.0').exists())
+        installation.uninstall()
+        self.assertFalse(destination.exists())
+        with registry.acquire() as handle:
+            self.assertIn(b'"uninstall"', handle.read('operation.committed')[0])
+
+    def test_bound_interrupted_update_requires_recovery(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir()
+        (source / 'file').write_text('payload')
+        destination = self.home / 'data/dpane'
+        installation = BoundInstallation(source, destination)
+        installation.install('1.0')
+        with self.assertRaises(IsolatedInstallationError):
+            installation.install('1.1', interrupt_after_stage=True)
+        with self.assertRaises(BoundJournalError):
+            installation.install('1.2')
+        installation.resume_update()
+        self.assertEqual((destination / 'current').resolve(), destination / 'versions/1.1')
+        with registry.acquire() as handle:
+            self.assertNotIn('operation.pending', handle.names())
+
+    def test_bound_operation_refuses_competing_lock(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir()
+        (source / 'file').write_text('payload')
+        destination = self.home / 'data/dpane'
+        installation = BoundInstallation(source, destination)
+        with registry.acquire():
+            with self.assertRaises(registry.RegistryError):
+                installation.install('1.0')
+        self.assertFalse(destination.exists())
+
+    def test_bound_install_refuses_symlinked_parent(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir()
+        (source / 'file').write_text('payload')
+        data = self.home / 'data'
+        data.rename(self.home / 'actual-data')
+        data.symlink_to(self.home / 'actual-data', target_is_directory=True)
+        with self.assertRaises(installation_paths.InstallationPathError):
+            BoundInstallation(source, data / 'dpane').install('1.0')
+        self.assertFalse((self.home / 'actual-data/dpane').exists())
+        with registry.acquire() as handle:
+            self.assertNotIn('operation.pending', handle.names())
+
+    def test_bound_install_refuses_missing_or_writable_parent_without_writes(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir()
+        (source / 'file').write_text('payload')
+        with self.assertRaises(installation_paths.InstallationPathError):
+            BoundInstallation(source, self.home / 'missing/dpane').install('1.0')
+        self.assertFalse((self.home / 'missing').exists())
+        data = self.home / 'data'
+        data.chmod(0o777)
+        with self.assertRaises(installation_paths.InstallationPathError):
+            BoundInstallation(source, data / 'dpane').install('1.0')
+        self.assertFalse((data / 'dpane').exists())
+        with registry.acquire() as handle:
+            self.assertNotIn('operation.pending', handle.names())
+
+    def test_bound_install_refuses_parent_replacement_before_operation(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir()
+        (source / 'file').write_text('payload')
+        data = self.home / 'data'
+        original = installation_paths.open_existing_directory
+        calls = []
+        def replace(path):
+            fd = original(path)
+            calls.append(1)
+            if len(calls) == 1:
+                data.rename(self.home / 'old-data')
+                data.mkdir(mode=0o700)
+            return fd
+        with patch.object(installation_paths, 'open_existing_directory', side_effect=replace):
+            with self.assertRaises(installation_paths.InstallationPathError):
+                BoundInstallation(source, data / 'dpane').install('1.0')
+        self.assertFalse((data / 'dpane').exists())
+        self.assertFalse((self.home / 'old-data/dpane').exists())
+        with registry.acquire() as handle:
+            self.assertNotIn('operation.pending', handle.names())
+
+    def test_parent_replacement_before_commit_leaves_pending_and_new_parent_untouched(self):
+        from tests.experiments import isolated_installation
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir()
+        (source / 'file').write_text('payload')
+        data = self.home / 'data'
+        original = isolated_installation._sync_tree
+        def replace_after_sync(path):
+            original(path)
+            data.rename(self.home / 'old-data')
+            data.mkdir(mode=0o700)
+        with patch.object(isolated_installation, '_sync_tree', side_effect=replace_after_sync):
+            with self.assertRaises(installation_paths.InstallationPathError):
+                BoundInstallation(source, data / 'dpane').install('1.0')
+        self.assertFalse((data / 'dpane').exists())
+        self.assertTrue((self.home / 'old-data/dpane').exists())
+        with registry.acquire() as handle:
+            self.assertIn('operation.pending', handle.names())
+
+    def test_bound_first_install_resumes_intact_stage_and_rejects_changes(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir()
+        (source / 'file').write_text('payload')
+        destination = self.home / 'data/dpane'
+        installation = BoundInstallation(source, destination)
+        with self.assertRaises(IsolatedInstallationError):
+            installation.install('1.0', interrupt_after_stage=True)
+        stage_file = destination / 'versions/1.0.staging/file'
+        stage_file.write_text('changed')
+        with self.assertRaises(IsolatedInstallationError):
+            installation.resume_first_install()
+        self.assertEqual(stage_file.read_text(), 'changed')
+        stage_file.write_text('payload')
+        installation.resume_first_install()
+        self.assertEqual((destination / 'current').resolve(), destination / 'versions/1.0')
+        with registry.acquire() as handle:
+            IsolatedInstaller(source, destination).validate_for_launch(BoundJournal(handle, destination))
+
+    def test_partial_stage_is_preserved_and_not_adopted(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir()
+        (source / 'file').write_text('payload')
+        destination = self.home / 'data/dpane'
+        installation = BoundInstallation(source, destination)
+        def partial_copy(src, dst, **kwargs):
+            Path(dst).mkdir(mode=0o700)
+            (Path(dst) / 'file').write_text('partial')
+            raise OSError('injected partial copy')
+        with patch('tests.experiments.isolated_installation.shutil.copytree', side_effect=partial_copy):
+            with self.assertRaises(OSError):
+                installation.install('1.0')
+        partial = destination / 'versions/1.0.staging/file'
+        with self.assertRaises(IsolatedInstallationError):
+            installation.resume_first_install()
+        self.assertEqual(partial.read_text(), 'partial')
+        with registry.acquire() as handle:
+            self.assertIn('operation.pending', handle.names())
+
+    def test_bound_first_install_restarts_after_promotion_and_switch(self):
+        code = '''import os,sys
+from pathlib import Path
+from types import SimpleNamespace
+import installation_paths
+from tests.experiments import isolated_installation as install
+from tests.experiments.bound_installation_probe import BoundInstallation
+installation_paths.pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir=sys.argv[1])
+real_stat, real_fstat = os.stat, os.fstat
+mapped = real_stat('/').st_uid
+def normalized(info):
+    if mapped != 0 and mapped != os.getuid() and info.st_uid == mapped:
+        values = list(info); values[4] = 0; return os.stat_result(values)
+    return info
+os.stat = lambda *args, **kwargs: normalized(real_stat(*args, **kwargs))
+os.fstat = lambda fd: normalized(real_fstat(fd))
+original = os.replace
+def stop(src, dst, *args, **kwargs):
+    original(src, dst, *args, **kwargs)
+    if Path(dst).name == sys.argv[4]: os._exit(83)
+install.os.replace = stop
+BoundInstallation(Path(sys.argv[2]), Path(sys.argv[3])).install('1.0')
+'''
+        for boundary in ('1.0', 'current'):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as temp:
+                home = Path(temp) / 'home'
+                state = home / '.local/state'
+                state.mkdir(parents=True)
+                for path in (home, home / '.local', state):
+                    path.chmod(0o700)
+                source = home / 'source'
+                source.mkdir()
+                (home / 'data').mkdir(mode=0o700)
+                (source / 'file').write_text('payload')
+                destination = home / 'data/dpane'
+                with patch.object(installation_paths.pwd, 'getpwuid',
+                                  return_value=SimpleNamespace(pw_dir=str(home))):
+                    fd = foundation.initialize()
+                    os.close(fd)
+                    with registry.initialize():
+                        pass
+                    result = subprocess.run(['/usr/bin/python3', '-c', code, str(home), str(source),
+                                             str(destination), boundary], cwd=ROOT, timeout=10)
+                    self.assertEqual(result.returncode, 83)
+                    installation = BoundInstallation(source, destination)
+                    installation.resume_first_install()
+                    self.assertEqual((destination / 'current').resolve(), destination / 'versions/1.0')
+
+    def test_bound_partial_uninstall_recovers_only_known_remaining_files(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir()
+        (source / 'file').write_text('payload')
+        destination = self.home / 'data/dpane'
+        config = self.home / 'settings'
+        config.write_text('keep')
+        installation = BoundInstallation(source, destination)
+        installation.install('1.0')
+        def partial(path, allowed):
+            (Path(path) / 'versions/1.0/file').unlink()
+            raise OSError('injected partial deletion')
+        with patch('tests.experiments.isolated_installation._remove_tree_synced', side_effect=partial):
+            with self.assertRaises(OSError):
+                installation.uninstall()
+        foreign = destination / 'versions/1.0/foreign'
+        foreign.write_text('preserve')
+        with self.assertRaises(IsolatedInstallationError):
+            installation.resume_uninstall()
+        self.assertEqual(foreign.read_text(), 'preserve')
+        foreign.unlink()
+        installation.resume_uninstall()
+        self.assertFalse(destination.exists())
+        self.assertEqual(config.read_text(), 'keep')
+
+    def test_uninstall_directory_sync_failure_retains_journal_for_recovery(self):
+        with registry.initialize():
+            pass
+        source = self.home / 'source'
+        source.mkdir()
+        (source / 'file').write_text('payload')
+        destination = self.home / 'data/dpane'
+        installation = BoundInstallation(source, destination)
+        installation.install('1.0')
+        original = os.fsync
+        def fail_removal(fd):
+            target = os.readlink(f'/proc/self/fd/{fd}')
+            if target.endswith('/versions/1.0') and not (destination / 'versions/1.0/file').exists():
+                raise OSError('injected deletion directory sync failure')
+            return original(fd)
+        with patch('tests.experiments.isolated_installation.os.fsync', side_effect=fail_removal):
+            with self.assertRaises(OSError):
+                installation.uninstall()
+        with registry.acquire() as handle:
+            self.assertIn('operation.pending', handle.names())
+        installation.resume_uninstall()
+        self.assertFalse(destination.exists())
+
+    def test_delete_helper_preserves_unknown_entry(self):
+        from tests.experiments.isolated_installation import _remove_tree_synced
+        root = self.home / 'test-tree'
+        root.mkdir()
+        (root / 'known').write_text('known')
+        (root / 'unknown').write_text('preserve')
+        with self.assertRaises(IsolatedInstallationError):
+            _remove_tree_synced(root, {'known'})
+        self.assertEqual((root / 'known').read_text(), 'known')
+        self.assertEqual((root / 'unknown').read_text(), 'preserve')
+
+
+if __name__ == '__main__':
+    unittest.main()
