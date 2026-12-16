@@ -145,6 +145,49 @@ class FormalInstallationTests(unittest.TestCase):
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual(handle.names(), {'operation.committed'})
 
+    def test_partially_deleted_prune_is_preserved_on_resume(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        (self.payload / 'extra').write_text('retained file')
+        (self.payload / 'extra').chmod(0o600)
+        installer.install('1.0')
+        installer.update('1.1')
+        old = self.home / '.local/lib/dpane/runtime/versions/1.0'
+        def interrupt(*args):
+            (old / 'extra').unlink()
+            raise OSError('interrupted after deletion')
+        with patch.object(installer, '_remove_version', side_effect=interrupt):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.prune('1.0')
+        before = sorted(p.name for p in old.iterdir())
+        with self.assertRaises(installation_install.InstallationError):
+            installer.resume_unstarted_prune()
+        self.assertEqual(sorted(p.name for p in old.iterdir()), before)
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed', 'operation.pending'})
+
+    @unittest.expectedFailure
+    def test_prune_preserves_unknown_file_inserted_after_inventory(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        installer.update('1.1')
+        old = self.home / '.local/lib/dpane/runtime/versions/1.0'
+        import installation_launch
+        original_manifest = installation_launch._manifest
+        original_remove = installer._remove_version
+        def intercept(*args):
+            def inject(fd):
+                result = original_manifest(fd)
+                (old / 'foreign').write_text('unowned')
+                return result
+            with patch.object(installation_launch, '_manifest', side_effect=inject):
+                return original_remove(*args)
+        with patch.object(installer, '_remove_version', side_effect=intercept):
+            try:
+                installer.prune('1.0')
+            except installation_install.InstallationError:
+                pass
+        self.assertEqual((old / 'foreign').read_text(), 'unowned')
+
     def test_formal_entry_refuses_pending_before_starting_runtime(self):
         builder_path = Path(__file__).parents[1] / 'packaging/release/build_payload.py'
         spec = importlib.util.spec_from_file_location('formal_entry_builder', builder_path)
