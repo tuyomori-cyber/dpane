@@ -44,8 +44,8 @@ def main():
     from installation_entry import EntryError
     from installation_launch import LaunchError
     try:
-        home = paths.management_directory().parents[2]
-        recover_joint_first_commit(home / '.local/lib/dpane', home / '.local/bin')
+        layout = paths.release_layout()
+        recover_joint_first_commit(layout.parent, layout.forwarder_dir)
     except (JointInstallError, EntryError, LaunchError, paths.InstallationPathError,
             registry.RegistryError, foundation.FoundationError, OSError) as error:
         print(f'Dpane: 初回確定を復旧できません: {error}', file=sys.stderr)

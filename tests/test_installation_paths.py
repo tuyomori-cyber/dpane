@@ -50,10 +50,23 @@ class InstallationPathsTests(unittest.TestCase):
         with patch.object(paths.pwd, 'getpwuid', side_effect=KeyError):
             with self.assertRaises(paths.InstallationPathError):
                 paths.management_directory()
-        for home in ('', 'relative', '/tmp/\0bad'):
+        for home in ('', 'relative', '/tmp/\0bad', '/tmp/../other'):
             with self.subTest(home=home), patch.object(paths.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=home)):
                 with self.assertRaises(paths.InstallationPathError):
                     paths.management_directory()
+
+    def test_release_layout_uses_account_home_and_does_not_create_paths(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary) / 'account home'
+            with patch.object(paths.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=str(home))), \
+                 patch.dict(os.environ, {'HOME': '/different', 'XDG_STATE_HOME': '/other'}):
+                layout = paths.release_layout()
+            self.assertEqual(layout.home, home)
+            self.assertEqual(layout.parent, home / '.local/lib/dpane')
+            self.assertEqual(layout.forwarder_dir, home / '.local/bin')
+            self.assertEqual(layout.management, home / '.local/state/dpane-installation')
+            self.assertFalse(home.exists())
 
     def test_initial_config_uses_absolute_xdg_or_account_home_once(self):
         with patch.object(paths.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir='/home/account')), \
@@ -193,6 +206,39 @@ class SecureDirectoryTests(unittest.TestCase):
             fd = paths.prepare_shared_directories(temp, ['.local', 'share'])
             os.close(fd)
             self.assertEqual(other.read_text(), 'keep')
+
+    def test_release_parents_are_pinned_and_foreign_contents_are_preserved(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            with patch.object(paths.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=temp)):
+                parent, bin_dir = paths.prepare_release_parents()
+                try:
+                    layout = paths.release_layout()
+                    self.assertEqual(os.fstat(parent).st_ino, layout.parent.stat().st_ino)
+                    self.assertEqual(os.fstat(bin_dir).st_ino, layout.forwarder_dir.stat().st_ino)
+                    (layout.parent / 'foreign').write_text('keep')
+                finally:
+                    os.close(parent)
+                    os.close(bin_dir)
+                parent, bin_dir = paths.prepare_release_parents()
+                os.close(parent)
+                os.close(bin_dir)
+                self.assertEqual((layout.parent / 'foreign').read_text(), 'keep')
+
+    def test_release_parent_rejects_existing_link_without_changing_target(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            (home / '.local/lib').mkdir(parents=True, mode=0o700)
+            target = home / 'foreign'
+            target.mkdir()
+            (target / 'keep').write_text('keep')
+            (home / '.local/lib/dpane').symlink_to(target, target_is_directory=True)
+            with patch.object(paths.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=temp)):
+                with self.assertRaises(paths.InstallationPathError):
+                    paths.prepare_release_parents()
+            self.assertEqual((target / 'keep').read_text(), 'keep')
 
     def test_shared_bootstrap_sync_failure_retains_and_can_reuse_ancestor(self):
         import tempfile

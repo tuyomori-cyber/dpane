@@ -3,10 +3,33 @@ import os
 from pathlib import Path
 import pwd
 import stat
+from typing import NamedTuple
 
 
 class InstallationPathError(Exception):
     pass
+
+
+class ReleaseLayout(NamedTuple):
+    """Fixed account-relative paths; deriving them does not create anything."""
+    home: Path
+    parent: Path
+    forwarder_dir: Path
+    management: Path
+
+
+def release_layout():
+    """Resolve the candidate release layout from the account database only."""
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError as error:
+        raise InstallationPathError('ユーザーのホームを取得できません') from error
+    if (not isinstance(home, str) or not home or not os.path.isabs(home) or '\0' in home
+            or any(part == '..' for part in home.split('/'))):
+        raise InstallationPathError('ユーザーのホームが不正です')
+    home = Path(home)
+    return ReleaseLayout(home, home / '.local/lib/dpane', home / '.local/bin',
+                         home / '.local/state/dpane-installation')
 
 
 def open_existing_directory(path):
@@ -160,15 +183,32 @@ def prepare_shared_directories(base, names):
             os.close(fd)
 
 
+def prepare_release_parents():
+    """Prepare non-owned release parent directories and return pinned FDs.
+
+    Neither the returned directories nor their unrelated contents may be
+    removed on the basis of this preparation. Managed entry and runtime names
+    must still be created exclusively under the installation registry lock.
+    """
+    layout = release_layout()
+    parent_fd = forwarder_fd = None
+    try:
+        parent_fd = prepare_shared_directories(layout.home, ('.local', 'lib', 'dpane'))
+        forwarder_fd = prepare_shared_directories(layout.home, ('.local', 'bin'))
+        verify_directory_path(layout.parent, parent_fd)
+        verify_directory_path(layout.forwarder_dir, forwarder_fd)
+        result = parent_fd, forwarder_fd
+        parent_fd = forwarder_fd = None
+        return result
+    finally:
+        for fd in (parent_fd, forwarder_fd):
+            if fd is not None:
+                os.close(fd)
+
+
 def management_directory():
     """Use the account database home, independently of HOME and XDG settings."""
-    try:
-        home = pwd.getpwuid(os.getuid()).pw_dir
-    except KeyError as error:
-        raise InstallationPathError('ユーザーのホームを取得できません') from error
-    if not isinstance(home, str) or not home or not Path(home).is_absolute() or '\0' in home:
-        raise InstallationPathError('ユーザーのホームが不正です')
-    return Path(home) / '.local' / 'state' / 'dpane-installation'
+    return release_layout().management
 
 
 def initial_config_directory():

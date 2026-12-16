@@ -27,12 +27,17 @@ def main():
         home = base / 'home'
         state = home / '.local/state'
         state.mkdir(parents=True)
-        parent = home / 'data'
-        parent.mkdir(mode=0o700)
+        parent = home / '.local/lib/dpane'
         bin_dir = home / '.local/bin'
-        bin_dir.mkdir(mode=0o700)
         for directory in (home, home / '.local', state):
             directory.chmod(0o700)
+        with patch.object(installation_paths.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=str(home))):
+            parent_fd, bin_fd = installation_paths.prepare_release_parents()
+            os.close(parent_fd)
+            os.close(bin_fd)
+        foreign = (parent / 'other-data', bin_dir / 'other-command')
+        for path in foreign:
+            path.write_text('preserve', encoding='utf-8')
         source = base / 'payload'
         fixed_config = base / 'fixed-config/dpane'
         build_payload(source, config_directory=fixed_config)
@@ -104,7 +109,8 @@ def main():
                 installation.prune('1.0')
                 installation.uninstall()
                 if (settings.read_text() != '{"preserve":true}' or installation.runtime.exists()
-                        or installation.entry.exists() or installation.forwarder.exists()):
+                        or installation.entry.exists() or installation.forwarder.exists()
+                        or any(path.read_text(encoding='utf-8') != 'preserve' for path in foreign)):
                     raise RuntimeError('削除後の設定または配置が不正です')
                 print('PASS: CLI/GUI lock handoff, update exclusion, update, prune and uninstall; settings preserved')
             finally:
