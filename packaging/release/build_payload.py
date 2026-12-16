@@ -31,10 +31,11 @@ RUNTIME_FILES = (
 
 ENTRY_SUPPORT = ('installation_paths.py', 'installation_foundation.py',
                  'installation_registry.py', 'installation_launch.py',
-                 'installation_contract.py', 'installation_entry.py', 'installation_joint.py')
+                 'installation_contract.py', 'installation_entry.py', 'installation_joint.py',
+                 'installation_operation.py')
 ADMIN_SUPPORT = ('installation_paths.py', 'installation_foundation.py', 'installation_registry.py',
                  'installation_launch.py', 'installation_contract.py', 'installation_entry.py',
-                 'installation_joint.py')
+                 'installation_joint.py', 'installation_operation.py', 'installation_install.py')
 
 
 def build_admin_candidate(destination, *, source_root=ROOT):
@@ -72,7 +73,8 @@ def build_admin_candidate(destination, *, source_root=ROOT):
             os.chmod(destination / name, 0o700 if name == 'dpane-admin' else 0o600)
 
 
-def build_entry_candidate(destination, install_destination, *, source_root=ROOT, joint=False, forwarder_dir=None):
+def build_entry_candidate(destination, install_destination, *, source_root=ROOT, joint=False,
+                          forwarder_dir=None, formal=False):
     """Build an uninstalled fixed-entry candidate in a new directory.
 
     This does not establish ownership or make the bundle safe to install.
@@ -100,7 +102,9 @@ def build_entry_candidate(destination, install_destination, *, source_root=ROOT,
         stack.callback(os.close, root)
         files = []
         for source_name, output_name in [
-            ('packaging/release/joint_entry.py' if joint else 'packaging/release/fixed_entry.py', 'dpane-entry'),
+            ('packaging/release/joint_entry.py' if joint else
+             ('packaging/release/formal_entry.py' if formal else 'packaging/release/fixed_entry.py'),
+             'dpane-entry'),
             *((name, name) for name in ENTRY_SUPPORT),
         ]:
             parent = os.dup(root)
@@ -124,7 +128,7 @@ def build_entry_candidate(destination, install_destination, *, source_root=ROOT,
             with os.fdopen(os.dup(fd), 'rb') as source:
                 content = source.read()
             if name == 'dpane-entry':
-                values = ((b'PARENT = None', 'PARENT', install_destination),
+                values = () if formal else ((b'PARENT = None', 'PARENT', install_destination),
                           (b'FORWARDER_DIR = None', 'FORWARDER_DIR', forwarder_dir)) if joint else (
                               (b'DESTINATION = None', 'DESTINATION', install_destination),)
                 for marker, variable, value in values:
@@ -143,7 +147,7 @@ def build_archive_candidate(output, *, source_root=ROOT):
     with tempfile.TemporaryDirectory(prefix='dpane-archive-') as temporary:
         root = Path(temporary)
         build_payload(root / 'runtime', source_root=source_root)
-        build_entry_candidate(root / 'entry', None, source_root=source_root, joint=True)
+        build_entry_candidate(root / 'entry', None, source_root=source_root, formal=True)
         build_admin_candidate(root / 'admin', source_root=source_root)
         # Exclusive creation preserves an existing archive. A failed build may
         # leave a partial new archive for inspection, never silently replace it.

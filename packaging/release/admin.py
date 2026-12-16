@@ -35,10 +35,38 @@ def _snapshots(result):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('inspect', 'recover-first-commit'))
+    parser.add_argument('command', choices=('inspect', 'recover-first-commit', 'install', 'update',
+                                             'prune', 'cancel-unstarted-update',
+                                             'resume-published-update'))
+    parser.add_argument('--version', help='install、update、pruneで対象にする版')
     args = parser.parse_args()
     if args.command == 'inspect':
         print(json.dumps(inspect(), ensure_ascii=False, sort_keys=True))
+        return 0
+    if args.command in ('install', 'update', 'prune', 'cancel-unstarted-update',
+                        'resume-published-update'):
+        if args.command in ('install', 'update', 'prune') and not args.version:
+            parser.error('--version が必要です')
+        if args.command not in ('install', 'update', 'prune') and args.version:
+            parser.error('この操作に --version は指定できません')
+        from installation_install import FormalInstaller, InstallationError
+        archive_root = Path(__file__).resolve().parent.parent
+        installer = FormalInstaller(archive_root / 'runtime', archive_root / 'entry')
+        try:
+            if args.command == 'install':
+                installer.install(args.version)
+            elif args.command == 'update':
+                installer.update(args.version)
+            elif args.command == 'prune':
+                installer.prune(args.version)
+            elif args.command == 'cancel-unstarted-update':
+                installer.cancel_unstarted_update()
+            else:
+                installer.resume_published_update()
+        except InstallationError as error:
+            print(f'Dpane: 操作を停止しました: {error}', file=sys.stderr)
+            return 3
+        print('Dpane: 操作を完了しました。')
         return 0
     from installation_joint import JointInstallError, recover_joint_first_commit
     from installation_entry import EntryError

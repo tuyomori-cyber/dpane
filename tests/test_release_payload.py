@@ -17,7 +17,7 @@ SPEC.loader.exec_module(builder)
 
 
 class ReleasePayloadTests(unittest.TestCase):
-    def test_archive_candidate_contains_unconfigured_entry_and_independent_admin(self):
+    def test_archive_candidate_contains_formal_entry_and_independent_admin(self):
         with tempfile.TemporaryDirectory() as temp:
             target = Path(temp) / 'dpane.tar.gz'
             builder.build_archive_candidate(target)
@@ -29,10 +29,10 @@ class ReleasePayloadTests(unittest.TestCase):
                 self.assertIn('dpane-candidate/runtime/dpane', names)
                 self.assertIn('dpane-candidate/admin/dpane-admin', names)
                 self.assertIn('dpane-candidate/entry/installation_launch.py', names)
-                self.assertIn('dpane-candidate/entry/installation_joint.py', names)
+                self.assertIn('dpane-candidate/entry/installation_operation.py', names)
                 entry = archive.extractfile('dpane-candidate/entry/dpane-entry').read()
-            self.assertIn(b'PARENT = None', entry)
-            self.assertIn(b'FORWARDER_DIR = None', entry)
+            self.assertIn(b'release_layout', entry)
+            self.assertIn(b'operation.committed', entry)
             original = target.read_bytes()
             with self.assertRaises(FileExistsError):
                 builder.build_archive_candidate(target)

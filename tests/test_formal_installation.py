@@ -83,6 +83,40 @@ class FormalInstallationTests(unittest.TestCase):
         self.assertIn(b'"operation":"update"', record)
         self.assertIn(b'"1.0"', record)
 
+    def test_explicit_prune_removes_only_recorded_retained_version(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        (self.payload / 'dpane').write_text('#!/usr/bin/python3\n# v2\n')
+        installer.update('1.1')
+        installer.prune('1.0')
+        parent = self.home / '.local/lib/dpane'
+        self.assertFalse((parent / 'runtime/versions/1.0').exists())
+        self.assertEqual(os.readlink(parent / 'runtime/current'), 'versions/1.1')
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertIn(b'"operation":"prune"', handle.read('operation.committed')[0])
+
+    def test_unstarted_update_can_only_be_explicitly_cancelled(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        with patch.object(installation_install, '_copy_tree', side_effect=OSError('stop')):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.update('1.1')
+        installer.cancel_unstarted_update()
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed'})
+
+    def test_published_update_can_be_explicitly_committed_after_interruption(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        (self.payload / 'dpane').write_text('#!/usr/bin/python3\n# v2\n')
+        with patch.object(installation_registry.RegistryHandle, 'commit', side_effect=OSError('stop')):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.update('1.1')
+        self.assertEqual(os.readlink(self.home / '.local/lib/dpane/runtime/current'), 'versions/1.1')
+        installer.resume_published_update()
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed'})
+
 
 if __name__ == '__main__':
     unittest.main()

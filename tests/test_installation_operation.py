@@ -60,12 +60,14 @@ class OperationRecordTests(unittest.TestCase):
 
     def test_prune_and_uninstall_require_their_exact_owned_lists(self):
         value = record('prune')
-        value['retained'] = {'0.9': inventory('old')}
         value['prune'] = {'version': '0.9', 'files': inventory('old')}
         operation.validate(value, parent=PARENT, forwarder_dir=FORWARDER)
-        value['prune']['files'] = inventory('changed')
+        value['retained'] = {'0.9': inventory('old')}
         with self.assertRaises(operation.OperationRecordError):
             operation.validate(value, parent=PARENT, forwarder_dir=FORWARDER)
+        value['retained'] = {}
+        value['prune']['files'] = inventory('changed')
+        operation.validate(value, parent=PARENT, forwarder_dir=FORWARDER)
         value = record('uninstall')
         value['uninstall'] = {'versions': {'1.0': inventory()},
                               'entry_files': value['contract']['entry_files'],

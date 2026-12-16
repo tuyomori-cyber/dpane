@@ -116,9 +116,13 @@ def validate(value, *, parent, forwarder_dir):
     if operation == 'prune':
         detail = value['prune']
         if (not isinstance(detail, dict) or set(detail) != {'version', 'files'}
-                or detail['version'] not in value['retained']
-                or detail['files'] != value['retained'][detail['version']]):
+                or detail['version'] in value['retained']):
             raise OperationRecordError('旧版削除記録が不正です')
+        try:
+            installation_contract.validate(dict(value['contract'], version=detail['version']))
+        except installation_contract.ContractError as error:
+            raise OperationRecordError('旧版削除記録が不正です') from error
+        _inventory(detail['files'], '旧版削除一覧')
     elif value['prune'] is not None:
         raise OperationRecordError('この操作に旧版削除記録は指定できません')
     if operation == 'uninstall':

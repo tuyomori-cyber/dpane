@@ -171,6 +171,147 @@ class FormalInstaller:
                 installation_operation.OperationRecordError) as error:
             raise InstallationError(f'更新を停止しました: {error}') from error
 
+    def prune(self, version):
+        """Delete one recorded retained version; no unrecorded object is removed."""
+        layout = installation_paths.release_layout()
+        try:
+            with installation_registry.acquire() as handle:
+                parent_fd = installation_paths.open_existing_directory(layout.parent)
+                forwarder_fd = installation_paths.open_existing_directory(layout.forwarder_dir)
+                try:
+                    self._prune_locked(handle, layout, parent_fd, forwarder_fd, version)
+                finally:
+                    os.close(forwarder_fd)
+                    os.close(parent_fd)
+        except (OSError, ValueError, installation_registry.RegistryError,
+                installation_paths.InstallationPathError, installation_launch.LaunchError,
+                installation_entry.EntryError, installation_contract.ContractError,
+                installation_operation.OperationRecordError) as error:
+            raise InstallationError(f'旧版削除を停止しました: {error}') from error
+
+    def cancel_unstarted_update(self):
+        """Explicitly remove only a pending update which changed no runtime."""
+        layout = installation_paths.release_layout()
+        try:
+            with installation_registry.acquire() as handle:
+                committed, pending, old, value = self._pending_update(handle, layout)
+                runtime = layout.parent / 'runtime'
+                candidate = value['contract']['version']
+                if ((runtime / 'versions' / candidate).exists()
+                        or (runtime / 'versions' / (candidate + '.staging')).exists()
+                        or os.readlink(runtime / 'current') != 'versions/' + old['contract']['version']):
+                    raise InstallationError('実体変更済みの更新は取消できません')
+                handle.remove('operation.pending', pending)
+        except (OSError, ValueError, installation_registry.RegistryError,
+                installation_paths.InstallationPathError, installation_operation.OperationRecordError) as error:
+            raise InstallationError(f'更新取消を停止しました: {error}') from error
+
+    def resume_published_update(self):
+        """Explicitly commit a fully published update left before record commit."""
+        layout = installation_paths.release_layout()
+        try:
+            with installation_registry.acquire() as handle:
+                committed, pending, old, value = self._pending_update(handle, layout)
+                parent_fd = installation_paths.open_existing_directory(layout.parent)
+                forwarder_fd = installation_paths.open_existing_directory(layout.forwarder_dir)
+                try:
+                    installation_entry.validate_recorded_entry(layout.parent / 'entry', value['contract'])
+                    self._validate_forwarder(forwarder_fd, value['forwarder'])
+                    installation_launch.validate_install_candidate(
+                        layout.parent / 'runtime', value['contract']['version'], value['runtime_files'])
+                    installation_paths.verify_directory_path(layout.parent, parent_fd)
+                    if handle.read('operation.committed') != committed or handle.read('operation.pending') != pending:
+                        raise InstallationError('操作記録が変更されました')
+                    handle.commit(pending, committed)
+                finally:
+                    os.close(forwarder_fd)
+                    os.close(parent_fd)
+        except (OSError, ValueError, installation_registry.RegistryError,
+                installation_paths.InstallationPathError, installation_launch.LaunchError,
+                installation_entry.EntryError, installation_operation.OperationRecordError) as error:
+            raise InstallationError(f'更新再開を停止しました: {error}') from error
+
+    def _pending_update(self, handle, layout):
+        if handle.names() != {'operation.committed', 'operation.pending'}:
+            raise InstallationError('更新再開または取消の対象ではありません')
+        committed = handle.read('operation.committed')
+        pending = handle.read('operation.pending')
+        old = installation_operation.parse(committed[0], parent=layout.parent,
+                                           forwarder_dir=layout.forwarder_dir)
+        value = installation_operation.parse(pending[0], parent=layout.parent,
+                                             forwarder_dir=layout.forwarder_dir)
+        if (value['operation'] != 'update' or value['previous'] != {
+                'sha256': installation_operation.previous_digest(committed[0])}):
+            raise InstallationError('更新操作記録の前後関係が不正です')
+        return committed, pending, old, value
+
+    def _remove_version(self, versions_fd, version, files):
+        fd = os.open(version, _DIR_FLAGS, dir_fd=versions_fd)
+        try:
+            marker = installation_launch._marker(fd)
+            actual = installation_launch._manifest(fd)
+            actual.pop(installation_launch.MARKER, None)
+            if marker != {'schema': 1, 'version': version, 'files': files} or actual != files:
+                raise InstallationError('旧版の内容が記録と一致しません')
+            def remove(directory):
+                for name in os.listdir(directory):
+                    info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        child = os.open(name, _DIR_FLAGS, dir_fd=directory)
+                        try:
+                            remove(child)
+                        finally:
+                            os.close(child)
+                        os.rmdir(name, dir_fd=directory)
+                    elif stat.S_ISREG(info.st_mode):
+                        os.unlink(name, dir_fd=directory)
+                    else:
+                        raise InstallationError('旧版に不正な項目があります')
+                os.fsync(directory)
+            remove(fd)
+        finally:
+            os.close(fd)
+        os.rmdir(version, dir_fd=versions_fd)
+        os.fsync(versions_fd)
+
+    def _prune_locked(self, handle, layout, parent_fd, forwarder_fd, version):
+        if handle.names() != {'operation.committed'}:
+            raise InstallationError('未完了または不明な操作記録があります')
+        committed = handle.read('operation.committed')
+        old = installation_operation.parse(committed[0], parent=layout.parent,
+                                           forwarder_dir=layout.forwarder_dir)
+        if version not in old['retained'] or version == old['contract']['version']:
+            raise InstallationError('削除対象の保持版がありません')
+        installation_entry.validate_recorded_entry(layout.parent / 'entry', old['contract'])
+        installation_launch.validate_install_candidate(layout.parent / 'runtime', old['contract']['version'],
+                                                       old['runtime_files'])
+        self._validate_forwarder(forwarder_fd, old['forwarder'])
+        files = old['retained'][version]
+        retained = dict(old['retained'])
+        del retained[version]
+        value = dict(old, operation='prune', retained=retained,
+                     prune={'version': version, 'files': files}, uninstall=None,
+                     previous={'sha256': installation_operation.previous_digest(committed[0])})
+        installation_operation.validate(value, parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+        pending = (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode()
+        handle.create('operation.pending', pending)
+        runtime_fd = os.open('runtime', _DIR_FLAGS, dir_fd=parent_fd)
+        try:
+            versions_fd = os.open('versions', _DIR_FLAGS, dir_fd=runtime_fd)
+            try:
+                self._remove_version(versions_fd, version, files)
+            finally:
+                os.close(versions_fd)
+            os.fsync(runtime_fd)
+            os.fsync(parent_fd)
+        finally:
+            os.close(runtime_fd)
+        installation_launch.validate_install_candidate(layout.parent / 'runtime', old['contract']['version'],
+                                                       old['runtime_files'])
+        if handle.read('operation.committed') != committed or handle.read('operation.pending')[0] != pending:
+            raise InstallationError('操作記録が変更されました')
+        handle.commit(handle.read('operation.pending'), committed)
+
     def _validate_forwarder(self, parent_fd, record):
         info, digest, _ = installation_launch._file(parent_fd, 'dpane')
         actual = {'name': 'dpane', 'mode': stat.S_IMODE(info.st_mode), 'sha256': digest}
