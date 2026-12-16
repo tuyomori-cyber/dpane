@@ -47,6 +47,12 @@ def _inventory(value):
             raise ContractError('入口の種別が不正です')
 
 
+def validate_inventory(value):
+    """Validate a non-empty owned-file inventory without assigning a role."""
+    _inventory(value)
+    return value
+
+
 def validate(record):
     """Validate the complete contract without asserting its origin or ownership."""
     if not isinstance(record, dict) or set(record) != {
