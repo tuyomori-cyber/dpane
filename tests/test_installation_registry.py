@@ -1332,6 +1332,24 @@ with patch.object(os, 'fstat', side_effect=lambda fd: normalize(real_fstat(fd)))
         self.assertEqual(foreign.read_text(), 'preserve')
         self.assertTrue(joint.runtime.exists())
 
+    def test_joint_reinstall_does_not_adopt_uninstall_record_as_first_install(self):
+        joint = self._joint_first()
+        settings = self.home / 'settings'
+        settings.write_text('preserve')
+        joint.install('1.0')
+        joint.uninstall()
+        with registry.acquire(shared=True) as handle:
+            before = handle.read('operation.committed')
+        with self.assertRaises(JointInstallError):
+            joint.install('1.1')
+        with registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed'})
+            self.assertEqual(handle.read('operation.committed'), before)
+        self.assertFalse(joint.runtime.exists())
+        self.assertFalse(joint.entry.exists())
+        self.assertFalse(joint.forwarder.exists())
+        self.assertEqual(settings.read_text(), 'preserve')
+
     def test_joint_uninstall_resumes_partial_entry_and_refuses_unknown(self):
         joint = self._joint_first()
         (joint.entry_source / 'support.py').write_text('support')
