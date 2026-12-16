@@ -165,7 +165,6 @@ class FormalInstallationTests(unittest.TestCase):
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual(handle.names(), {'operation.committed', 'operation.pending'})
 
-    @unittest.expectedFailure
     def test_prune_preserves_unknown_file_inserted_after_inventory(self):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
@@ -187,6 +186,225 @@ class FormalInstallationTests(unittest.TestCase):
             except installation_install.InstallationError:
                 pass
         self.assertEqual((old / 'foreign').read_text(), 'unowned')
+
+    def test_prune_rejects_changes_after_preflight_and_keeps_pending(self):
+        import installation_launch
+        for change in ('contents', 'same_contents', 'symlink', 'unknown'):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temp:
+                # Give each subcase a fresh account and registry.
+                home = Path(temp) / 'home'
+                home.mkdir(mode=0o700)
+                with patch.object(installation_paths.pwd, 'getpwuid',
+                                  return_value=SimpleNamespace(pw_dir=str(home))):
+                    installer = installation_install.FormalInstaller(self.payload, self.entry)
+                    installer.install('1.0')
+                    installer.update('1.1')
+                    old = home / '.local/lib/dpane/runtime/versions/1.0'
+                    original = installation_launch._manifest
+                    remove = installer._remove_version
+                    def intercepted(*args):
+                        def manifest(fd):
+                            result = original(fd)
+                            target = old / 'dpane'
+                            if change == 'contents':
+                                target.write_text('changed')
+                            elif change == 'same_contents':
+                                data = target.read_bytes()
+                                replacement = old / 'replacement'
+                                replacement.write_bytes(data)
+                                replacement.chmod(0o700)
+                                os.replace(replacement, target)
+                            elif change == 'symlink':
+                                target.unlink()
+                                target.symlink_to('/nonexistent')
+                            else:
+                                (old / 'foreign').write_text('foreign')
+                            return result
+                        with patch.object(installation_launch, '_manifest', side_effect=manifest):
+                            return remove(*args)
+                    with patch.object(installer, '_remove_version', side_effect=intercepted):
+                        with self.assertRaises(installation_install.InstallationError):
+                            installer.prune('1.0')
+                    self.assertEqual(os.readlink(old.parent.parent / 'current'), 'versions/1.1')
+                    with installation_registry.acquire(shared=True) as handle:
+                        self.assertEqual(handle.names(), {'operation.committed', 'operation.pending'})
+                    if change == 'unknown':
+                        self.assertEqual((old / 'foreign').read_text(), 'foreign')
+                    else:
+                        self.assertTrue((old / 'dpane').exists() or (old / 'dpane').is_symlink())
+
+    def test_prune_preflight_unknown_and_record_mismatch_preserve_target(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        installer.update('1.1')
+        old = self.home / '.local/lib/dpane/runtime/versions/1.0'
+        (old / 'foreign').write_text('foreign')
+        with self.assertRaises(installation_install.InstallationError):
+            installer.prune('1.0')
+        self.assertEqual((old / 'foreign').read_text(), 'foreign')
+        (old / 'foreign').unlink()
+        (old / 'dpane').write_text('modified')
+        with self.assertRaises(installation_install.InstallationError):
+            installer.prune('1.0')
+        self.assertEqual((old / 'dpane').read_text(), 'modified')
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed'})
+
+    def test_prune_sync_failure_and_commit_failure_keep_pending(self):
+        for failure in ('sync', 'commit'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
+                home = Path(temp) / 'home'
+                home.mkdir(mode=0o700)
+                with patch.object(installation_paths.pwd, 'getpwuid',
+                                  return_value=SimpleNamespace(pw_dir=str(home))):
+                    installer = installation_install.FormalInstaller(self.payload, self.entry)
+                    installer.install('1.0')
+                    installer.update('1.1')
+                    if failure == 'sync':
+                        original = installer._remove_version
+                        def fail_sync(*args):
+                            with patch.object(installation_install.os, 'fsync', side_effect=OSError('sync')):
+                                return original(*args)
+                        context = patch.object(installer, '_remove_version', side_effect=fail_sync)
+                    else:
+                        context = patch.object(installation_registry.RegistryHandle, 'commit', side_effect=OSError('commit'))
+                    with context, self.assertRaises(installation_install.InstallationError):
+                        installer.prune('1.0')
+                    with installation_registry.acquire(shared=True) as handle:
+                        self.assertEqual(handle.names(), {'operation.committed', 'operation.pending'})
+                    self.assertEqual(os.readlink(home / '.local/lib/dpane/runtime/current'), 'versions/1.1')
+                    with self.assertRaises(installation_install.InstallationError):
+                        installer.resume_unstarted_prune()
+
+    def test_prune_rejects_lock_competition_and_corrupt_record(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        installer.update('1.1')
+        old = self.home / '.local/lib/dpane/runtime/versions/1.0'
+        with installation_registry.acquire(shared=True):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.prune('1.0')
+        registry = self.home / '.local/state/dpane-installation-records'
+        records = list(registry.rglob('operation.committed'))
+        self.assertEqual(len(records), 1)
+        records[0].write_bytes(b'{broken')
+        with self.assertRaises(installation_install.InstallationError):
+            installer.prune('1.0')
+        self.assertTrue((old / 'dpane').exists())
+
+    def test_prune_rejects_parent_replacement_after_inventory(self):
+        import installation_launch
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        installer.update('1.1')
+        versions = self.home / '.local/lib/dpane/runtime/versions'
+        original_manifest = installation_launch._manifest
+        remove = installer._remove_version
+        def intercepted(*args):
+            def inject(fd):
+                result = original_manifest(fd)
+                versions.rename(versions.with_name('versions.saved'))
+                versions.mkdir(mode=0o700)
+                return result
+            with patch.object(installation_launch, '_manifest', side_effect=inject):
+                return remove(*args)
+        with patch.object(installer, '_remove_version', side_effect=intercepted):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.prune('1.0')
+        self.assertTrue((versions.with_name('versions.saved') / '1.0/dpane').exists())
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed', 'operation.pending'})
+
+    def test_prune_final_check_to_unlink_race_is_not_prevented(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        installer.update('1.1')
+        old = self.home / '.local/lib/dpane/runtime/versions/1.0'
+        original_unlink = os.unlink
+        remove = installer._remove_version
+        replaced = []
+        def intercepted(*args):
+            def unlink(name, *a, **kw):
+                if name == 'dpane' and not replaced:
+                    target = old / 'dpane'
+                    original_unlink(target)
+                    target.write_text('replacement after final check')
+                    replaced.append(True)
+                return original_unlink(name, *a, **kw)
+            with patch.object(installation_install.os, 'unlink', side_effect=unlink):
+                return remove(*args)
+        with patch.object(installer, '_remove_version', side_effect=intercepted):
+            installer.prune('1.0')
+        self.assertEqual(replaced, [True])
+        self.assertFalse(old.exists())
+
+    def test_prune_final_commit_sync_failure_is_ambiguous(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        installer.update('1.1')
+        original_replace, original_fsync = os.replace, os.fsync
+        published = []
+        def replace(src, dst, *args, **kwargs):
+            result = original_replace(src, dst, *args, **kwargs)
+            if src == 'operation.pending' and dst == 'operation.committed':
+                published.append(True)
+            return result
+        def fsync(fd):
+            if published:
+                raise OSError('commit directory sync failed')
+            return original_fsync(fd)
+        with patch.object(os, 'replace', side_effect=replace), patch.object(os, 'fsync', side_effect=fsync):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.prune('1.0')
+        self.assertEqual(published, [True])
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed'})
+            self.assertIn(b'"operation":"prune"', handle.read('operation.committed')[0])
+
+    def test_nested_prune_and_unlink_failure(self):
+        nested = self.payload / 'sub'
+        nested.mkdir(mode=0o700)
+        (nested / 'child').write_text('owned')
+        (nested / 'child').chmod(0o600)
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        installer.update('1.1')
+        old = self.home / '.local/lib/dpane/runtime/versions/1.0'
+        original = os.unlink
+        remove = installer._remove_version
+        def intercepted(*args):
+            def unlink(name, *a, **kw):
+                if name == 'child':
+                    raise OSError('unlink failed')
+                return original(name, *a, **kw)
+            with patch.object(os, 'unlink', side_effect=unlink):
+                return remove(*args)
+        with patch.object(installer, '_remove_version', side_effect=intercepted):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.prune('1.0')
+        self.assertEqual((old / 'sub/child').read_text(), 'owned')
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed', 'operation.pending'})
+
+    def test_nested_prune_and_resume_unknown_are_safe(self):
+        sub = self.payload / 'sub'
+        sub.mkdir(mode=0o700)
+        (sub / 'child').write_text('owned')
+        (sub / 'child').chmod(0o600)
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        installer.update('1.1')
+        with patch.object(installer, '_remove_version', side_effect=OSError('before removal')):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.prune('1.0')
+        old = self.home / '.local/lib/dpane/runtime/versions/1.0'
+        (old / 'sub/foreign').write_text('unowned')
+        with self.assertRaises(installation_install.InstallationError):
+            installer.resume_unstarted_prune()
+        self.assertEqual((old / 'sub/foreign').read_text(), 'unowned')
+        (old / 'sub/foreign').unlink()
+        installer.resume_unstarted_prune()
+        self.assertFalse(old.exists())
 
     def test_formal_entry_refuses_pending_before_starting_runtime(self):
         builder_path = Path(__file__).parents[1] / 'packaging/release/build_payload.py'

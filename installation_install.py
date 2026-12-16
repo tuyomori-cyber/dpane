@@ -209,7 +209,12 @@ class FormalInstaller:
                     raise InstallationError('旧版削除記録の前後関係が不正です')
                 target = value['prune']['version']
                 files = value['prune']['files']
-                if old['retained'].get(target) != files:
+                retained = dict(old['retained'])
+                retained.pop(target, None)
+                expected = dict(old, operation='prune', retained=retained,
+                                prune={'version': target, 'files': files}, uninstall=None,
+                                previous={'sha256': installation_operation.previous_digest(committed[0])})
+                if old['retained'].get(target) != files or value != expected:
                     raise InstallationError('旧版削除対象が確定記録と一致しません')
                 parent_fd = installation_paths.open_existing_directory(layout.parent)
                 forwarder_fd = installation_paths.open_existing_directory(layout.forwarder_dir)
@@ -223,7 +228,8 @@ class FormalInstaller:
                     try:
                         versions_fd = os.open('versions', _DIR_FLAGS, dir_fd=runtime_fd)
                         try:
-                            self._remove_version(versions_fd, target, files)
+                            self._remove_version(versions_fd, target, files,
+                                                 lambda: self._check_prune_parents(layout, parent_fd, runtime_fd, versions_fd))
                         finally:
                             os.close(versions_fd)
                         os.fsync(runtime_fd)
@@ -233,6 +239,10 @@ class FormalInstaller:
                     installation_launch.validate_install_candidate(layout.parent / 'runtime',
                                                                    value['contract']['version'], value['runtime_files'])
                     self._validate_retained(layout, value)
+                    installation_entry.validate_recorded_entry(layout.parent / 'entry', value['contract'])
+                    self._validate_forwarder(forwarder_fd, value['forwarder'])
+                    installation_paths.verify_directory_path(layout.parent, parent_fd)
+                    installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
                     if handle.read('operation.committed') != committed or handle.read('operation.pending') != pending:
                         raise InstallationError('操作記録が変更されました')
                     handle.commit(pending, committed)
@@ -300,34 +310,98 @@ class FormalInstaller:
             raise InstallationError('更新操作記録の前後関係が不正です')
         return committed, pending, old, value
 
-    def _remove_version(self, versions_fd, version, files):
+    def _check_prune_parents(self, layout, parent_fd, runtime_fd, versions_fd):
+        installation_paths.verify_directory_path(layout.parent, parent_fd)
+        for parent, name, child in ((parent_fd, 'runtime', runtime_fd),
+                                    (runtime_fd, 'versions', versions_fd)):
+            if not _same(os.fstat(child), os.stat(name, dir_fd=parent, follow_symlinks=False)):
+                raise InstallationError('旧版削除の親が置換されました')
+
+    def _remove_version(self, versions_fd, version, files, check_parents=lambda: None):
         fd = os.open(version, _DIR_FLAGS, dir_fd=versions_fd)
         try:
+            root_info = os.fstat(fd)
+            identities = {}
+            def snapshot(directory, prefix=''):
+                for name in sorted(os.listdir(directory)):
+                    path = prefix + name
+                    info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        child = installation_launch._directory(directory, name)
+                        try:
+                            if not _same(info, os.fstat(child)):
+                                raise InstallationError('旧版の項目が置換されました')
+                            identities[path + '/'] = os.fstat(child)
+                            snapshot(child, path + '/')
+                        finally:
+                            os.close(child)
+                    elif stat.S_ISREG(info.st_mode):
+                        identities[path] = info
+                    else:
+                        raise InstallationError('旧版に不正な項目があります')
+            snapshot(fd)
             marker = installation_launch._marker(fd)
             actual = installation_launch._manifest(fd)
             actual.pop(installation_launch.MARKER, None)
-            if marker != {'schema': 1, 'version': version, 'files': files} or actual != files:
+            if (marker != {'schema': 1, 'version': version, 'files': files} or actual != files
+                    or set(identities) != set(files) | {installation_launch.MARKER}):
                 raise InstallationError('旧版の内容が記録と一致しません')
-            def remove(directory):
-                for name in os.listdir(directory):
-                    info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-                    if stat.S_ISDIR(info.st_mode):
-                        child = os.open(name, _DIR_FLAGS, dir_fd=directory)
+            def check_directory(parent, name, child, expected):
+                current = os.fstat(child)
+                named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                if (not _same(current, named) or not _same(current, expected)
+                        or (current.st_mode, current.st_uid) != (expected.st_mode, expected.st_uid)):
+                    raise InstallationError('旧版ディレクトリが変更されました')
+            def remove(directory, prefix='', chain=()):
+                names = sorted(key[len(prefix):].rstrip('/') for key in identities
+                               if key.startswith(prefix) and key != prefix
+                               and '/' not in key[len(prefix):].rstrip('/'))
+                for name in names:
+                    check_parents()
+                    check_directory(versions_fd, version, fd, root_info)
+                    for parent, part, child, expected in chain:
+                        check_directory(parent, part, child, expected)
+                    key = prefix + name
+                    if key + '/' in identities:
+                        expected = identities[key + '/']
+                        child = installation_launch._directory(directory, name)
                         try:
-                            remove(child)
+                            check_directory(directory, name, child, expected)
+                            remove(child, key + '/', chain + ((directory, name, child, expected),))
+                            check_parents()
+                            check_directory(versions_fd, version, fd, root_info)
+                            for parent, part, ancestor, ancestor_expected in chain:
+                                check_directory(parent, part, ancestor, ancestor_expected)
+                            check_directory(directory, name, child, expected)
+                            if os.listdir(child):
+                                raise InstallationError('旧版に未知の項目があります')
+                            os.rmdir(name, dir_fd=directory)
                         finally:
                             os.close(child)
-                        os.rmdir(name, dir_fd=directory)
-                    elif stat.S_ISREG(info.st_mode):
-                        os.unlink(name, dir_fd=directory)
                     else:
-                        raise InstallationError('旧版に不正な項目があります')
-                os.fsync(directory)
+                        info, digest, data = installation_launch._file(
+                            directory, name, limit=1024 * 1024 if key == installation_launch.MARKER else None)
+                        expected = identities[key]
+                        if (not _same(info, expected) or
+                                (info.st_mode, info.st_uid, info.st_size, info.st_mtime_ns, info.st_ctime_ns) !=
+                                (expected.st_mode, expected.st_uid, expected.st_size, expected.st_mtime_ns, expected.st_ctime_ns)):
+                            raise InstallationError('旧版ファイルが変更されました')
+                        if key == installation_launch.MARKER:
+                            if stat.S_IMODE(info.st_mode) != 0o600 or installation_launch._json(data) != marker:
+                                raise InstallationError('旧版マーカーが変更されました')
+                        elif {'type': 'file', 'mode': stat.S_IMODE(info.st_mode), 'sha256': digest} != files[key]:
+                            raise InstallationError('旧版ファイルが記録と一致しません')
+                        os.unlink(name, dir_fd=directory)
+                    os.fsync(directory)
             remove(fd)
+            check_parents()
+            check_directory(versions_fd, version, fd, root_info)
+            if os.listdir(fd):
+                raise InstallationError('旧版に未知の項目があります')
+            os.rmdir(version, dir_fd=versions_fd)
+            os.fsync(versions_fd)
         finally:
             os.close(fd)
-        os.rmdir(version, dir_fd=versions_fd)
-        os.fsync(versions_fd)
 
     def _prune_locked(self, handle, layout, parent_fd, forwarder_fd, version):
         if handle.names() != {'operation.committed'}:
@@ -342,6 +416,8 @@ class FormalInstaller:
                                                        old['runtime_files'])
         self._validate_retained(layout, old)
         self._validate_forwarder(forwarder_fd, old['forwarder'])
+        installation_paths.verify_directory_path(layout.parent, parent_fd)
+        installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
         files = old['retained'][version]
         retained = dict(old['retained'])
         del retained[version]
@@ -355,7 +431,8 @@ class FormalInstaller:
         try:
             versions_fd = os.open('versions', _DIR_FLAGS, dir_fd=runtime_fd)
             try:
-                self._remove_version(versions_fd, version, files)
+                self._remove_version(versions_fd, version, files,
+                                     lambda: self._check_prune_parents(layout, parent_fd, runtime_fd, versions_fd))
             finally:
                 os.close(versions_fd)
             os.fsync(runtime_fd)
@@ -364,6 +441,11 @@ class FormalInstaller:
             os.close(runtime_fd)
         installation_launch.validate_install_candidate(layout.parent / 'runtime', old['contract']['version'],
                                                        old['runtime_files'])
+        self._validate_retained(layout, value)
+        installation_entry.validate_recorded_entry(layout.parent / 'entry', value['contract'])
+        self._validate_forwarder(forwarder_fd, value['forwarder'])
+        installation_paths.verify_directory_path(layout.parent, parent_fd)
+        installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
         if handle.read('operation.committed') != committed or handle.read('operation.pending')[0] != pending:
             raise InstallationError('操作記録が変更されました')
         handle.commit(handle.read('operation.pending'), committed)
