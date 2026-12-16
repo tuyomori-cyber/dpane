@@ -339,9 +339,14 @@ class FormalInstallationTests(unittest.TestCase):
         self.assertFalse(old.exists())
 
     def test_prune_final_commit_sync_failure_is_ambiguous(self):
+        import hashlib
+        import json
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
         installer.update('1.1')
+        registry = self.home / '.local/state/dpane-installation-records'
+        old_record = (registry / 'operation.committed').read_bytes()
+        old_version = self.home / '.local/lib/dpane/runtime/versions/1.0'
         original_replace, original_fsync = os.replace, os.fsync
         published = []
         def replace(src, dst, *args, **kwargs):
@@ -356,6 +361,13 @@ class FormalInstallationTests(unittest.TestCase):
         with patch.object(os, 'replace', side_effect=replace), patch.object(os, 'fsync', side_effect=fsync):
             with self.assertRaises(installation_install.InstallationError):
                 installer.prune('1.0')
+            self.assertFalse((registry / 'operation.pending').exists())
+            new_record = json.loads((registry / 'operation.committed').read_bytes())
+            self.assertEqual(new_record['previous']['sha256'], hashlib.sha256(old_record).hexdigest())
+            self.assertNotEqual((registry / 'operation.committed').read_bytes(), old_record)
+            self.assertFalse(old_version.exists())
+            with self.assertRaises(installation_registry.RegistryError):
+                installation_registry.acquire(shared=True)
         self.assertEqual(published, [True])
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual(handle.names(), {'operation.committed'})
