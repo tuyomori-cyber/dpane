@@ -27,6 +27,12 @@ nav = [
 language = "ja"
 features = ["navigation.sections", "navigation.top", "content.code.copy"]
 
+# Preserve Japanese heading text in generated anchors so internal links from
+# the roadmap to the acceptance criteria remain valid.
+[project.markdown_extensions.toc.slugify]
+object = "pymdownx.slugs.slugify"
+kwds = { case = "lower" }
+
 [[project.theme.palette]]
 scheme = "default"
 primary = "indigo"
