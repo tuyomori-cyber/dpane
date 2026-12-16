@@ -66,6 +66,23 @@ class FormalInstallationTests(unittest.TestCase):
             installation_install.FormalInstaller(self.payload, self.entry).install('1.0')
         self.assertEqual((target / 'entry').read_text(), 'foreign')
 
+    def test_update_retains_old_version_and_fixed_entry(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        entry = self.home / '.local/lib/dpane/entry/dpane-entry'
+        before = entry.read_bytes()
+        (self.payload / 'dpane').write_text('#!/usr/bin/python3\n# v2\n')
+        (self.payload / 'dpane').chmod(0o700)
+        installer.update('1.1')
+        parent = self.home / '.local/lib/dpane'
+        self.assertEqual(os.readlink(parent / 'runtime/current'), 'versions/1.1')
+        self.assertTrue((parent / 'runtime/versions/1.0/dpane').is_file())
+        self.assertEqual(entry.read_bytes(), before)
+        with installation_registry.acquire(shared=True) as handle:
+            record = handle.read('operation.committed')[0]
+        self.assertIn(b'"operation":"update"', record)
+        self.assertIn(b'"1.0"', record)
+
 
 if __name__ == '__main__':
     unittest.main()

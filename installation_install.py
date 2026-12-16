@@ -152,6 +152,97 @@ class FormalInstaller:
             os.close(forwarder_fd)
             os.close(parent_fd)
 
+    def update(self, version):
+        """Stage and publish one new runtime while retaining the fixed entry."""
+        layout = installation_paths.release_layout()
+        try:
+            installation_launch._version(version)
+            with installation_registry.acquire() as handle:
+                parent_fd = installation_paths.open_existing_directory(layout.parent)
+                forwarder_fd = installation_paths.open_existing_directory(layout.forwarder_dir)
+                try:
+                    self._update_locked(handle, layout, parent_fd, forwarder_fd, version)
+                finally:
+                    os.close(forwarder_fd)
+                    os.close(parent_fd)
+        except (OSError, ValueError, installation_registry.RegistryError,
+                installation_paths.InstallationPathError, installation_launch.LaunchError,
+                installation_entry.EntryError, installation_contract.ContractError,
+                installation_operation.OperationRecordError) as error:
+            raise InstallationError(f'更新を停止しました: {error}') from error
+
+    def _validate_forwarder(self, parent_fd, record):
+        info, digest, _ = installation_launch._file(parent_fd, 'dpane')
+        actual = {'name': 'dpane', 'mode': stat.S_IMODE(info.st_mode), 'sha256': digest}
+        if actual != record:
+            raise InstallationError('転送ファイルが確定記録と一致しません')
+
+    def _update_locked(self, handle, layout, parent_fd, forwarder_fd, version):
+        if handle.names() != {'operation.committed'}:
+            raise InstallationError('未完了または不明な操作記録があります')
+        committed = handle.read('operation.committed')
+        old = installation_operation.parse(committed[0], parent=layout.parent,
+                                           forwarder_dir=layout.forwarder_dir)
+        if old['operation'] == 'uninstall':
+            raise InstallationError('削除済みの配置は更新できません')
+        installation_entry.validate_recorded_entry(layout.parent / 'entry', old['contract'])
+        installation_launch.validate_install_candidate(layout.parent / 'runtime',
+                                                       old['contract']['version'], old['runtime_files'])
+        self._validate_forwarder(forwarder_fd, old['forwarder'])
+        installation_paths.verify_directory_path(layout.parent, parent_fd)
+        installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
+        payload_fd = installation_paths.open_existing_directory(self.payload_source)
+        try:
+            runtime_files = installation_launch._manifest(payload_fd)
+        finally:
+            os.close(payload_fd)
+        candidate = dict(old['contract'], version=version)
+        installation_contract.validate_update(old['contract'], candidate)
+        retained = dict(old['retained'])
+        retained[old['contract']['version']] = old['runtime_files']
+        if version in retained:
+            raise InstallationError('既存または保持中の版には更新できません')
+        value = dict(old, operation='update', contract=candidate, runtime_files=runtime_files,
+                     retained=retained, prune=None, uninstall=None,
+                     previous={'sha256': installation_operation.previous_digest(committed[0])})
+        installation_operation.validate(value, parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+        pending = (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode()
+        handle.create('operation.pending', pending)
+        runtime_fd = os.open('runtime', _DIR_FLAGS, dir_fd=parent_fd)
+        try:
+            versions_fd = os.open('versions', _DIR_FLAGS, dir_fd=runtime_fd)
+            try:
+                stage = version + '.staging'
+                if version in os.listdir(versions_fd) or stage in os.listdir(versions_fd):
+                    raise InstallationError('新版の配置先を採用できません')
+                _copy_tree(self.payload_source, versions_fd, stage)
+                stage_fd = os.open(stage, _DIR_FLAGS, dir_fd=versions_fd)
+                try:
+                    marker = json.dumps({'schema': 1, 'version': version, 'files': runtime_files},
+                                        sort_keys=True).encode()
+                    _write_new(stage_fd, installation_launch.MARKER, marker, 0o600)
+                finally:
+                    os.close(stage_fd)
+                os.rename(stage, version, src_dir_fd=versions_fd, dst_dir_fd=versions_fd)
+                os.fsync(versions_fd)
+                os.symlink('versions/' + version, 'current.next', dir_fd=runtime_fd)
+                os.fsync(runtime_fd)
+                os.replace('current.next', 'current', src_dir_fd=runtime_fd, dst_dir_fd=runtime_fd)
+                os.fsync(runtime_fd)
+                os.fsync(parent_fd)
+            finally:
+                os.close(versions_fd)
+        finally:
+            os.close(runtime_fd)
+        installation_launch.validate_install_candidate(layout.parent / 'runtime', version, runtime_files)
+        installation_entry.validate_recorded_entry(layout.parent / 'entry', candidate)
+        self._validate_forwarder(forwarder_fd, value['forwarder'])
+        installation_paths.verify_directory_path(layout.parent, parent_fd)
+        if (handle.read('operation.committed') != committed
+                or handle.read('operation.pending')[0] != pending):
+            raise InstallationError('操作記録が変更されました')
+        handle.commit(handle.read('operation.pending'), committed)
+
     def _install_locked(self, handle, layout, parent_fd, forwarder_fd, version, config_directory):
         if handle.names():
             raise InstallationError('既存の操作記録を採用できません')
