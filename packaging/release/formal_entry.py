@@ -4,6 +4,7 @@
 It derives every path from the account record, retains the shared registry
 lock while the application runs, and never accepts a pending operation.
 """
+import os
 import runpy
 import sys
 from pathlib import Path
@@ -14,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 def main():
     from installation_entry import EntryError, validate_recorded_entry
-    from installation_launch import LaunchError, validate_install_candidate
+    from installation_launch import DIR_FLAGS, LaunchError, _validate_version, validate_install_candidate
     from installation_operation import OperationRecordError, parse
     from installation_paths import InstallationPathError, release_layout
     from installation_registry import RegistryError, acquire
@@ -31,6 +32,17 @@ def main():
             validate_recorded_entry(layout.parent / 'entry', record['contract'])
             validate_install_candidate(layout.parent / 'runtime', record['contract']['version'],
                                        record['runtime_files'])
+            versions = layout.parent / 'runtime/versions'
+            if set(path.name for path in versions.iterdir()) != {
+                    record['contract']['version'], *record['retained']}:
+                raise LaunchError('保持版一覧が確定記録と一致しません')
+            versions_fd = os.open(versions, DIR_FLAGS)
+            try:
+                for name, files in record['retained'].items():
+                    if _validate_version(versions_fd, name) != files:
+                        raise LaunchError('保持版の内容が確定記録と一致しません')
+            finally:
+                os.close(versions_fd)
             main_file = layout.parent / 'runtime/versions' / record['contract']['version'] / 'dpane'
             if not main_file.is_file():
                 raise RuntimeError('起動対象がありません')

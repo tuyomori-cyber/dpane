@@ -285,6 +285,7 @@ class FormalInstaller:
         installation_entry.validate_recorded_entry(layout.parent / 'entry', old['contract'])
         installation_launch.validate_install_candidate(layout.parent / 'runtime', old['contract']['version'],
                                                        old['runtime_files'])
+        self._validate_retained(layout, old)
         self._validate_forwarder(forwarder_fd, old['forwarder'])
         files = old['retained'][version]
         retained = dict(old['retained'])
@@ -318,6 +319,24 @@ class FormalInstaller:
         if actual != record:
             raise InstallationError('転送ファイルが確定記録と一致しません')
 
+    def _validate_retained(self, layout, record):
+        """Reject a missing, changed, or unrecorded non-current version."""
+        runtime_fd = os.open(layout.parent / 'runtime', _DIR_FLAGS)
+        try:
+            versions_fd = os.open('versions', _DIR_FLAGS, dir_fd=runtime_fd)
+            try:
+                expected = {record['contract']['version'], *record['retained']}
+                names = set(os.listdir(versions_fd))
+                if names != expected:
+                    raise InstallationError('保持版一覧が確定記録と一致しません')
+                for name, files in record['retained'].items():
+                    if installation_launch._validate_version(versions_fd, name) != files:
+                        raise InstallationError('保持版の内容が確定記録と一致しません')
+            finally:
+                os.close(versions_fd)
+        finally:
+            os.close(runtime_fd)
+
     def _update_locked(self, handle, layout, parent_fd, forwarder_fd, version):
         if handle.names() != {'operation.committed'}:
             raise InstallationError('未完了または不明な操作記録があります')
@@ -329,6 +348,7 @@ class FormalInstaller:
         installation_entry.validate_recorded_entry(layout.parent / 'entry', old['contract'])
         installation_launch.validate_install_candidate(layout.parent / 'runtime',
                                                        old['contract']['version'], old['runtime_files'])
+        self._validate_retained(layout, old)
         self._validate_forwarder(forwarder_fd, old['forwarder'])
         installation_paths.verify_directory_path(layout.parent, parent_fd)
         installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)

@@ -117,6 +117,16 @@ class FormalInstallationTests(unittest.TestCase):
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual(handle.names(), {'operation.committed'})
 
+    def test_update_rejects_missing_or_unknown_retained_version(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        (self.payload / 'dpane').write_text('#!/usr/bin/python3\n# v2\n')
+        installer.update('1.1')
+        versions = self.home / '.local/lib/dpane/runtime/versions'
+        (versions / '1.0').rename(versions / 'foreign')
+        with self.assertRaises(installation_install.InstallationError):
+            installer.update('1.2')
+
 
 if __name__ == '__main__':
     unittest.main()
