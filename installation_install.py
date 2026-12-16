@@ -189,6 +189,61 @@ class FormalInstaller:
                 installation_operation.OperationRecordError) as error:
             raise InstallationError(f'旧版削除を停止しました: {error}') from error
 
+    def resume_unstarted_prune(self):
+        """Resume only a prune whose recorded target is still wholly present."""
+        layout = installation_paths.release_layout()
+        try:
+            with installation_registry.acquire() as handle:
+                if handle.names() != {'operation.committed', 'operation.pending'}:
+                    raise InstallationError('旧版削除再開の対象ではありません')
+                committed = handle.read('operation.committed')
+                pending = handle.read('operation.pending')
+                old = installation_operation.parse(committed[0], parent=layout.parent,
+                                                   forwarder_dir=layout.forwarder_dir)
+                value = installation_operation.parse(pending[0], parent=layout.parent,
+                                                     forwarder_dir=layout.forwarder_dir)
+                if (value['operation'] != 'prune' or value['previous'] != {
+                        'sha256': installation_operation.previous_digest(committed[0])}
+                        or value['contract'] != old['contract']
+                        or value['runtime_files'] != old['runtime_files']):
+                    raise InstallationError('旧版削除記録の前後関係が不正です')
+                target = value['prune']['version']
+                files = value['prune']['files']
+                if old['retained'].get(target) != files:
+                    raise InstallationError('旧版削除対象が確定記録と一致しません')
+                parent_fd = installation_paths.open_existing_directory(layout.parent)
+                forwarder_fd = installation_paths.open_existing_directory(layout.forwarder_dir)
+                try:
+                    installation_entry.validate_recorded_entry(layout.parent / 'entry', old['contract'])
+                    installation_launch.validate_install_candidate(layout.parent / 'runtime',
+                                                                   old['contract']['version'], old['runtime_files'])
+                    self._validate_retained(layout, old)
+                    self._validate_forwarder(forwarder_fd, old['forwarder'])
+                    runtime_fd = os.open('runtime', _DIR_FLAGS, dir_fd=parent_fd)
+                    try:
+                        versions_fd = os.open('versions', _DIR_FLAGS, dir_fd=runtime_fd)
+                        try:
+                            self._remove_version(versions_fd, target, files)
+                        finally:
+                            os.close(versions_fd)
+                        os.fsync(runtime_fd)
+                        os.fsync(parent_fd)
+                    finally:
+                        os.close(runtime_fd)
+                    installation_launch.validate_install_candidate(layout.parent / 'runtime',
+                                                                   value['contract']['version'], value['runtime_files'])
+                    self._validate_retained(layout, value)
+                    if handle.read('operation.committed') != committed or handle.read('operation.pending') != pending:
+                        raise InstallationError('操作記録が変更されました')
+                    handle.commit(pending, committed)
+                finally:
+                    os.close(forwarder_fd)
+                    os.close(parent_fd)
+        except (OSError, ValueError, installation_registry.RegistryError,
+                installation_paths.InstallationPathError, installation_launch.LaunchError,
+                installation_entry.EntryError, installation_operation.OperationRecordError) as error:
+            raise InstallationError(f'旧版削除再開を停止しました: {error}') from error
+
     def cancel_unstarted_update(self):
         """Explicitly remove only a pending update which changed no runtime."""
         layout = installation_paths.release_layout()

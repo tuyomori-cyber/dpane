@@ -139,6 +139,9 @@ class FormalInstallationTests(unittest.TestCase):
             self.assertEqual(handle.names(), {'operation.committed', 'operation.pending'})
         with self.assertRaises(installation_install.InstallationError):
             installer.update('1.2')
+        installer.resume_unstarted_prune()
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed'})
 
 
 if __name__ == '__main__':
