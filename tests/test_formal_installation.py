@@ -1,5 +1,7 @@
 import os
 from pathlib import Path
+import subprocess
+import importlib.util
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -142,6 +144,37 @@ class FormalInstallationTests(unittest.TestCase):
         installer.resume_unstarted_prune()
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual(handle.names(), {'operation.committed'})
+
+    def test_formal_entry_refuses_pending_before_starting_runtime(self):
+        builder_path = Path(__file__).parents[1] / 'packaging/release/build_payload.py'
+        spec = importlib.util.spec_from_file_location('formal_entry_builder', builder_path)
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        formal_entry = Path(self.tmp.name) / 'formal-entry'
+        builder.build_entry_candidate(formal_entry, None, formal=True)
+        installer = installation_install.FormalInstaller(self.payload, formal_entry)
+        installer.install('1.0')
+        with patch.object(installation_install, '_copy_tree', side_effect=OSError('stop')):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.update('1.1')
+        paths = self.home / '.local/lib/dpane/entry/installation_paths.py'
+        source = paths.read_text()
+        source += ("\nfrom types import SimpleNamespace\n"
+                   f"pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(self.home)!r})\n"
+                   "_real_stat, _real_fstat = os.stat, os.fstat\n"
+                   "_mapped_uid = _real_stat('/').st_uid\n"
+                   "def _normalize(info):\n"
+                   "    if _mapped_uid not in (0, os.getuid()) and info.st_uid == _mapped_uid:\n"
+                   "        values = list(info); values[4] = 0; return os.stat_result(values)\n"
+                   "    return info\n"
+                   "os.stat = lambda *a, **kw: _normalize(_real_stat(*a, **kw))\n"
+                   "os.fstat = lambda fd: _normalize(_real_fstat(fd))\n")
+        paths.write_text(source)
+        result = subprocess.run([str(self.home / '.local/bin/dpane')], cwd=self.home,
+                                env=dict(os.environ, HOME='/unused', PYTHONPATH=''),
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 3)
+        self.assertIn('未完了', result.stderr)
 
 
 if __name__ == '__main__':
