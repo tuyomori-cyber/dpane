@@ -127,6 +127,19 @@ class FormalInstallationTests(unittest.TestCase):
         with self.assertRaises(installation_install.InstallationError):
             installer.update('1.2')
 
+    def test_interrupted_prune_preserves_pending_and_blocks_next_update(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        (self.payload / 'dpane').write_text('#!/usr/bin/python3\n# v2\n')
+        installer.update('1.1')
+        with patch.object(installer, '_remove_version', side_effect=OSError('stop')):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.prune('1.0')
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed', 'operation.pending'})
+        with self.assertRaises(installation_install.InstallationError):
+            installer.update('1.2')
+
 
 if __name__ == '__main__':
     unittest.main()
