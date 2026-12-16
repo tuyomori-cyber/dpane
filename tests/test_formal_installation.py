@@ -1,0 +1,71 @@
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import installation_install
+import installation_registry
+import installation_paths
+
+
+class FormalInstallationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / 'home'
+        self.home.mkdir(mode=0o700)
+        self.payload = Path(self.tmp.name) / 'payload'
+        self.entry = Path(self.tmp.name) / 'entry'
+        self.payload.mkdir(mode=0o700)
+        self.entry.mkdir(mode=0o700)
+        (self.payload / 'dpane').write_text('#!/usr/bin/python3\n')
+        (self.entry / 'dpane-entry').write_text('#!/usr/bin/python3\n')
+        for path in (self.payload / 'dpane', self.entry / 'dpane-entry'):
+            path.chmod(0o700)
+        account = patch.object(installation_paths.pwd, 'getpwuid',
+                               return_value=SimpleNamespace(pw_dir=str(self.home)))
+        account.start()
+        self.addCleanup(account.stop)
+        # The sandbox maps system ancestors to a non-root overflow UID.  Keep
+        # the production ownership checks and model their real root ownership.
+        real_fstat, real_stat = os.fstat, os.stat
+        mapped_uid = real_stat('/').st_uid
+        def normalize(info):
+            if mapped_uid not in (0, os.getuid()) and info.st_uid == mapped_uid:
+                values = list(info)
+                values[4] = 0
+                return os.stat_result(values)
+            return info
+        fstat = patch.object(installation_paths.os, 'fstat',
+                             side_effect=lambda fd: normalize(real_fstat(fd)))
+        stat_patch = patch.object(installation_paths.os, 'stat',
+                                  side_effect=lambda *a, **kw: normalize(real_stat(*a, **kw)))
+        fstat.start()
+        stat_patch.start()
+        self.addCleanup(fstat.stop)
+        self.addCleanup(stat_patch.stop)
+
+    def test_initial_install_records_and_validates_fixed_targets(self):
+        installation_install.FormalInstaller(self.payload, self.entry).install('1.0')
+        parent = self.home / '.local/lib/dpane'
+        self.assertTrue((parent / 'entry/dpane-entry').is_file())
+        self.assertEqual(os.readlink(parent / 'runtime/current'), 'versions/1.0')
+        self.assertTrue((self.home / '.local/bin/dpane').is_file())
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed'})
+        with self.assertRaises(installation_install.InstallationError):
+            installation_install.FormalInstaller(self.payload, self.entry).install('1.0')
+
+    def test_existing_target_is_preserved_and_not_adopted(self):
+        target = self.home / '.local/lib/dpane'
+        target.mkdir(parents=True, mode=0o700)
+        (target / 'entry').write_text('foreign')
+        with self.assertRaises(installation_install.InstallationError):
+            installation_install.FormalInstaller(self.payload, self.entry).install('1.0')
+        self.assertEqual((target / 'entry').read_text(), 'foreign')
+
+
+if __name__ == '__main__':
+    unittest.main()

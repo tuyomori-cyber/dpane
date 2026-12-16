@@ -1,0 +1,217 @@
+"""Formal initial installation into the fixed per-user release locations.
+
+This module deliberately implements only the first, ownership-establishing
+operation.  It never adopts an existing target, even if its contents match a
+candidate.  Update, removal, and interrupted-operation recovery remain
+separate explicit operations until their corresponding state transitions are
+implemented and tested.
+"""
+from contextlib import ExitStack
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+
+import installation_contract
+import installation_entry
+import installation_foundation
+import installation_launch
+import installation_operation
+import installation_paths
+import installation_registry
+
+
+class InstallationError(Exception):
+    pass
+
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_FILE_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _same(first, second):
+    return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+
+
+def _copy_tree(source, parent_fd, target):
+    """Copy a verified ordinary-file tree under a pinned target parent."""
+    source_fd = installation_paths.open_existing_directory(source)
+    target_fd = None
+    try:
+        os.mkdir(target, 0o700, dir_fd=parent_fd)
+        target_fd = os.open(target, _DIR_FLAGS, dir_fd=parent_fd)
+        def copy_children(src, dst):
+            names = sorted(os.listdir(src))
+            for name in names:
+                info = os.stat(name, dir_fd=src, follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode):
+                    os.mkdir(name, 0o700, dir_fd=dst)
+                    child_src = os.open(name, _DIR_FLAGS, dir_fd=src)
+                    child_dst = os.open(name, _DIR_FLAGS, dir_fd=dst)
+                    try:
+                        if not _same(info, os.fstat(child_src)):
+                            raise InstallationError('配布元ディレクトリが置換されました')
+                        copy_children(child_src, child_dst)
+                        os.fsync(child_dst)
+                    finally:
+                        os.close(child_dst)
+                        os.close(child_src)
+                elif stat.S_ISREG(info.st_mode):
+                    source_file = os.open(name, _FILE_FLAGS, dir_fd=src)
+                    target_file = None
+                    try:
+                        source_info = os.fstat(source_file)
+                        if not _same(info, source_info):
+                            raise InstallationError('配布元ファイルが置換されました')
+                        mode = stat.S_IMODE(source_info.st_mode)
+                        target_file = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                                              | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=dst)
+                        os.fchmod(target_file, mode)
+                        while True:
+                            data = os.read(source_file, 65536)
+                            if not data:
+                                break
+                            os.write(target_file, data)
+                        os.fsync(target_file)
+                        if not _same(source_info, os.fstat(source_file)):
+                            raise InstallationError('読込み中に配布元ファイルが変更されました')
+                    finally:
+                        if target_file is not None:
+                            os.close(target_file)
+                        os.close(source_file)
+                else:
+                    raise InstallationError('配布元に通常ファイル以外が含まれます')
+            if names != sorted(os.listdir(src)):
+                raise InstallationError('読込み中に配布元一覧が変更されました')
+        copy_children(source_fd, target_fd)
+        os.fsync(target_fd)
+        os.fsync(parent_fd)
+    finally:
+        if target_fd is not None:
+            os.close(target_fd)
+        os.close(source_fd)
+
+
+def _forwarder(parent):
+    target = str(parent / 'entry' / 'dpane-entry')
+    return ('#!/usr/bin/python3 -I\nimport os, sys\n'
+            f'os.execv({target!r}, [{target!r}, *sys.argv[1:]])\n').encode()
+
+
+def _forwarder_record(parent):
+    return {'name': 'dpane', 'mode': 0o700,
+            'sha256': hashlib.sha256(_forwarder(parent)).hexdigest()}
+
+
+def _write_new(parent_fd, name, data, mode):
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                 mode, dir_fd=parent_fd)
+    try:
+        os.fchmod(fd, mode)
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.fsync(parent_fd)
+
+
+class FormalInstaller:
+    """Install a supplied release candidate once at policy-derived locations."""
+    def __init__(self, payload_source, entry_source):
+        self.payload_source = Path(payload_source)
+        self.entry_source = Path(entry_source)
+
+    def install(self, version):
+        layout = installation_paths.release_layout()
+        config_directory = str(installation_paths.initial_config_directory())
+        try:
+            installation_launch._version(version)
+            # These are shared parents only; they do not grant authority over
+            # the three managed names created below.
+            installation_paths.prepare_shared_directories(layout.home, ('.local', 'state'))
+            parent_fd, forwarder_fd = installation_paths.prepare_release_parents()
+        except (OSError, installation_paths.InstallationPathError, installation_launch.LaunchError) as error:
+            raise InstallationError(f'配置先を準備できません: {error}') from error
+        try:
+            # The registry intentionally never creates or adopts its
+            # foundation.  Initial creation is a separate, fully checked
+            # operation; any non-absent state is left for diagnosis.
+            if installation_foundation.inspect() == {'status': 'absent'}:
+                lock_fd = installation_foundation.initialize()
+                os.close(lock_fd)
+            with installation_registry.initialize() as handle:
+                self._install_locked(handle, layout, parent_fd, forwarder_fd, version, config_directory)
+        except (OSError, ValueError, installation_registry.RegistryError,
+                installation_foundation.FoundationError,
+                installation_paths.InstallationPathError, installation_launch.LaunchError,
+                installation_entry.EntryError, installation_contract.ContractError,
+                installation_operation.OperationRecordError) as error:
+            raise InstallationError(f'初回配置を停止しました: {error}') from error
+        finally:
+            os.close(forwarder_fd)
+            os.close(parent_fd)
+
+    def _install_locked(self, handle, layout, parent_fd, forwarder_fd, version, config_directory):
+        if handle.names():
+            raise InstallationError('既存の操作記録を採用できません')
+        managed = ('entry', 'runtime')
+        if any(name in os.listdir(parent_fd) for name in managed) or 'dpane' in os.listdir(forwarder_fd):
+            raise InstallationError('既存の配置物を採用できません')
+        entry_fd = installation_paths.open_existing_directory(self.entry_source)
+        payload_fd = installation_paths.open_existing_directory(self.payload_source)
+        try:
+            entry_files = installation_launch._manifest(entry_fd)
+            runtime_files = installation_launch._manifest(payload_fd)
+        finally:
+            os.close(payload_fd)
+            os.close(entry_fd)
+        contract = {'schema': 1, 'entry_format': 1, 'record_format': 1, 'payload_abi': 1,
+                    'version': version, 'entry_files': entry_files}
+        installation_contract.validate(contract)
+        record = {'format': installation_operation.FORMAT, 'schema': installation_operation.SCHEMA,
+                  'operation': 'install', 'parent': str(layout.parent),
+                  'forwarder_dir': str(layout.forwarder_dir), 'contract': contract,
+                  'runtime_files': runtime_files, 'retained': {},
+                  'forwarder': _forwarder_record(layout.parent),
+                  'config_directory': config_directory, 'mime_recovery': None,
+                  'prune': None, 'uninstall': None, 'previous': None}
+        installation_operation.validate(record, parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+        pending = (json.dumps(record, sort_keys=True, separators=(',', ':')) + '\n').encode()
+        handle.create('operation.pending', pending)
+        # All creations are exclusive.  Any failure leaves pending plus the
+        # actual residue for a later explicit recovery operation.
+        _copy_tree(self.entry_source, parent_fd, 'entry')
+        _write_new(forwarder_fd, 'dpane', _forwarder(layout.parent), 0o700)
+        os.mkdir('runtime', 0o700, dir_fd=parent_fd)
+        runtime_fd = os.open('runtime', _DIR_FLAGS, dir_fd=parent_fd)
+        try:
+            marker = json.dumps({'schema': 1, 'kind': 'isolated-install'}, sort_keys=True).encode()
+            _write_new(runtime_fd, installation_launch.MARKER, marker, 0o600)
+            os.mkdir('versions', 0o700, dir_fd=runtime_fd)
+            versions_fd = os.open('versions', _DIR_FLAGS, dir_fd=runtime_fd)
+            try:
+                _copy_tree(self.payload_source, versions_fd, version)
+                version_fd = os.open(version, _DIR_FLAGS, dir_fd=versions_fd)
+                try:
+                    version_marker = json.dumps({'schema': 1, 'version': version,
+                                                 'files': runtime_files},
+                                                sort_keys=True).encode()
+                    _write_new(version_fd, installation_launch.MARKER, version_marker, 0o600)
+                finally:
+                    os.close(version_fd)
+                os.symlink('versions/' + version, 'current', dir_fd=runtime_fd)
+                os.fsync(versions_fd)
+            finally:
+                os.close(versions_fd)
+            os.fsync(runtime_fd)
+            os.fsync(parent_fd)
+        finally:
+            os.close(runtime_fd)
+        installation_entry.validate_recorded_entry(layout.parent / 'entry', contract)
+        installation_launch.validate_install_candidate(layout.parent / 'runtime', version, runtime_files)
+        installation_paths.verify_directory_path(layout.parent, parent_fd)
+        installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
+        if handle.read('operation.pending')[0] != pending:
+            raise InstallationError('操作前記録が変更されました')
+        handle.commit(handle.read('operation.pending'))
