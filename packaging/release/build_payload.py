@@ -158,6 +158,11 @@ def build_archive_candidate(output, *, source_root=ROOT):
                 info.uid = info.gid = 0
                 info.uname = info.gname = ''
                 info.mtime = 0
+                if info.isdir():
+                    # The archive is later used as an install source.  Its
+                    # private bundles must pass the same no-group-write path
+                    # checks as a freshly built candidate.
+                    info.mode = 0o700
                 if info.isfile():
                     with path.open('rb') as source:
                         archive.addfile(info, source)

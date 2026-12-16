@@ -49,6 +49,39 @@ class ReleasePayloadTests(unittest.TestCase):
                 builder.build_admin_candidate(bundle)
             self.assertTrue((bundle / 'dpane-admin').is_file())
 
+    def test_archive_admin_installs_from_its_sibling_payload_without_source_tree(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            archive = base / 'dpane.tar.gz'
+            builder.build_archive_candidate(archive)
+            with tarfile.open(archive, 'r:gz') as source:
+                source.extractall(base / 'unpacked', filter='data')
+            for directory in [base / 'unpacked', *(path for path in (base / 'unpacked').rglob('*')
+                                                   if path.is_dir())]:
+                directory.chmod(0o700)
+            bundle = base / 'unpacked/dpane-candidate'
+            home = base / 'home'
+            home.mkdir(mode=0o700)
+            admin = bundle / 'admin/dpane-admin'
+            script = admin.read_text()
+            setup = ("import installation_paths, os\nfrom types import SimpleNamespace\n"
+                     f"installation_paths.pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(home)!r})\n"
+                     "real_stat, real_fstat = os.stat, os.fstat\n"
+                     "mapped_uid = real_stat('/').st_uid\n"
+                     "def normalize(info):\n"
+                     "    if mapped_uid not in (0, os.getuid()) and info.st_uid == mapped_uid:\n"
+                     "        values = list(info); values[4] = 0; return os.stat_result(values)\n"
+                     "    return info\n"
+                     "os.stat = lambda *a, **kw: normalize(real_stat(*a, **kw))\n"
+                     "os.fstat = lambda fd: normalize(real_fstat(fd))\n")
+            admin.write_text(script.replace("if __name__ == '__main__':", setup + "\nif __name__ == '__main__':"))
+            result = subprocess.run([str(admin), 'install', '--version', '1.0'], cwd=base,
+                                    env=dict(os.environ, HOME='/unused', PYTHONPATH=''),
+                                    capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((home / '.local/lib/dpane/entry/dpane-entry').is_file())
+            self.assertTrue((home / '.local/bin/dpane').is_file())
+
     def test_entry_candidate_is_self_contained_and_fixes_destination(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
