@@ -30,7 +30,7 @@ python3 -m http.server 8000 --bind 127.0.0.1
 
 サイトに生成する対象は次のとおり。トップページ・スタイルと、次のMarkdown・画像のみを生成対象とする。リストの実際の定義は `build.py` の `PAGES` と `ASSETS`、ナビゲーションは `zensical.toml` にある。
 
-- `README.md`、`release-notes.md`、`docs/操作ガイド.md`、`screenshot.png`
+- `README.md`、`release-notes.md`、`docs/操作ガイド.md`、`screenshot.png`、`DpaneImage.png`
 - `specification/specification_v1.0.0.md`、`specification/roadmap.md`
 - `docs/design/README.md`、`docs/design/アプリ構成とペイン管理.md`、`docs/design/外部要求と受付.md`
 - `tests/受入試験仕様_v1.0.0.md`
