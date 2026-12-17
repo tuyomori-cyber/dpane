@@ -111,7 +111,7 @@ class FormalInstallationTests(unittest.TestCase):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
         (self.payload / 'dpane').write_text('#!/usr/bin/python3\n# v2\n')
-        with patch.object(installation_registry.RegistryHandle, 'commit', side_effect=OSError('stop')):
+        with patch.object(installation_registry.RegistryHandle, 'commit_staged', side_effect=OSError('stop')):
             with self.assertRaises(installation_install.InstallationError):
                 installer.update('1.1')
         self.assertEqual(os.readlink(self.home / '.local/lib/dpane/runtime/current'), 'versions/1.1')
@@ -267,7 +267,7 @@ class FormalInstallationTests(unittest.TestCase):
                                 return original(*args)
                         context = patch.object(installer, '_remove_version', side_effect=fail_sync)
                     else:
-                        context = patch.object(installation_registry.RegistryHandle, 'commit', side_effect=OSError('commit'))
+                        context = patch.object(installation_registry.RegistryHandle, 'commit_staged', side_effect=OSError('commit'))
                     with context, self.assertRaises(installation_install.InstallationError):
                         installer.prune('1.0')
                     with installation_registry.acquire(shared=True) as handle:
@@ -338,7 +338,7 @@ class FormalInstallationTests(unittest.TestCase):
         self.assertEqual(replaced, [True])
         self.assertFalse(old.exists())
 
-    def test_prune_final_commit_sync_failure_is_ambiguous(self):
+    def test_prune_commit_sync_failure_leaves_explicit_cleanup_state(self):
         import hashlib
         import json
         installer = installation_install.FormalInstaller(self.payload, self.entry)
@@ -351,7 +351,7 @@ class FormalInstallationTests(unittest.TestCase):
         published = []
         def replace(src, dst, *args, **kwargs):
             result = original_replace(src, dst, *args, **kwargs)
-            if src == 'operation.pending' and dst == 'operation.committed':
+            if src == 'operation.transition' and dst == 'operation.committed':
                 published.append(True)
             return result
         def fsync(fd):
@@ -361,14 +361,15 @@ class FormalInstallationTests(unittest.TestCase):
         with patch.object(os, 'replace', side_effect=replace), patch.object(os, 'fsync', side_effect=fsync):
             with self.assertRaises(installation_install.InstallationError):
                 installer.prune('1.0')
-            self.assertFalse((registry / 'operation.pending').exists())
+            self.assertTrue((registry / 'operation.pending').exists())
             new_record = json.loads((registry / 'operation.committed').read_bytes())
             self.assertEqual(new_record['previous']['sha256'], hashlib.sha256(old_record).hexdigest())
             self.assertNotEqual((registry / 'operation.committed').read_bytes(), old_record)
             self.assertFalse(old_version.exists())
-            with self.assertRaises(installation_registry.RegistryError):
-                installation_registry.acquire(shared=True)
         self.assertEqual(published, [True])
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed', 'operation.pending'})
+        installer.finalize_committed_cleanup()
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual(handle.names(), {'operation.committed'})
             self.assertIn(b'"operation":"prune"', handle.read('operation.committed')[0])

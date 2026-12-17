@@ -245,7 +245,7 @@ class FormalInstaller:
                     installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
                     if handle.read('operation.committed') != committed or handle.read('operation.pending') != pending:
                         raise InstallationError('操作記録が変更されました')
-                    handle.commit(pending, committed)
+                    handle.commit_staged(pending, committed)
                 finally:
                     os.close(forwarder_fd)
                     os.close(parent_fd)
@@ -271,6 +271,46 @@ class FormalInstaller:
                 installation_paths.InstallationPathError, installation_operation.OperationRecordError) as error:
             raise InstallationError(f'更新取消を停止しました: {error}') from error
 
+    def finalize_committed_cleanup(self):
+        """Explicitly remove only the duplicate pending record after commit.
+
+        This is intentionally not folded into update, prune, launch, or
+        diagnosis.  A failed cleanup must remain visible and must never make a
+        later operation guess whether publication happened.
+        """
+        layout = installation_paths.release_layout()
+        try:
+            with installation_registry.acquire() as handle:
+                if handle.names() != {installation_registry.PENDING, installation_registry.COMMITTED}:
+                    raise InstallationError('確定後の後処理対象ではありません')
+                committed = handle.read(installation_registry.COMMITTED)
+                pending = handle.read(installation_registry.PENDING)
+                if pending[0] != committed[0]:
+                    raise InstallationError('未完了記録と確定記録の来歴を確認できません')
+                record = installation_operation.parse(committed[0], parent=layout.parent,
+                                                      forwarder_dir=layout.forwarder_dir)
+                parent_fd = installation_paths.open_existing_directory(layout.parent)
+                forwarder_fd = installation_paths.open_existing_directory(layout.forwarder_dir)
+                try:
+                    installation_entry.validate_recorded_entry(layout.parent / 'entry', record['contract'])
+                    installation_launch.validate_install_candidate(
+                        layout.parent / 'runtime', record['contract']['version'], record['runtime_files'])
+                    self._validate_retained(layout, record)
+                    self._validate_forwarder(forwarder_fd, record['forwarder'])
+                    installation_paths.verify_directory_path(layout.parent, parent_fd)
+                    installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
+                    if (handle.read(installation_registry.COMMITTED) != committed
+                            or handle.read(installation_registry.PENDING) != pending):
+                        raise InstallationError('後処理中に操作記録が変更されました')
+                    handle.finalize_committed_cleanup()
+                finally:
+                    os.close(forwarder_fd)
+                    os.close(parent_fd)
+        except (OSError, installation_registry.RegistryError, installation_paths.InstallationPathError,
+                installation_launch.LaunchError, installation_entry.EntryError,
+                installation_operation.OperationRecordError) as error:
+            raise InstallationError(f'確定後の後処理を停止しました: {error}') from error
+
     def resume_published_update(self):
         """Explicitly commit a fully published update left before record commit."""
         layout = installation_paths.release_layout()
@@ -287,7 +327,7 @@ class FormalInstaller:
                     installation_paths.verify_directory_path(layout.parent, parent_fd)
                     if handle.read('operation.committed') != committed or handle.read('operation.pending') != pending:
                         raise InstallationError('操作記録が変更されました')
-                    handle.commit(pending, committed)
+                    handle.commit_staged(pending, committed)
                 finally:
                     os.close(forwarder_fd)
                     os.close(parent_fd)
@@ -448,7 +488,7 @@ class FormalInstaller:
         installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
         if handle.read('operation.committed') != committed or handle.read('operation.pending')[0] != pending:
             raise InstallationError('操作記録が変更されました')
-        handle.commit(handle.read('operation.pending'), committed)
+        handle.commit_staged(handle.read('operation.pending'), committed)
 
     def _validate_forwarder(self, parent_fd, record):
         info, digest, _ = installation_launch._file(parent_fd, 'dpane')
@@ -539,7 +579,7 @@ class FormalInstaller:
         if (handle.read('operation.committed') != committed
                 or handle.read('operation.pending')[0] != pending):
             raise InstallationError('操作記録が変更されました')
-        handle.commit(handle.read('operation.pending'), committed)
+        handle.commit_staged(handle.read('operation.pending'), committed)
 
     def _install_locked(self, handle, layout, parent_fd, forwarder_fd, version, config_directory):
         if handle.names():
@@ -603,4 +643,4 @@ class FormalInstaller:
         installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
         if handle.read('operation.pending')[0] != pending:
             raise InstallationError('操作前記録が変更されました')
-        handle.commit(handle.read('operation.pending'))
+        handle.commit_staged(handle.read('operation.pending'))

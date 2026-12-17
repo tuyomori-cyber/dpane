@@ -274,6 +274,46 @@ installation_registry.initialize()
             handle.commit(next_pending, old)
             self.assertEqual(handle.read('operation.committed')[0], b'second')
 
+    def test_staged_commit_preserves_transition_and_never_adopts_it(self):
+        with registry.initialize() as handle:
+            handle.create('operation.pending', b'first')
+            pending = handle.read('operation.pending')
+            real_replace = os.replace
+            def stop_transition(src, dst, *args, **kwargs):
+                if src == registry.TRANSITION and dst == registry.COMMITTED:
+                    raise OSError('injected before publication')
+                return real_replace(src, dst, *args, **kwargs)
+            with patch.object(os, 'replace', side_effect=stop_transition):
+                with self.assertRaises(registry.RegistryError):
+                    handle.commit_staged(pending)
+            self.assertEqual(handle.names(), {registry.PENDING, registry.TRANSITION})
+            self.assertEqual(handle.read(registry.PENDING)[0], b'first')
+            self.assertEqual(handle.read(registry.TRANSITION)[0], b'first')
+            with self.assertRaises(registry.RegistryError):
+                handle.commit_staged(pending)
+
+    def test_staged_commit_cleanup_requires_identical_published_record(self):
+        with registry.initialize() as handle:
+            handle.create(registry.PENDING, b'first')
+            first = handle.read(registry.PENDING)
+            handle.commit_staged(first)
+            handle.create(registry.PENDING, b'second')
+            second = handle.read(registry.PENDING)
+            old = handle.read(registry.COMMITTED)
+            real_unlink = os.unlink
+            def stop_cleanup(name, *args, **kwargs):
+                if name == registry.PENDING:
+                    raise OSError('injected after publication')
+                return real_unlink(name, *args, **kwargs)
+            with patch.object(os, 'unlink', side_effect=stop_cleanup):
+                with self.assertRaises(registry.RegistryError):
+                    handle.commit_staged(second, old)
+            self.assertEqual(handle.names(), {registry.PENDING, registry.COMMITTED})
+            self.assertEqual(handle.read(registry.PENDING)[0], b'second')
+            self.assertEqual(handle.read(registry.COMMITTED)[0], b'second')
+            handle.finalize_committed_cleanup()
+            self.assertEqual(handle.names(), {registry.COMMITTED})
+
     def test_interruption_between_link_and_unlink_is_preserved_and_rejected(self):
         code = '''import os,sys
 from types import SimpleNamespace

@@ -23,7 +23,15 @@ def main():
     try:
         layout = release_layout()
         with acquire(shared=True) as handle:
-            if handle.names() != {'operation.committed'}:
+            names = handle.names()
+            if names == {'operation.committed', 'operation.pending'}:
+                # A byte-identical P is only deferred post-commit cleanup.
+                # Launch never removes it; an administrator must do that
+                # explicitly under the exclusive lock.
+                if (handle.read('operation.pending')[0]
+                        != handle.read('operation.committed')[0]):
+                    raise LaunchError('未完了または不明な操作記録があります')
+            elif names != {'operation.committed'}:
                 raise LaunchError('未完了または不明な操作記録があります')
             record = parse(handle.read('operation.committed')[0], parent=layout.parent,
                            forwarder_dir=layout.forwarder_dir)

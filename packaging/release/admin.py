@@ -37,14 +37,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=('inspect', 'recover-first-commit', 'install', 'update',
                                              'prune', 'cancel-unstarted-update',
-                                             'resume-published-update', 'resume-unstarted-prune'))
+                                             'resume-published-update', 'resume-unstarted-prune',
+                                             'finalize-committed-cleanup'))
     parser.add_argument('--version', help='install、update、pruneで対象にする版')
     args = parser.parse_args()
     if args.command == 'inspect':
         print(json.dumps(inspect(), ensure_ascii=False, sort_keys=True))
         return 0
     if args.command in ('install', 'update', 'prune', 'cancel-unstarted-update',
-                        'resume-published-update', 'resume-unstarted-prune'):
+                        'resume-published-update', 'resume-unstarted-prune',
+                        'finalize-committed-cleanup'):
         if args.command in ('install', 'update', 'prune') and not args.version:
             parser.error('--version が必要です')
         if args.command not in ('install', 'update', 'prune') and args.version:
@@ -63,6 +65,8 @@ def main():
                 installer.cancel_unstarted_update()
             elif args.command == 'resume-published-update':
                 installer.resume_published_update()
+            elif args.command == 'finalize-committed-cleanup':
+                installer.finalize_committed_cleanup()
             else:
                 installer.resume_unstarted_prune()
         except InstallationError as error:
