@@ -53,6 +53,56 @@ class DefaultAppProbe(unittest.TestCase):
         self.assertEqual(config.read_bytes(), original)
         self.assertEqual(self.default(), "other.desktop")
 
+    def test_gio_writes_xdg_root_not_dpane_config_subdirectory(self):
+        app_config = self.config / 'dpane'
+        app_config.mkdir()
+        decoy = app_config / 'mimeapps.list'
+        decoy.write_bytes(b'[Default Applications]\ninode/directory=untouched.desktop;\n')
+        self.select()
+        self.assertTrue((self.config / 'mimeapps.list').is_file())
+        self.assertIn(b'inode/directory=dpane-probe.desktop;',
+                      (self.config / 'mimeapps.list').read_bytes())
+        self.assertEqual(decoy.read_bytes(), b'[Default Applications]\ninode/directory=untouched.desktop;\n')
+
+    def test_desktop_specific_config_has_priority_over_gio_user_change(self):
+        specific = self.config / 'xfce-mimeapps.list'
+        specific.write_bytes(b'[Default Applications]\ninode/directory=other.desktop;\n')
+        self.assertEqual(self.default(), 'other.desktop')
+        self.select()
+        self.assertIn(b'dpane-probe.desktop', (self.config / 'mimeapps.list').read_bytes())
+        self.assertEqual(self.default(), 'other.desktop')
+        self.assertEqual(specific.read_bytes(),
+                         b'[Default Applications]\ninode/directory=other.desktop;\n')
+
+    def test_user_generic_config_overrides_system_config_after_gio_change(self):
+        system_config = self.root / 'system-config'
+        system_config.mkdir()
+        system_file = system_config / 'mimeapps.list'
+        original = b'[Default Applications]\ninode/directory=other.desktop;\n'
+        system_file.write_bytes(original)
+        self.env['XDG_CONFIG_DIRS'] = str(system_config)
+        self.assertEqual(self.default(), 'other.desktop')
+        self.select()
+        self.assertEqual(self.default(), 'dpane-probe.desktop')
+        self.assertEqual(system_file.read_bytes(), original)
+
+    def test_restore_of_user_target_reexposes_system_default(self):
+        system_config = self.root / 'system-config'
+        system_config.mkdir()
+        system_file = system_config / 'mimeapps.list'
+        system_file.write_bytes(b'[Default Applications]\ninode/directory=other.desktop;\n')
+        self.env['XDG_CONFIG_DIRS'] = str(system_config)
+        self.assertEqual(self.default(), 'other.desktop')
+        self.select()
+        config = self.config / 'mimeapps.list'
+        applied = config.read_bytes()
+        result = mime_restore_plan.plan_associations(None, applied, applied)
+        self.assertEqual(result.status, 'restore-target')
+        # This is a disposable fixture; the formal application is disabled.
+        config.write_bytes(result.content)
+        self.assertEqual(self.default(), 'other.desktop')
+        self.assertTrue(config.exists())
+
     def test_absent_file_is_created_and_restore_requires_absence(self):
         config = self.config / "mimeapps.list"
         baseline = self.default()

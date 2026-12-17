@@ -95,6 +95,7 @@ def _load(handle, record):
 
 def begin():
     """Store the explicit pre-change snapshot; refuse any existing recovery."""
+    raise MimeRecoveryError('MIME復旧候補は対象と記録の安全性を検証中です')
     with registry.acquire() as handle:
         record = _record(handle)
         if set(os.listdir(handle.registry)) != {registry.RECORD, registry.COMMITTED}:
@@ -112,6 +113,7 @@ def begin():
 
 def capture_applied():
     """Seal the post-GIO snapshot after verifying a target association exists."""
+    raise MimeRecoveryError('MIME復旧候補は対象と記録の安全性を検証中です')
     with registry.acquire() as handle:
         record = _record(handle)
         if set(os.listdir(handle.registry)) != {registry.RECORD, registry.COMMITTED, registry.MIME_BEFORE}:
@@ -140,6 +142,7 @@ def capture_applied():
 
 def restore():
     """Restore only unchanged target keys and leave the durable evidence."""
+    raise MimeRecoveryError('MIME復旧候補は対象と記録の安全性を検証中です')
     with registry.acquire() as handle:
         record = _record(handle)
         before, applied = _load(handle, record)

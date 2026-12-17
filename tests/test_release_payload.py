@@ -17,6 +17,19 @@ SPEC.loader.exec_module(builder)
 
 
 class ReleasePayloadTests(unittest.TestCase):
+    def test_unverified_mime_commands_refuse_without_touching_environment(self):
+        with tempfile.TemporaryDirectory() as temp:
+            bundle = Path(temp) / 'admin'
+            builder.build_admin_candidate(bundle)
+            for command in ('begin-default-file-manager-change',
+                            'capture-default-file-manager-change',
+                            'restore-default-file-manager'):
+                with self.subTest(command=command):
+                    result = subprocess.run([str(bundle / 'dpane-admin'), command],
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 3)
+                    self.assertIn('使用できません', result.stderr)
+
     def test_archive_candidate_contains_formal_entry_and_independent_admin(self):
         with tempfile.TemporaryDirectory() as temp:
             target = Path(temp) / 'dpane.tar.gz'

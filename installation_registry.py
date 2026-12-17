@@ -87,6 +87,8 @@ class RegistryHandle:
                     or _snapshot(self.parent, self.registry, self.lock_fd) != self.record
                     or not {RECORD} <= foundation._entries(self.registry) <= ({RECORD} | RECORD_FILES)):
                 raise RegistryError('管理領域の記録または内容が不正です')
+            if foundation._entries(self.registry) & MIME_RECORDS:
+                raise RegistryError('未検証のMIME復旧記録があるため操作を停止します')
             operation_names = foundation._entries(self.registry) & OPERATION_RECORDS
             linked = []
             for name in foundation._entries(self.registry) & RECORD_FILES:

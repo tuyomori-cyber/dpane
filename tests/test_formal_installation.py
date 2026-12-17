@@ -62,6 +62,18 @@ class FormalInstallationTests(unittest.TestCase):
         with self.assertRaises(installation_install.InstallationError):
             installation_install.FormalInstaller(self.payload, self.entry).install('1.0')
 
+    def test_unverified_mime_record_blocks_update_and_is_preserved(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        directory = self.home / '.local/state/dpane-installation-records'
+        snapshot = directory / installation_registry.MIME_BEFORE
+        snapshot.write_bytes(b'partial')
+        snapshot.chmod(0o600)
+        with self.assertRaises(installation_install.InstallationError):
+            installer.update('1.1')
+        self.assertEqual(snapshot.read_bytes(), b'partial')
+        self.assertFalse((directory / 'operation.pending').exists())
+
     def test_initial_config_directory_is_pinned_across_xdg_changes_and_update(self):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         first = self.home / 'first config'
