@@ -20,6 +20,15 @@ COMMITTED = 'operation.committed'
 # best-effort pending cleanup failed (P + new C).
 TRANSITION = 'operation.transition'
 OPERATION_RECORDS = frozenset({PENDING, COMMITTED, TRANSITION})
+# Immutable MIME snapshots are deliberately kept beside, but separate from,
+# the operation journal.  ``names()`` continues to expose only operation
+# records so old installation state transitions do not accidentally adopt
+# them.  A MIME recovery operation must explicitly name all three files.
+MIME_BEFORE = 'mime-before.snapshot'
+MIME_APPLIED = 'mime-applied.snapshot'
+MIME_METADATA = 'mime-recovery.json'
+MIME_RECORDS = frozenset({MIME_BEFORE, MIME_APPLIED, MIME_METADATA})
+RECORD_FILES = OPERATION_RECORDS | MIME_RECORDS
 MAX_RECORD_BYTES = 1024 * 1024
 
 
@@ -76,11 +85,11 @@ class RegistryHandle:
             record, _ = foundation._read(self.registry, RECORD)
             if (record != self.record or type(record.get('schema')) is not int
                     or _snapshot(self.parent, self.registry, self.lock_fd) != self.record
-                    or not {RECORD} <= foundation._entries(self.registry) <= ({RECORD} | OPERATION_RECORDS)):
+                    or not {RECORD} <= foundation._entries(self.registry) <= ({RECORD} | RECORD_FILES)):
                 raise RegistryError('管理領域の記録または内容が不正です')
             operation_names = foundation._entries(self.registry) & OPERATION_RECORDS
             linked = []
-            for name in operation_names:
+            for name in foundation._entries(self.registry) & RECORD_FILES:
                 fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
                              dir_fd=self.registry)
                 try:
@@ -102,7 +111,7 @@ class RegistryHandle:
 
     def read(self, name):
         """Read an operation record and its identity from the pinned directory."""
-        if name not in OPERATION_RECORDS:
+        if name not in RECORD_FILES:
             raise RegistryError('操作記録名が不正です')
         self.validate()
         fd = None
@@ -137,7 +146,7 @@ class RegistryHandle:
     def create(self, name, data):
         """Exclusively create and sync a record; preserve partial failures."""
         self._require_exclusive()
-        if name not in OPERATION_RECORDS or not isinstance(data, bytes) or len(data) > MAX_RECORD_BYTES:
+        if name not in RECORD_FILES or not isinstance(data, bytes) or len(data) > MAX_RECORD_BYTES:
             raise RegistryError('操作記録が不正です')
         self.validate()
         fd = None
