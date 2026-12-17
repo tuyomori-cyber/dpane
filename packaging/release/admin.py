@@ -38,11 +38,31 @@ def main():
     parser.add_argument('command', choices=('inspect', 'recover-first-commit', 'install', 'update',
                                              'prune', 'cancel-unstarted-update',
                                              'resume-published-update', 'resume-unstarted-prune',
-                                             'finalize-committed-cleanup'))
+                                             'finalize-committed-cleanup', 'migrate-settings'))
     parser.add_argument('--version', help='install、update、pruneで対象にする版')
+    parser.add_argument('--from-dir', help='設定引継ぎ元（migrate-settingsだけで必須）')
     args = parser.parse_args()
     if args.command == 'inspect':
         print(json.dumps(inspect(), ensure_ascii=False, sort_keys=True))
+        return 0
+    if args.command == 'migrate-settings':
+        if not args.from_dir or args.version:
+            parser.error('migrate-settings には --from-dir が必要で、--version は指定できません')
+        from installation_operation import parse
+        from installation_settings import SettingsError, copy_explicit
+        try:
+            with registry.acquire() as handle:
+                if handle.names() != {'operation.committed'}:
+                    raise SettingsError('未完了または不明な操作記録があります')
+                layout = paths.release_layout()
+                record = parse(handle.read('operation.committed')[0], parent=layout.parent,
+                               forwarder_dir=layout.forwarder_dir)
+                copied = copy_explicit(args.from_dir, record['config_directory'])
+        except (SettingsError, paths.InstallationPathError, registry.RegistryError, foundation.FoundationError,
+                ValueError, OSError) as error:
+            print(f'Dpane: 設定を引継げません: {error}', file=sys.stderr)
+            return 3
+        print('Dpane: 設定を引継ぎました: ' + (', '.join(copied) if copied else '対象なし'))
         return 0
     if args.command in ('install', 'update', 'prune', 'cancel-unstarted-update',
                         'resume-published-update', 'resume-unstarted-prune',

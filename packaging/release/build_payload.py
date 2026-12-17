@@ -35,7 +35,8 @@ ENTRY_SUPPORT = ('installation_paths.py', 'installation_foundation.py',
                  'installation_operation.py')
 ADMIN_SUPPORT = ('installation_paths.py', 'installation_foundation.py', 'installation_registry.py',
                  'installation_launch.py', 'installation_contract.py', 'installation_entry.py',
-                 'installation_joint.py', 'installation_operation.py', 'installation_install.py')
+                 'installation_joint.py', 'installation_operation.py', 'installation_install.py',
+                 'installation_settings.py', 'keybindings.py')
 
 
 def build_admin_candidate(destination, *, source_root=ROOT):

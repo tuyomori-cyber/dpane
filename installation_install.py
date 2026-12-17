@@ -20,6 +20,7 @@ import installation_launch
 import installation_operation
 import installation_paths
 import installation_registry
+import installation_settings
 
 
 class InstallationError(Exception):
@@ -522,6 +523,7 @@ class FormalInstaller:
                                            forwarder_dir=layout.forwarder_dir)
         if old['operation'] == 'uninstall':
             raise InstallationError('削除済みの配置は更新できません')
+        installation_settings.validate_existing(old['config_directory'])
         installation_entry.validate_recorded_entry(layout.parent / 'entry', old['contract'])
         installation_launch.validate_install_candidate(layout.parent / 'runtime',
                                                        old['contract']['version'], old['runtime_files'])

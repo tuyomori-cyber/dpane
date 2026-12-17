@@ -4,9 +4,14 @@ A release artifact must copy this file as application_profile.py. Runtime
 environment variables do not select an identity.
 """
 from dataclasses import dataclass
+import os
 
 # A future installer binds this before computing the payload inventory.
+# The release builder may bind this before calculating its inventory.  When it
+# is unbound, the verified formal entry supplies the committed value.
 CONFIG_DIR = None
+if CONFIG_DIR is None:
+    CONFIG_DIR = os.environ.get("DPANE_FORMAL_CONFIG_DIRECTORY")
 
 
 @dataclass(frozen=True)

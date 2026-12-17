@@ -66,6 +66,7 @@ def main():
                 main_file = layout.parent / 'runtime/versions' / record['contract']['version'] / 'dpane'
                 if not main_file.is_file():
                     raise RuntimeError('起動対象がありません')
+                os.environ['DPANE_FORMAL_CONFIG_DIRECTORY'] = record['config_directory']
                 sys.path.insert(0, str(main_file.parent))
                 sys.argv[0] = str(main_file)
                 runpy.run_path(sys.argv[0], run_name='__main__')
