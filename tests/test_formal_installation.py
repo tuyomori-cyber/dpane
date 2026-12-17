@@ -5,6 +5,7 @@ import importlib.util
 import tempfile
 import unittest
 import warnings
+import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -60,6 +61,26 @@ class FormalInstallationTests(unittest.TestCase):
             self.assertEqual(handle.names(), {'operation.committed'})
         with self.assertRaises(installation_install.InstallationError):
             installation_install.FormalInstaller(self.payload, self.entry).install('1.0')
+
+    def test_initial_config_directory_is_pinned_across_xdg_changes_and_update(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        first = self.home / 'first config'
+        later = self.home / 'later config'
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(first)}, clear=False):
+            installer.install('1.0')
+        with installation_registry.acquire(shared=True) as handle:
+            installed = json.loads(handle.read('operation.committed')[0])
+        self.assertEqual(installed['config_directory'], str(first / 'dpane'))
+        (self.payload / 'dpane').write_text('#!/usr/bin/python3\n# v2\n')
+        (self.payload / 'dpane').chmod(0o700)
+        with patch.dict(os.environ, {'HOME': str(self.home / 'other-home'),
+                                     'XDG_CONFIG_HOME': str(later),
+                                     'XDG_STATE_HOME': str(self.home / 'other-state')}, clear=False):
+            installer.update('1.1')
+        with installation_registry.acquire(shared=True) as handle:
+            updated = json.loads(handle.read('operation.committed')[0])
+        self.assertEqual(updated['config_directory'], str(first / 'dpane'))
+        self.assertFalse(later.exists())
 
     def test_existing_target_is_preserved_and_not_adopted(self):
         target = self.home / '.local/lib/dpane'
