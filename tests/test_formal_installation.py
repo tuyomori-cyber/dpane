@@ -374,6 +374,58 @@ class FormalInstallationTests(unittest.TestCase):
             self.assertEqual(handle.names(), {'operation.committed'})
             self.assertIn(b'"operation":"prune"', handle.read('operation.committed')[0])
 
+    def test_formal_entry_accepts_only_identical_post_commit_pending(self):
+        """A fixed entry may run during visible, already-published cleanup.
+
+        This exercises the installed entry in a subprocess.  A normal pending
+        operation remains covered by ``test_formal_entry_refuses_pending``;
+        here the pending record is deliberately left behind only after the
+        replacement record has been published.
+        """
+        builder_path = Path(__file__).parents[1] / 'packaging/release/build_payload.py'
+        spec = importlib.util.spec_from_file_location('formal_entry_builder', builder_path)
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        formal_entry = Path(self.tmp.name) / 'formal-entry'
+        builder.build_entry_candidate(formal_entry, None, formal=True)
+        paths = formal_entry / 'installation_paths.py'
+        source = paths.read_text()
+        source += ("\nfrom types import SimpleNamespace\n"
+                   f"pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(self.home)!r})\n"
+                   "_real_stat, _real_fstat = os.stat, os.fstat\n"
+                   "_mapped_uid = _real_stat('/').st_uid\n"
+                   "def _normalize(info):\n"
+                   "    if _mapped_uid not in (0, os.getuid()) and info.st_uid == _mapped_uid:\n"
+                   "        values = list(info); values[4] = 0; return os.stat_result(values)\n"
+                   "    return info\n"
+                   "os.stat = lambda *a, **kw: _normalize(_real_stat(*a, **kw))\n"
+                   "os.fstat = lambda fd: _normalize(_real_fstat(fd))\n")
+        paths.write_text(source)
+        installer = installation_install.FormalInstaller(self.payload, formal_entry)
+        installer.install('1.0')
+        (self.payload / 'dpane').write_text('#!/usr/bin/python3\n# v2\n')
+        (self.payload / 'dpane').chmod(0o700)
+        installer.update('1.1')
+        real_unlink = os.unlink
+        def leave_cleanup_pending(name, *args, **kwargs):
+            if name == installation_registry.PENDING:
+                raise OSError('leave post-commit cleanup pending')
+            return real_unlink(name, *args, **kwargs)
+        with patch.object(os, 'unlink', side_effect=leave_cleanup_pending):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.prune('1.0')
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed', 'operation.pending'})
+            self.assertEqual(handle.read('operation.committed')[0], handle.read('operation.pending')[0])
+
+        # The copied entry retains the test-only account mapping that was
+        # included in its recorded source before installation.
+        result = subprocess.run([str(self.home / '.local/bin/dpane')], cwd=self.home,
+                                env=dict(os.environ, HOME='/unused', PYTHONPATH=''),
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        installer.finalize_committed_cleanup()
+
     def test_nested_prune_and_unlink_failure(self):
         nested = self.payload / 'sub'
         nested.mkdir(mode=0o700)
