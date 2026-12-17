@@ -64,6 +64,15 @@ class DefaultAppProbe(unittest.TestCase):
                       (self.config / 'mimeapps.list').read_bytes())
         self.assertEqual(decoy.read_bytes(), b'[Default Applications]\ninode/directory=untouched.desktop;\n')
 
+    def test_gio_unset_config_home_uses_home_environment(self):
+        isolated_home = self.root / 'different-home'
+        isolated_home.mkdir()
+        self.env.pop('XDG_CONFIG_HOME')
+        self.env['HOME'] = str(isolated_home)
+        self.select()
+        self.assertTrue((isolated_home / '.config/mimeapps.list').is_file())
+        self.assertFalse((self.config / 'mimeapps.list').exists())
+
     def test_desktop_specific_config_has_priority_over_gio_user_change(self):
         specific = self.config / 'xfce-mimeapps.list'
         specific.write_bytes(b'[Default Applications]\ninode/directory=other.desktop;\n')

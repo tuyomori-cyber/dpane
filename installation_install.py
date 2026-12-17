@@ -195,7 +195,7 @@ class FormalInstaller:
         layout = installation_paths.release_layout()
         try:
             with installation_registry.acquire() as handle:
-                if handle.names() != {'operation.committed', 'operation.pending'}:
+                if handle.names() != {'operation.committed', 'operation.pending'} or handle.mime_names():
                     raise InstallationError('旧版削除再開の対象ではありません')
                 committed = handle.read('operation.committed')
                 pending = handle.read('operation.pending')
@@ -445,7 +445,7 @@ class FormalInstaller:
             os.close(fd)
 
     def _prune_locked(self, handle, layout, parent_fd, forwarder_fd, version):
-        if handle.names() != {'operation.committed'}:
+        if handle.names() != {'operation.committed'} or handle.mime_names():
             raise InstallationError('未完了または不明な操作記録があります')
         committed = handle.read('operation.committed')
         old = installation_operation.parse(committed[0], parent=layout.parent,
@@ -516,7 +516,7 @@ class FormalInstaller:
             os.close(runtime_fd)
 
     def _update_locked(self, handle, layout, parent_fd, forwarder_fd, version):
-        if handle.names() != {'operation.committed'}:
+        if handle.names() != {'operation.committed'} or handle.mime_names():
             raise InstallationError('未完了または不明な操作記録があります')
         committed = handle.read('operation.committed')
         old = installation_operation.parse(committed[0], parent=layout.parent,
@@ -584,7 +584,7 @@ class FormalInstaller:
         handle.commit_staged(handle.read('operation.pending'), committed)
 
     def _install_locked(self, handle, layout, parent_fd, forwarder_fd, version, config_directory):
-        if handle.names():
+        if handle.names() or handle.mime_names():
             raise InstallationError('既存の操作記録を採用できません')
         managed = ('entry', 'runtime')
         if any(name in os.listdir(parent_fd) for name in managed) or 'dpane' in os.listdir(forwarder_fd):

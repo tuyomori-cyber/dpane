@@ -26,8 +26,9 @@ OPERATION_RECORDS = frozenset({PENDING, COMMITTED, TRANSITION})
 # them.  A MIME recovery operation must explicitly name all three files.
 MIME_BEFORE = 'mime-before.snapshot'
 MIME_APPLIED = 'mime-applied.snapshot'
+MIME_PREPARE = 'mime-prepare.json'
 MIME_METADATA = 'mime-recovery.json'
-MIME_RECORDS = frozenset({MIME_BEFORE, MIME_APPLIED, MIME_METADATA})
+MIME_RECORDS = frozenset({MIME_BEFORE, MIME_APPLIED, MIME_PREPARE, MIME_METADATA})
 RECORD_FILES = OPERATION_RECORDS | MIME_RECORDS
 MAX_RECORD_BYTES = 1024 * 1024
 
@@ -69,10 +70,11 @@ def _snapshot(parent, registry, lock_fd):
 
 class RegistryHandle:
     """Owns the foundation lock and pinned registry and parent descriptors."""
-    def __init__(self, parent, registry, lock_fd, record, *, linked_recovery=False, exclusive=True):
+    def __init__(self, parent, registry, lock_fd, record, *, linked_recovery=False, exclusive=True, mime_recovery=False):
         self.parent, self.registry, self.lock_fd, self.record = parent, registry, lock_fd, record
         self.linked_recovery = linked_recovery
         self.exclusive = exclusive
+        self.mime_recovery = mime_recovery
 
     def _require_exclusive(self):
         if not self.exclusive:
@@ -87,7 +89,7 @@ class RegistryHandle:
                     or _snapshot(self.parent, self.registry, self.lock_fd) != self.record
                     or not {RECORD} <= foundation._entries(self.registry) <= ({RECORD} | RECORD_FILES)):
                 raise RegistryError('管理領域の記録または内容が不正です')
-            if foundation._entries(self.registry) & MIME_RECORDS:
+            if not self.mime_recovery and foundation._entries(self.registry) & MIME_RECORDS:
                 raise RegistryError('未検証のMIME復旧記録があるため操作を停止します')
             operation_names = foundation._entries(self.registry) & OPERATION_RECORDS
             linked = []
@@ -144,6 +146,17 @@ class RegistryHandle:
     def names(self):
         self.validate()
         return foundation._entries(self.registry) & OPERATION_RECORDS
+
+    def mime_names(self):
+        """Return auxiliary MIME journal names after the same pinned check.
+
+        Callers other than the MIME recovery command must refuse a non-empty
+        result.  Keeping the names observable is essential: rejecting them
+        while opening the registry made the independent recovery tool unable
+        to inspect or repair its own durable evidence.
+        """
+        self.validate()
+        return foundation._entries(self.registry) & MIME_RECORDS
 
     def create(self, name, data):
         """Exclusively create and sync a record; preserve partial failures."""
@@ -277,6 +290,18 @@ class RegistryHandle:
         except (OSError, foundation.FoundationError) as error:
             raise RegistryError(f'操作記録を削除できません: {error}') from error
 
+    def remove_mime(self, name, expected):
+        """Remove one verified auxiliary record only during MIME finalization."""
+        self._require_exclusive()
+        if name not in MIME_RECORDS or self.read(name) != expected:
+            raise RegistryError('削除対象のMIME記録が一致しません')
+        try:
+            os.unlink(name, dir_fd=self.registry)
+            os.fsync(self.registry)
+            self.validate()
+        except (OSError, foundation.FoundationError) as error:
+            raise RegistryError(f'MIME記録を削除できません: {error}') from error
+
     def close(self):
         for name in ('registry', 'parent', 'lock_fd'):
             fd = getattr(self, name)
@@ -291,7 +316,7 @@ class RegistryHandle:
         self.close()
 
 
-def _open(*, create, linked_recovery=False, exclusive=True):
+def _open(*, create, linked_recovery=False, exclusive=True, mime_recovery=False):
     parent = registry = lock_fd = None
     try:
         lock_fd = foundation.acquire(exclusive=exclusive)
@@ -321,7 +346,7 @@ def _open(*, create, linked_recovery=False, exclusive=True):
             if current != record or not foundation._same(initial, current_info):
                 raise RegistryError('管理記録が変更されました')
         handle = RegistryHandle(parent, registry, lock_fd, record, linked_recovery=linked_recovery,
-                                exclusive=exclusive)
+                                exclusive=exclusive, mime_recovery=mime_recovery)
         handle.validate()
         parent = registry = lock_fd = None
         return handle
@@ -338,9 +363,9 @@ def initialize():
     return _open(create=True)
 
 
-def acquire(*, shared=False):
+def acquire(*, shared=False, mime_recovery=False):
     """Open an already initialized registry without creating or repairing it."""
-    return _open(create=False, exclusive=not shared)
+    return _open(create=False, exclusive=not shared, mime_recovery=mime_recovery)
 
 
 def recover_first_commit(expected_data=None, *, validate=None):
@@ -415,7 +440,8 @@ def inspect():
         _registry_info(area)
         names = foundation._entries(area)
         result = {'status': 'present-unverified', 'entries': sorted(names), 'issues': []}
-        result['issues'].extend('unexpected:' + name for name in sorted(names - ({RECORD} | OPERATION_RECORDS)))
+        result['issues'].extend('unexpected:' + name for name in sorted(names - ({RECORD} | RECORD_FILES)))
+        result['issues'].extend('unverified-mime:' + name for name in sorted(names & MIME_RECORDS))
         try:
             record, _ = foundation._read(area, RECORD)
             anchor = foundation._open_anchor(parent)

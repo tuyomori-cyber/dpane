@@ -71,8 +71,22 @@ def main():
                         'capture-default-file-manager-change', 'restore-default-file-manager'):
         if args.version or args.from_dir:
             parser.error('この操作に --version / --from-dir は指定できません')
-        print('Dpane: MIME復旧候補は対象と記録の安全性を検証中のため使用できません。', file=sys.stderr)
-        return 3
+        from mime_recovery import MimeRecoveryError, begin, capture_applied, restore
+        try:
+            if args.command == 'begin-default-file-manager-change':
+                begin()
+                print('Dpane: GIO変更前のMIME設定を保存しました。続けて明示的な変更を行ってください。')
+            elif args.command == 'capture-default-file-manager-change':
+                capture_applied()
+                print('Dpane: GIO変更後のMIME設定を保存しました。復元は restore-default-file-manager で行えます。')
+            else:
+                restore()
+                print('Dpane: MIME設定を復元しました。')
+        except (MimeRecoveryError, paths.InstallationPathError, registry.RegistryError,
+                foundation.FoundationError, OSError, ValueError) as error:
+            print(f'Dpane: MIME復旧操作を停止しました: {error}', file=sys.stderr)
+            return 3
+        return 0
     if args.command in ('install', 'update', 'prune', 'cancel-unstarted-update',
                         'resume-published-update', 'resume-unstarted-prune',
                         'finalize-committed-cleanup'):

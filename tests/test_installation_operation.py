@@ -49,12 +49,13 @@ class OperationRecordTests(unittest.TestCase):
         with self.assertRaises(operation.OperationRecordError):
             operation.parse(duplicate, parent=PARENT, forwarder_dir=FORWARDER)
 
-    def test_mime_reference_binds_config_and_two_snapshots(self):
+    def test_mime_reference_binds_gio_target_and_two_snapshots(self):
         value = record('update')
-        value['mime_recovery'] = {'schema': 1, 'config_directory': value['config_directory'],
-                                  'before_sha256': HASH, 'applied_sha256': 'b' * 64}
+        value['mime_recovery'] = {'schema': 1, 'target_directory': '/home/test/.config',
+                                  'file_name': 'mimeapps.list', 'before_sha256': HASH,
+                                  'applied_sha256': 'b' * 64}
         operation.validate(value, parent=PARENT, forwarder_dir=FORWARDER)
-        value['mime_recovery']['config_directory'] = '/other'
+        value['mime_recovery']['file_name'] = 'other.list'
         with self.assertRaises(operation.OperationRecordError):
             operation.validate(value, parent=PARENT, forwarder_dir=FORWARDER)
 

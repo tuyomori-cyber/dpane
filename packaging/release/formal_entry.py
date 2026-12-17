@@ -36,6 +36,8 @@ def main():
             os.environ['DPANE_INSTALL_LOCK_FD'] = str(lock_fd)
             names = handle.names()
             try:
+                if handle.mime_names():
+                    raise LaunchError('未完了または不明なMIME復旧記録があります')
                 if names == {'operation.committed', 'operation.pending'}:
                     # A byte-identical P is only deferred post-commit cleanup.
                     # Launch never removes it; an administrator must do that

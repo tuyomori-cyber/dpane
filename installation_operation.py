@@ -18,7 +18,8 @@ FORMAT = 'dpane-install-operation'
 SCHEMA = 1
 MAX_BYTES = 1024 * 1024
 _SHA256 = re.compile(r'[0-9a-f]{64}\Z')
-_OPERATIONS = frozenset(('install', 'reinstall', 'update', 'prune', 'uninstall'))
+_OPERATIONS = frozenset(('install', 'reinstall', 'update', 'prune', 'uninstall',
+                         'mime-change', 'mime-restore'))
 
 
 def _absolute(value, name):
@@ -67,10 +68,11 @@ def _mime(value, config_directory):
     if value is None:
         return
     if (not isinstance(value, dict) or set(value) != {
-            'schema', 'config_directory', 'before_sha256', 'applied_sha256'}
+            'schema', 'target_directory', 'file_name', 'before_sha256', 'applied_sha256'}
             or type(value['schema']) is not int or value['schema'] != 1
-            or value['config_directory'] != config_directory):
+            or value['file_name'] != 'mimeapps.list'):
         raise OperationRecordError('MIME復旧記録が不正です')
+    _absolute(value['target_directory'], 'MIME設定先')
     _sha256(value['before_sha256'], 'MIME変更前記録')
     _sha256(value['applied_sha256'], 'MIME変更後記録')
 
