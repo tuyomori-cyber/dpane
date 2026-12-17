@@ -4,6 +4,7 @@ import subprocess
 import importlib.util
 import tempfile
 import unittest
+import warnings
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -373,6 +374,124 @@ class FormalInstallationTests(unittest.TestCase):
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual(handle.names(), {'operation.committed'})
             self.assertIn(b'"operation":"prune"', handle.read('operation.committed')[0])
+
+    def test_prune_transition_sync_failure_preserves_unknown_transition(self):
+        """A separately synced T is never mistaken for a completed commit.
+
+        This is the pre-publication counterpart to the post-publication
+        cleanup test above.  The next administrator must see P + old C + T
+        and stop.  The already-completed runtime deletion is not reversed,
+        and no operation record is removed.
+        """
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        installer.update('1.1')
+        registry = self.home / '.local/state/dpane-installation-records'
+        old_record = (registry / 'operation.committed').read_bytes()
+        old_version = self.home / '.local/lib/dpane/runtime/versions/1.0'
+        original_fsync = os.fsync
+
+        def fail_transition_directory_sync(fd):
+            if ((registry / 'operation.transition').exists()
+                    and (registry / 'operation.committed').read_bytes() == old_record):
+                raise OSError('transition directory sync failed')
+            return original_fsync(fd)
+
+        with patch.object(os, 'fsync', side_effect=fail_transition_directory_sync):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.prune('1.0')
+        self.assertFalse(old_version.exists())
+        self.assertEqual((registry / 'operation.committed').read_bytes(), old_record)
+        self.assertTrue((registry / 'operation.pending').is_file())
+        self.assertTrue((registry / 'operation.transition').is_file())
+        with self.assertRaises(installation_install.InstallationError):
+            installer.finalize_committed_cleanup()
+        with self.assertRaises(installation_install.InstallationError):
+            installer.update('1.2')
+
+    def test_prune_process_exit_with_transition_preserves_stop_state(self):
+        """An abrupt process exit before T is published leaves P/C/T intact."""
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        installer.update('1.1')
+        registry = self.home / '.local/state/dpane-installation-records'
+        old_record = (registry / 'operation.committed').read_bytes()
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', DeprecationWarning)
+            child = os.fork()
+        if child == 0:
+            original_fsync = os.fsync
+            def exit_after_transition_write(fd):
+                if ((registry / 'operation.transition').exists()
+                        and (registry / 'operation.committed').read_bytes() == old_record):
+                    os._exit(91)
+                return original_fsync(fd)
+            with patch.object(os, 'fsync', side_effect=exit_after_transition_write):
+                installer.prune('1.0')
+            os._exit(92)
+        _, status = os.waitpid(child, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 91)
+        self.assertEqual((registry / 'operation.committed').read_bytes(), old_record)
+        self.assertTrue((registry / 'operation.pending').is_file())
+        self.assertTrue((registry / 'operation.transition').is_file())
+        with self.assertRaises(installation_install.InstallationError):
+            installer.resume_unstarted_prune()
+
+    def test_prune_process_exit_after_publish_allows_only_cleanup(self):
+        """After T->C, an abrupt exit leaves the recognisable P+C state."""
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        installer.update('1.1')
+        registry = self.home / '.local/state/dpane-installation-records'
+        old_record = (registry / 'operation.committed').read_bytes()
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', DeprecationWarning)
+            child = os.fork()
+        if child == 0:
+            original_fsync = os.fsync
+            def exit_after_publish(fd):
+                if ((registry / 'operation.pending').exists()
+                        and (registry / 'operation.committed').read_bytes() != old_record):
+                    os._exit(93)
+                return original_fsync(fd)
+            with patch.object(os, 'fsync', side_effect=exit_after_publish):
+                installer.prune('1.0')
+            os._exit(94)
+        _, status = os.waitpid(child, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 93)
+        self.assertEqual((registry / 'operation.pending').read_bytes(),
+                         (registry / 'operation.committed').read_bytes())
+        with self.assertRaises(installation_install.InstallationError):
+            installer.update('1.2')
+        installer.finalize_committed_cleanup()
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed'})
+
+    def test_prune_process_exit_after_pending_removal_keeps_committed_state(self):
+        """An exit after unlink(P) does not turn C back into an incomplete operation."""
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        installer.update('1.1')
+        registry = self.home / '.local/state/dpane-installation-records'
+        old_record = (registry / 'operation.committed').read_bytes()
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', DeprecationWarning)
+            child = os.fork()
+        if child == 0:
+            original_fsync = os.fsync
+            def exit_after_pending_removal(fd):
+                if (not (registry / 'operation.pending').exists()
+                        and (registry / 'operation.committed').read_bytes() != old_record):
+                    os._exit(95)
+                return original_fsync(fd)
+            with patch.object(os, 'fsync', side_effect=exit_after_pending_removal):
+                installer.prune('1.0')
+            os._exit(96)
+        _, status = os.waitpid(child, 0)
+        self.assertEqual(os.waitstatus_to_exitcode(status), 95)
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed'})
+        installer.update('1.2')
 
     def test_formal_entry_accepts_only_identical_post_commit_pending(self):
         """A fixed entry may run during visible, already-published cleanup.
