@@ -41,7 +41,9 @@ def main():
                                              'finalize-committed-cleanup', 'migrate-settings',
                                              'begin-default-file-manager-change',
                                              'capture-default-file-manager-change',
-                                             'restore-default-file-manager'))
+                                             'restore-default-file-manager',
+                                             'finalize-default-file-manager-restore',
+                                             'cancel-unstarted-default-file-manager-restore'))
     parser.add_argument('--version', help='install、update、pruneで対象にする版')
     parser.add_argument('--from-dir', help='設定引継ぎ元（migrate-settingsだけで必須）')
     args = parser.parse_args()
@@ -68,10 +70,13 @@ def main():
         print('Dpane: 設定を引継ぎました: ' + (', '.join(copied) if copied else '対象なし'))
         return 0
     if args.command in ('begin-default-file-manager-change',
-                        'capture-default-file-manager-change', 'restore-default-file-manager'):
+                        'capture-default-file-manager-change', 'restore-default-file-manager',
+                        'finalize-default-file-manager-restore',
+                        'cancel-unstarted-default-file-manager-restore'):
         if args.version or args.from_dir:
             parser.error('この操作に --version / --from-dir は指定できません')
-        from mime_recovery import MimeRecoveryError, begin, capture_applied, restore
+        from mime_recovery import (MimeRecoveryError, begin, capture_applied, restore,
+                                   finalize_cleanup, cancel_unstarted_restore)
         try:
             if args.command == 'begin-default-file-manager-change':
                 begin()
@@ -79,9 +84,15 @@ def main():
             elif args.command == 'capture-default-file-manager-change':
                 capture_applied()
                 print('Dpane: GIO変更後のMIME設定を保存しました。復元は restore-default-file-manager で行えます。')
-            else:
+            elif args.command == 'restore-default-file-manager':
                 restore()
                 print('Dpane: MIME設定を復元しました。')
+            elif args.command == 'finalize-default-file-manager-restore':
+                finalize_cleanup()
+                print('Dpane: MIME復元後の記録を後処理しました。')
+            else:
+                cancel_unstarted_restore()
+                print('Dpane: 未開始のMIME復元を取り消しました。')
         except (MimeRecoveryError, paths.InstallationPathError, registry.RegistryError,
                 foundation.FoundationError, OSError, ValueError) as error:
             print(f'Dpane: MIME復旧操作を停止しました: {error}', file=sys.stderr)

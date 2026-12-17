@@ -61,20 +61,27 @@ def _previous(value, operation):
 def _mime(value, config_directory):
     """Validate the immutable MIME journal reference, not its file contents.
 
-    The two byte digests bind the snapshots used by restoration.  The future
-    journal implementation must place the corresponding private files in the
-    pinned management area and re-hash them before applying a restoration.
+    Version 1 is a legacy syntax only. Version 2 binds the snapshots and
+    metadata for an active restoration; version 3 retains the same binding
+    for a completed restoration and its ordered cleanup. Validation here is
+    syntactic; the recovery code checks the private files and their hashes.
     """
     if value is None:
         return
-    if (not isinstance(value, dict) or set(value) != {
-            'schema', 'target_directory', 'file_name', 'before_sha256', 'applied_sha256'}
-            or type(value['schema']) is not int or value['schema'] != 1
+    if (not isinstance(value, dict) or type(value.get('schema')) is not int
+            or value['schema'] not in (1, 2, 3)
+            or set(value) != ({'schema', 'target_directory', 'file_name', 'before_sha256', 'applied_sha256'}
+                              | ({'metadata_sha256'} if value['schema'] in (2, 3) else set())
+                              | ({'phase'} if value['schema'] == 3 else set()))
             or value['file_name'] != 'mimeapps.list'):
         raise OperationRecordError('MIME復旧記録が不正です')
     _absolute(value['target_directory'], 'MIME設定先')
     _sha256(value['before_sha256'], 'MIME変更前記録')
     _sha256(value['applied_sha256'], 'MIME変更後記録')
+    if value['schema'] in (2, 3):
+        _sha256(value['metadata_sha256'], 'MIME復旧メタデータ')
+    if value['schema'] == 3 and value['phase'] != 'restored':
+        raise OperationRecordError('MIME後処理状態が不正です')
 
 
 def validate(value, *, parent, forwarder_dir):

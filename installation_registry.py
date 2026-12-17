@@ -4,6 +4,7 @@ Not connected to an installer or launcher. Only cooperating processes using
 the foundation lock are coordinated. An incomplete registry is never adopted
 or removed automatically.
 """
+import json
 import os
 import stat
 
@@ -49,6 +50,31 @@ def _registry_info(fd):
     return info
 
 
+def _operation_mime_reference(directory):
+    """Inspect a formal reference without imposing the foundation JSON limit."""
+    fd = os.open(COMMITTED, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
+                 dir_fd=directory)
+    try:
+        info = foundation._regular(fd)
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            raw = stream.read(MAX_RECORD_BYTES + 1)
+        after = os.fstat(fd)
+        stamp = lambda item: (item.st_dev, item.st_ino, item.st_mode, item.st_uid, item.st_gid,
+                              item.st_nlink, item.st_size, item.st_mtime_ns, item.st_ctime_ns)
+        if (len(raw) > MAX_RECORD_BYTES
+                or stamp(info) != stamp(after)
+                or stamp(info) != stamp(os.stat(COMMITTED, dir_fd=directory, follow_symlinks=False))):
+            raise RegistryError('操作記録が大きすぎるか置換されました')
+        try:
+            value = json.loads(raw, object_pairs_hook=foundation._unique_pairs)
+        except (ValueError, UnicodeDecodeError):
+            # Opaque records are still used by isolated legacy experiments.
+            return None
+        return value.get('mime_recovery') if isinstance(value, dict) else None
+    finally:
+        os.close(fd)
+
+
 def _snapshot(parent, registry, lock_fd):
     registry_info = _registry_info(registry)
     anchor = foundation._open_anchor(parent)
@@ -91,6 +117,12 @@ class RegistryHandle:
                 raise RegistryError('管理領域の記録または内容が不正です')
             if not self.mime_recovery and foundation._entries(self.registry) & MIME_RECORDS:
                 raise RegistryError('未検証のMIME復旧記録があるため操作を停止します')
+            if not self.mime_recovery and not self.linked_recovery and COMMITTED in foundation._entries(self.registry):
+                reference = _operation_mime_reference(self.registry)
+                if (reference is not None and (not isinstance(reference, dict)
+                        or type(reference.get('schema')) is not int
+                        or reference.get('schema') != 3 or reference.get('phase') != 'restored')):
+                    raise RegistryError('参照されたMIME復旧記録を検証できないため操作を停止します')
             operation_names = foundation._entries(self.registry) & OPERATION_RECORDS
             linked = []
             for name in foundation._entries(self.registry) & RECORD_FILES:

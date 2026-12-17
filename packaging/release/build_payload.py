@@ -32,7 +32,7 @@ RUNTIME_FILES = (
 ENTRY_SUPPORT = ('installation_paths.py', 'installation_foundation.py',
                  'installation_registry.py', 'installation_launch.py',
                  'installation_contract.py', 'installation_entry.py', 'installation_joint.py',
-                 'installation_operation.py')
+                 'installation_operation.py', 'mime_restore_plan.py', 'mime_recovery.py')
 ADMIN_SUPPORT = ('installation_paths.py', 'installation_foundation.py', 'installation_registry.py',
                  'installation_launch.py', 'installation_contract.py', 'installation_entry.py',
                  'installation_joint.py', 'installation_operation.py', 'installation_install.py',

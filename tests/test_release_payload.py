@@ -17,18 +17,17 @@ SPEC.loader.exec_module(builder)
 
 
 class ReleasePayloadTests(unittest.TestCase):
-    def test_unverified_mime_commands_are_disabled(self):
+    def test_default_change_commands_are_disabled(self):
         with tempfile.TemporaryDirectory() as temp:
             bundle = Path(temp) / 'admin'
             builder.build_admin_candidate(bundle)
             for command in ('begin-default-file-manager-change',
-                            'capture-default-file-manager-change',
-                            'restore-default-file-manager'):
+                            'capture-default-file-manager-change'):
                 with self.subTest(command=command):
                     result = subprocess.run([str(bundle / 'dpane-admin'), command],
                                             capture_output=True, text=True, timeout=10)
                     self.assertEqual(result.returncode, 3)
-                    self.assertIn('安全性を検証中', result.stderr)
+                    self.assertIn('まだ利用できません', result.stderr)
 
     def test_archive_candidate_contains_formal_entry_and_independent_admin(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -19,10 +19,11 @@ def main():
     from installation_operation import OperationRecordError, parse
     from installation_paths import InstallationPathError, release_layout
     from installation_registry import RegistryError, acquire
+    from mime_recovery import MimeRecoveryError, validate_for_launch
 
     try:
         layout = release_layout()
-        with acquire(shared=True) as handle:
+        with acquire(shared=True, mime_recovery=True) as handle:
             # ``dpane <path>`` is a short-lived CLI client which starts the
             # GUI in a child process when necessary.  Pass this already-held
             # descriptor through that single handoff so the child keeps the
@@ -37,7 +38,7 @@ def main():
             names = handle.names()
             try:
                 if handle.mime_names():
-                    raise LaunchError('未完了または不明なMIME復旧記録があります')
+                    validate_for_launch(handle)
                 if names == {'operation.committed', 'operation.pending'}:
                     # A byte-identical P is only deferred post-commit cleanup.
                     # Launch never removes it; an administrator must do that
@@ -49,6 +50,10 @@ def main():
                     raise LaunchError('未完了または不明な操作記録があります')
                 record = parse(handle.read('operation.committed')[0], parent=layout.parent,
                                forwarder_dir=layout.forwarder_dir)
+                reference = record['mime_recovery']
+                if (reference is not None and reference['schema'] != 3
+                        and not handle.mime_names()):
+                    raise LaunchError('参照されたMIME復旧記録がありません')
                 if record['operation'] == 'uninstall':
                     raise LaunchError('削除済みの配置は起動できません')
                 validate_recorded_entry(layout.parent / 'entry', record['contract'])
@@ -79,7 +84,7 @@ def main():
                 else:
                     os.environ['DPANE_INSTALL_LOCK_FD'] = previous_lock_fd
     except (EntryError, LaunchError, OperationRecordError, InstallationPathError,
-            RegistryError, OSError, RuntimeError) as error:
+            RegistryError, MimeRecoveryError, OSError, RuntimeError) as error:
         print(f'Dpane: 起動できません: {error}', file=sys.stderr)
         return 3
     return 0

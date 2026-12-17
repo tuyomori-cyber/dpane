@@ -47,10 +47,14 @@ class MimeRecoveryTests(unittest.TestCase):
         installation_install.FormalInstaller(payload, entry).install('1.0')
         enabled = patch.object(mime_recovery, 'ENABLED', True)
         enabled.start(); self.addCleanup(enabled.stop)
+        apply_enabled = patch.object(mime_recovery, 'APPLY_ENABLED', True)
+        apply_enabled.start(); self.addCleanup(apply_enabled.stop)
+        legacy = patch.object(mime_recovery, 'ALLOW_LEGACY_FOR_TEST', True)
+        legacy.start(); self.addCleanup(legacy.stop)
         desktop = patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop')
         desktop.start(); self.addCleanup(desktop.stop)
 
-    def test_target_snapshot_is_bound_and_recovery_preserves_unrelated_change(self):
+    def test_target_snapshot_is_bound_and_later_unrelated_change_stops_recovery(self):
         target = self.config / 'mimeapps.list'
         before = b'[Default Applications]\ninode/directory=thunar.desktop;\ntext/plain=editor.desktop;\n'
         target.write_bytes(before); target.chmod(0o600)
@@ -64,14 +68,14 @@ class MimeRecoveryTests(unittest.TestCase):
                 self.assertEqual(record['operation'], 'mime-change')
                 self.assertEqual(record['mime_recovery']['target_directory'], str(self.config))
                 self.assertTrue(handle.mime_names())
-            # The recovery code reads only the independent management CLI and
-            # journal.  It must not need a surviving application or GUI tree.
-            shutil.rmtree(self.home / '.local/lib/dpane/runtime')
-            mime_recovery.restore()
-        self.assertEqual(target.read_bytes(), before.replace(b'editor.desktop', b'external.desktop'))
-        with installation_registry.acquire(shared=True) as handle:
-            self.assertEqual(handle.mime_names(), set())
-            self.assertEqual(json.loads(handle.read('operation.committed')[0])['operation'], 'mime-restore')
+            later = target.read_bytes() + b'application/pdf=viewer.desktop;\n'
+            target.write_bytes(later)
+            with self.assertRaises(mime_recovery.MimeRecoveryError):
+                mime_recovery.restore()
+            self.assertEqual(target.read_bytes(), later)
+            with installation_registry.acquire(shared=True, mime_recovery=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED})
+                self.assertEqual(handle.mime_names(), installation_registry.MIME_RECORDS)
 
     def test_xfce_specific_source_refuses_before_any_journal_write(self):
         specific = self.config / 'xfce-mimeapps.list'
@@ -90,9 +94,609 @@ class MimeRecoveryTests(unittest.TestCase):
                     operation()
             acquire.assert_not_called()
 
+    def test_default_change_remains_separately_disabled(self):
+        with patch.object(mime_recovery, 'APPLY_ENABLED', False), \
+                patch.object(mime_recovery.registry, 'acquire') as acquire:
+            for operation in (mime_recovery.begin, mime_recovery.apply_planned, mime_recovery.capture_applied):
+                with self.subTest(operation=operation.__name__), self.assertRaises(mime_recovery.MimeRecoveryError):
+                    operation()
+            acquire.assert_not_called()
+
     def test_unset_config_home_resolves_from_home_environment(self):
         with patch.dict(os.environ, {'HOME': str(self.config)}, clear=True):
             self.assertEqual(mime_recovery._target_directory(), str(self.config / '.config'))
+
+    def test_replaced_parent_between_capture_and_restore_is_rejected(self):
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        applied = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        target.write_bytes(before); target.chmod(0o600)
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin()
+            target.write_bytes(applied)
+            mime_recovery.capture_applied()
+            moved = self.config.with_name('old-config')
+            self.config.rename(moved)
+            self.config.mkdir(mode=0o700)
+            target.write_bytes(applied); target.chmod(0o600)
+            with self.assertRaises(mime_recovery.MimeRecoveryError):
+                mime_recovery.restore()
+            self.assertEqual(target.read_bytes(), applied)
+            self.assertEqual((moved / 'mimeapps.list').read_bytes(), applied)
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED})
+                self.assertEqual(handle.mime_names(), installation_registry.MIME_RECORDS)
+
+    def test_restore_preserves_original_mode(self):
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        target.write_bytes(before); target.chmod(0o640)
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin()
+            target.write_bytes(b'[Default Applications]\ninode/directory=dpane.desktop;\n')
+            target.chmod(0o600)
+            mime_recovery.capture_applied()
+            mime_recovery.restore()
+        self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+
+    def test_extended_attributes_are_not_discarded(self):
+        target = self.config / 'mimeapps.list'
+        target.write_bytes(b'[Default Applications]\ninode/directory=thunar.desktop;\n')
+        target.chmod(0o600)
+        try:
+            os.setxattr(target, 'user.dpane-test', b'keep')
+        except OSError as error:
+            self.skipTest(f'extended attributes unavailable: {error}')
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            with self.assertRaises(mime_recovery.MimeRecoveryError):
+                mime_recovery.begin()
+        self.assertEqual(os.getxattr(target, 'user.dpane-test'), b'keep')
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.mime_names(), set())
+
+    def test_planned_snapshot_rejects_unrelated_change_during_application(self):
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\ntext/plain=editor.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\ntext/plain=editor.desktop;\n'
+        changed = planned.replace(b'editor.desktop', b'external.desktop')
+        target.write_bytes(before); target.chmod(0o600)
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin(planned=planned)
+            target.write_bytes(changed)
+            with self.assertRaises(mime_recovery.MimeRecoveryError):
+                mime_recovery.apply_planned()
+            self.assertEqual(target.read_bytes(), changed)
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                self.assertEqual(handle.read(installation_registry.MIME_APPLIED)[0], planned)
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED})
+                self.assertNotIn(installation_registry.MIME_METADATA, handle.mime_names())
+
+    def test_planned_snapshot_exact_match_can_be_restored_in_isolation(self):
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        target.write_bytes(before); target.chmod(0o600)
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin(planned=planned)
+            mime_recovery.apply_planned()
+            mime_recovery.restore()
+        self.assertEqual(target.read_bytes(), before)
+
+    def test_planned_apply_refuses_unrelated_changes_in_proposed_bytes(self):
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\ntext/plain=editor.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\ntext/plain=external.desktop;\n'
+        target.write_bytes(before); target.chmod(0o600)
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin(planned=planned)
+            with self.assertRaises(mime_recovery.MimeRecoveryError):
+                mime_recovery.apply_planned()
+            self.assertEqual(target.read_bytes(), before)
+            self.assertFalse((self.config / '.dpane-mime-apply').exists())
+
+    def test_planned_apply_restores_initial_absence(self):
+        target = self.config / 'mimeapps.list'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin(planned=planned)
+            mime_recovery.apply_planned()
+            self.assertEqual(target.read_bytes(), planned)
+            mime_recovery.restore()
+            self.assertFalse(target.exists())
+
+    def test_apply_refuses_same_content_file_replacement_and_keeps_journal(self):
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        target.write_bytes(before); target.chmod(0o600)
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin(planned=planned)
+            replacement = self.config / 'replacement'
+            replacement.write_bytes(before); replacement.chmod(0o600)
+            os.replace(replacement, target)
+            with self.assertRaises(mime_recovery.MimeRecoveryError):
+                mime_recovery.apply_planned()
+            self.assertEqual(target.read_bytes(), before)
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED})
+                self.assertEqual(len(handle.mime_names()), 3)
+
+    def test_unknown_mime_temporary_prevents_apply(self):
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        target.write_bytes(before); target.chmod(0o600)
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin(planned=planned)
+            extra = self.config / '.dpane-mime-unknown'
+            extra.write_bytes(b'preserve')
+            with self.assertRaises(mime_recovery.MimeRecoveryError):
+                mime_recovery.apply_planned()
+            self.assertEqual(extra.read_bytes(), b'preserve')
+            self.assertEqual(target.read_bytes(), before)
+
+    def test_restore_refuses_lock_conflict_and_replaced_applied_file(self):
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        target.write_bytes(before); target.chmod(0o600)
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin(planned=planned)
+            mime_recovery.apply_planned()
+            with installation_registry.acquire(shared=True, mime_recovery=True):
+                with self.assertRaises(installation_registry.RegistryError):
+                    mime_recovery.restore()
+            replacement = self.config / 'replacement'
+            replacement.write_bytes(planned); replacement.chmod(0o600)
+            os.replace(replacement, target)
+            with self.assertRaises(mime_recovery.MimeRecoveryError):
+                mime_recovery.restore()
+            self.assertEqual(target.read_bytes(), planned)
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                self.assertEqual(handle.mime_names(), installation_registry.MIME_RECORDS)
+
+    def test_missing_complete_journal_blocks_ordinary_management(self):
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        target.write_bytes(before); target.chmod(0o600)
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin(planned=planned)
+            mime_recovery.apply_planned()
+            records = self.home / '.local/state/dpane-installation-records'
+            for name in installation_registry.MIME_RECORDS:
+                (records / name).unlink()
+            with self.assertRaises(installation_registry.RegistryError):
+                installation_registry.acquire()
+            installer = installation_install.FormalInstaller(Path(self.tmp.name) / 'payload',
+                                                                Path(self.tmp.name) / 'entry')
+            with self.assertRaises(installation_install.InstallationError):
+                installer.update('1.1')
+            self.assertEqual(target.read_bytes(), planned)
+            self.assertFalse((records / installation_registry.PENDING).exists())
+
+    def test_interruption_after_apply_replacement_retains_evidence_and_refuses_capture(self):
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        target.write_bytes(before); target.chmod(0o600)
+        replace = os.replace
+        def interrupt(src, dst, *args, **kwargs):
+            replace(src, dst, *args, **kwargs)
+            if src == '.dpane-mime-apply':
+                raise OSError('injected after target replacement')
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin(planned=planned)
+            with patch.object(mime_recovery.os, 'replace', interrupt):
+                with self.assertRaises(OSError):
+                    mime_recovery.apply_planned()
+            self.assertEqual(target.read_bytes(), planned)
+            with self.assertRaises(mime_recovery.MimeRecoveryError):
+                mime_recovery.capture_applied(planned=True)
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED})
+                self.assertEqual(len(handle.mime_names()), 3)
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery.validate_for_launch(handle)
+
+    def test_launch_validation_accepts_only_a_complete_planned_journal(self):
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        target.write_bytes(before); target.chmod(0o600)
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin(planned=planned)
+            with installation_registry.acquire(shared=True, mime_recovery=True) as handle:
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery.validate_for_launch(handle)
+            mime_recovery.apply_planned()
+            with installation_registry.acquire(shared=True, mime_recovery=True) as handle:
+                mime_recovery.validate_for_launch(handle)
+            metadata = self.home / '.local/state/dpane-installation-records' / installation_registry.MIME_METADATA
+            metadata.write_bytes(b'{}\n')
+            with installation_registry.acquire(shared=True, mime_recovery=True) as handle:
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery.validate_for_launch(handle)
+
+    def test_launch_rejects_legacy_unplanned_capture(self):
+        target = self.config / 'mimeapps.list'
+        target.write_bytes(b'[Default Applications]\ninode/directory=thunar.desktop;\n')
+        target.chmod(0o600)
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin()
+            target.write_bytes(b'[Default Applications]\ninode/directory=dpane.desktop;\n')
+            mime_recovery.capture_applied()
+            with installation_registry.acquire(shared=True, mime_recovery=True) as handle:
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery.validate_for_launch(handle)
+            with patch.object(mime_recovery, 'ALLOW_LEGACY_FOR_TEST', False):
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery.restore()
+            self.assertEqual(target.read_bytes(), b'[Default Applications]\ninode/directory=dpane.desktop;\n')
+
+    def test_altered_metadata_is_not_authorized_by_snapshot_hashes(self):
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        target.write_bytes(before); target.chmod(0o600)
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin(planned=planned)
+            mime_recovery.apply_planned()
+            records = self.home / '.local/state/dpane-installation-records'
+            prepare = records / installation_registry.MIME_PREPARE
+            metadata = records / installation_registry.MIME_METADATA
+            prepare_value = json.loads(prepare.read_bytes())
+            metadata_value = json.loads(metadata.read_bytes())
+            prepare_value['before_mode'] = 0o640
+            metadata_value['before_mode'] = 0o640
+            prepare.write_bytes(mime_recovery._json(prepare_value))
+            metadata.write_bytes(mime_recovery._json(metadata_value))
+            with self.assertRaises(mime_recovery.MimeRecoveryError):
+                mime_recovery.restore()
+            self.assertEqual(target.read_bytes(), planned)
+
+    def test_cleanup_can_resume_after_a_synced_record_removal(self):
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        target.write_bytes(before); target.chmod(0o600)
+        remove = installation_registry.RegistryHandle.remove_mime
+        def interrupt(handle, name, expected):
+            remove(handle, name, expected)
+            if name == installation_registry.MIME_APPLIED:
+                raise OSError('injected after synced cleanup')
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin(planned=planned)
+            mime_recovery.apply_planned()
+            with patch.object(installation_registry.RegistryHandle, 'remove_mime', interrupt):
+                with self.assertRaises(OSError):
+                    mime_recovery.restore()
+            self.assertEqual(target.read_bytes(), before)
+            with self.assertRaises(installation_registry.RegistryError):
+                installation_registry.acquire()
+            mime_recovery.finalize_cleanup()
+            with installation_registry.acquire() as handle:
+                self.assertEqual(handle.mime_names(), set())
+            mime_recovery.finalize_cleanup()
+
+    def test_cleanup_refuses_changed_restored_target(self):
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        target.write_bytes(before); target.chmod(0o600)
+        remove = installation_registry.RegistryHandle.remove_mime
+        def interrupt(handle, name, expected):
+            remove(handle, name, expected)
+            raise OSError('injected after synced cleanup')
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin(planned=planned)
+            mime_recovery.apply_planned()
+            with patch.object(installation_registry.RegistryHandle, 'remove_mime', interrupt):
+                with self.assertRaises(OSError):
+                    mime_recovery.restore()
+            changed = before + b'text/plain=editor.desktop;\n'
+            target.write_bytes(changed)
+            with self.assertRaises(mime_recovery.MimeRecoveryError):
+                mime_recovery.finalize_cleanup()
+            self.assertEqual(target.read_bytes(), changed)
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                self.assertTrue(handle.mime_names())
+
+    def test_cleanup_resumes_at_every_synced_removal_boundary(self):
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        remove = installation_registry.RegistryHandle.remove_mime
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            for boundary in mime_recovery._CLEANUP_ORDER:
+                with self.subTest(boundary=boundary):
+                    target.write_bytes(before); target.chmod(0o600)
+                    mime_recovery.begin(planned=planned)
+                    mime_recovery.apply_planned()
+                    def interrupt(handle, name, expected):
+                        remove(handle, name, expected)
+                        if name == boundary:
+                            raise OSError('injected after synced cleanup')
+                    with patch.object(installation_registry.RegistryHandle, 'remove_mime', interrupt):
+                        with self.assertRaises(OSError):
+                            mime_recovery.restore()
+                    mime_recovery.finalize_cleanup()
+                    self.assertEqual(target.read_bytes(), before)
+                    with installation_registry.acquire() as handle:
+                        self.assertFalse(handle.mime_names())
+
+    def test_unstarted_restore_can_be_cancelled_only_while_target_is_unchanged(self):
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        target.write_bytes(before); target.chmod(0o600)
+        create = installation_registry.RegistryHandle.create
+        def interrupt(handle, name, data):
+            create(handle, name, data)
+            if name == installation_registry.PENDING:
+                raise OSError('injected after pending sync')
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin(planned=planned)
+            mime_recovery.apply_planned()
+            with patch.object(installation_registry.RegistryHandle, 'create', interrupt):
+                with self.assertRaises(OSError):
+                    mime_recovery.restore()
+            changed = planned + b'text/plain=editor.desktop;\n'
+            target.write_bytes(changed)
+            with self.assertRaises(mime_recovery.MimeRecoveryError):
+                mime_recovery.cancel_unstarted_restore()
+            self.assertEqual(target.read_bytes(), changed)
+            target.write_bytes(planned)
+            mime_recovery.cancel_unstarted_restore()
+            mime_recovery.restore()
+        self.assertEqual(target.read_bytes(), before)
+
+    def test_interruption_after_restore_replacement_refuses_unstarted_cancel(self):
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        target.write_bytes(before); target.chmod(0o600)
+        replace = os.replace
+        def interrupt(src, dst, *args, **kwargs):
+            replace(src, dst, *args, **kwargs)
+            if src.startswith('.dpane-mime-') and dst == 'mimeapps.list':
+                raise OSError('injected after restore replacement')
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin(planned=planned)
+            mime_recovery.apply_planned()
+            with patch.object(mime_recovery.os, 'replace', interrupt):
+                with self.assertRaises(OSError):
+                    mime_recovery.restore()
+            self.assertEqual(target.read_bytes(), before)
+            with self.assertRaises(mime_recovery.MimeRecoveryError):
+                mime_recovery.cancel_unstarted_restore()
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED, installation_registry.PENDING})
+                self.assertEqual(handle.mime_names(), installation_registry.MIME_RECORDS)
+
+    def test_restore_sync_and_publication_failures_retain_evidence(self):
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        real_sync, real_unlink = os.fsync, os.unlink
+        real_create = installation_registry.RegistryHandle.create
+        for stage in ('temporary-sync', 'target-sync', 'transition-created', 'pending-cleanup'):
+            with self.subTest(stage=stage):
+                root = Path(self.tmp.name) / ('fault-' + stage)
+                home, config = root / 'home', root / 'config'
+                root.mkdir(mode=0o700)
+                home.mkdir(mode=0o700); config.mkdir(mode=0o700)
+                target = config / 'mimeapps.list'
+                target.write_bytes(before); target.chmod(0o600)
+                payload, entry = Path(self.tmp.name) / 'payload', Path(self.tmp.name) / 'entry'
+                account = SimpleNamespace(pw_dir=str(home))
+                with patch.object(installation_paths.pwd, 'getpwuid', return_value=account), \
+                        patch.dict(os.environ, {'XDG_CONFIG_HOME': str(config)}, clear=False):
+                    installation_install.FormalInstaller(payload, entry).install('1.0')
+                    mime_recovery.begin(planned=planned)
+                    mime_recovery.apply_planned()
+                    triggered = []
+                    def sync(fd):
+                        path = os.readlink(f'/proc/self/fd/{fd}')
+                        fail = (stage == 'temporary-sync' and '/.dpane-mime-' in path
+                                or stage == 'target-sync' and path == str(config)
+                                and target.exists() and target.read_bytes() == before)
+                        if fail and not triggered:
+                            triggered.append(stage)
+                            raise OSError('injected fsync failure')
+                        return real_sync(fd)
+                    def create(handle, name, data):
+                        real_create(handle, name, data)
+                        if stage == 'transition-created' and name == installation_registry.TRANSITION:
+                            triggered.append(stage)
+                            raise OSError('injected transition interruption')
+                    def unlink(name, *args, **kwargs):
+                        if stage == 'pending-cleanup' and name == installation_registry.PENDING:
+                            triggered.append(stage)
+                            raise OSError('injected pending cleanup failure')
+                        return real_unlink(name, *args, **kwargs)
+                    with patch.object(os, 'fsync', sync), patch.object(os, 'unlink', unlink), \
+                            patch.object(installation_registry.RegistryHandle, 'create', create):
+                        with self.assertRaises((OSError, installation_registry.RegistryError)):
+                            mime_recovery.restore()
+                    self.assertEqual(triggered, [stage])
+                    self.assertIn(target.read_bytes(), (before, planned))
+                    with installation_registry.acquire(mime_recovery=True) as handle:
+                        self.assertIn(installation_registry.COMMITTED, handle.names())
+                        self.assertTrue(handle.mime_names())
+
+    def test_each_restore_fsync_failure_preserves_a_recognizable_state(self):
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        real_sync = os.fsync
+        payload, entry = Path(self.tmp.name) / 'payload', Path(self.tmp.name) / 'entry'
+        def trial(number, fail_at, absent):
+            root = Path(self.tmp.name) / f'fsync-{absent}-{number}'
+            root.mkdir(mode=0o700)
+            home, config = root / 'home', root / 'config'
+            home.mkdir(mode=0o700); config.mkdir(mode=0o700)
+            target = config / 'mimeapps.list'
+            if not absent:
+                target.write_bytes(before); target.chmod(0o600)
+            with patch.object(installation_paths.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=str(home))), \
+                    patch.dict(os.environ, {'XDG_CONFIG_HOME': str(config)}, clear=False):
+                installation_install.FormalInstaller(payload, entry).install('1.0')
+                mime_recovery.begin(planned=planned)
+                mime_recovery.apply_planned()
+                count = [0]
+                def sync(fd):
+                    count[0] += 1
+                    if count[0] == fail_at:
+                        raise OSError('injected fsync boundary')
+                    return real_sync(fd)
+                with patch.object(os, 'fsync', sync):
+                    if fail_at is None:
+                        mime_recovery.restore()
+                    else:
+                        with self.assertRaises((OSError, installation_registry.RegistryError,
+                                                installation_paths.InstallationPathError,
+                                                mime_recovery.MimeRecoveryError)):
+                            mime_recovery.restore()
+                if fail_at is not None:
+                    self.assertEqual(count[0], fail_at)
+                    current = target.read_bytes() if target.exists() else None
+                    self.assertIn(current, ((None if absent else before), planned))
+                    with installation_registry.acquire(mime_recovery=True) as handle:
+                        self.assertIn(installation_registry.COMMITTED, handle.names())
+                        record = json.loads(handle.read(installation_registry.COMMITTED)[0])
+                        remaining = handle.mime_names()
+                        if record['operation'] == 'mime-change':
+                            self.assertEqual(remaining, installation_registry.MIME_RECORDS)
+                        else:
+                            self.assertEqual(record['operation'], 'mime-restore')
+                            self.assertIn(remaining, [set(mime_recovery._CLEANUP_ORDER[i:])
+                                                      for i in range(len(mime_recovery._CLEANUP_ORDER) + 1)])
+                return count[0]
+        for absent in (False, True):
+            total = trial('baseline', None, absent)
+            for index in range(1, total + 1):
+                with self.subTest(absent=absent, fsync=index, total=total):
+                    trial(index, index, absent)
+
+    def test_each_prepare_and_apply_fsync_failure_stops_safely(self):
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        real_sync = os.fsync
+        payload, entry = Path(self.tmp.name) / 'payload', Path(self.tmp.name) / 'entry'
+        def trial(phase, number, fail_at, absent):
+            root = Path(self.tmp.name) / f'{phase}-fsync-{absent}-{number}'
+            root.mkdir(mode=0o700)
+            home, config = root / 'home', root / 'config'
+            home.mkdir(mode=0o700); config.mkdir(mode=0o700)
+            target = config / 'mimeapps.list'
+            if not absent:
+                target.write_bytes(before); target.chmod(0o600)
+            with patch.object(installation_paths.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=str(home))), \
+                    patch.dict(os.environ, {'XDG_CONFIG_HOME': str(config)}, clear=False):
+                installation_install.FormalInstaller(payload, entry).install('1.0')
+                if phase == 'apply':
+                    mime_recovery.begin(planned=planned)
+                count = [0]
+                def sync(fd):
+                    count[0] += 1
+                    if count[0] == fail_at:
+                        raise OSError('injected fsync boundary')
+                    return real_sync(fd)
+                def operation():
+                    if phase == 'prepare':
+                        mime_recovery.begin(planned=planned)
+                    else:
+                        mime_recovery.apply_planned()
+                with patch.object(os, 'fsync', sync):
+                    if fail_at is None:
+                        operation()
+                    else:
+                        with self.assertRaises((OSError, installation_registry.RegistryError,
+                                                installation_paths.InstallationPathError,
+                                                mime_recovery.MimeRecoveryError)):
+                            operation()
+                if fail_at is not None:
+                    self.assertEqual(count[0], fail_at)
+                    current = target.read_bytes() if target.exists() else None
+                    self.assertIn(current, ((None if absent else before), planned))
+                    if phase == 'prepare':
+                        self.assertEqual(current, None if absent else before)
+                    with installation_registry.acquire(mime_recovery=True) as handle:
+                        self.assertIn(installation_registry.COMMITTED, handle.names())
+                        if handle.mime_names():
+                            try:
+                                mime_recovery.validate_for_launch(handle)
+                            except mime_recovery.MimeRecoveryError:
+                                pass
+                            else:
+                                self.assertEqual(current, planned)
+                                self.assertEqual(handle.mime_names(), installation_registry.MIME_RECORDS)
+                return count[0]
+        for phase in ('prepare', 'apply'):
+            for absent in (False, True):
+                total = trial(phase, 'baseline', None, absent)
+                for index in range(1, total + 1):
+                    with self.subTest(phase=phase, absent=absent, fsync=index, total=total):
+                        trial(phase, index, index, absent)
+
+    def test_process_death_preserves_major_apply_restore_and_cleanup_boundaries(self):
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        payload, entry = Path(self.tmp.name) / 'payload', Path(self.tmp.name) / 'entry'
+        for stage in ('apply-replaced', 'restore-replaced', 'transition-created',
+                      'committed-replaced', 'cleanup-removed'):
+            with self.subTest(stage=stage):
+                root = Path(self.tmp.name) / ('death-' + stage)
+                root.mkdir(mode=0o700)
+                home, config = root / 'home', root / 'config'
+                home.mkdir(mode=0o700); config.mkdir(mode=0o700)
+                target = config / 'mimeapps.list'
+                target.write_bytes(before); target.chmod(0o600)
+                with patch.object(installation_paths.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=str(home))), \
+                        patch.dict(os.environ, {'XDG_CONFIG_HOME': str(config)}, clear=False):
+                    installation_install.FormalInstaller(payload, entry).install('1.0')
+                    mime_recovery.begin(planned=planned)
+                    if stage != 'apply-replaced':
+                        mime_recovery.apply_planned()
+                    child = os.fork()
+                    if child == 0:
+                        real_replace = os.replace
+                        real_create = installation_registry.RegistryHandle.create
+                        real_remove = installation_registry.RegistryHandle.remove_mime
+                        def replace(src, dst, *args, **kwargs):
+                            real_replace(src, dst, *args, **kwargs)
+                            if (stage == 'apply-replaced' and src == '.dpane-mime-apply'
+                                    or stage == 'restore-replaced' and src.startswith('.dpane-mime-')
+                                    and dst == 'mimeapps.list'
+                                    or stage == 'committed-replaced' and src == installation_registry.TRANSITION):
+                                os._exit(97)
+                        def create(handle, name, data):
+                            real_create(handle, name, data)
+                            if stage == 'transition-created' and name == installation_registry.TRANSITION:
+                                os._exit(97)
+                        def remove(handle, name, expected):
+                            real_remove(handle, name, expected)
+                            if stage == 'cleanup-removed':
+                                os._exit(97)
+                        with patch.object(os, 'replace', replace), \
+                                patch.object(installation_registry.RegistryHandle, 'create', create), \
+                                patch.object(installation_registry.RegistryHandle, 'remove_mime', remove):
+                            if stage == 'apply-replaced':
+                                mime_recovery.apply_planned()
+                            else:
+                                mime_recovery.restore()
+                        os._exit(98)
+                    _pid, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 97)
+                    self.assertIn(target.read_bytes(), (before, planned))
+                    with installation_registry.acquire(mime_recovery=True) as handle:
+                        self.assertIn(installation_registry.COMMITTED, handle.names())
+                        self.assertTrue(handle.mime_names())
+                    if stage in ('committed-replaced', 'cleanup-removed'):
+                        mime_recovery.finalize_cleanup()
+                        self.assertEqual(target.read_bytes(), before)
+                        with installation_registry.acquire() as handle:
+                            self.assertFalse(handle.mime_names())
 
     def test_user_change_to_target_is_not_overwritten(self):
         target = self.config / 'mimeapps.list'
@@ -252,7 +856,7 @@ class MimeRecoveryTests(unittest.TestCase):
             'os.stat = lambda *a, **kw: _normalize(_real_stat(*a, **kw))\n'
             'os.fstat = lambda fd: _normalize(_real_fstat(fd))\n'))
         recovery = admin / 'mime_recovery.py'
-        source_text = recovery.read_text().replace('ENABLED = False', 'ENABLED = True')
+        source_text = recovery.read_text()
         recovery.write_text(source_text.replace('io.github.tuyomori_cyber.Dpane.desktop', 'dpane.desktop'))
         env = dict(os.environ, XDG_CONFIG_HOME=str(self.config))
         target = self.config / 'mimeapps.list'
@@ -261,12 +865,35 @@ class MimeRecoveryTests(unittest.TestCase):
         def run(command):
             return subprocess.run([str(admin / 'dpane-admin'), command], env=env,
                                   capture_output=True, text=True, timeout=10)
-        self.assertEqual(run('begin-default-file-manager-change').returncode, 0)
-        target.write_bytes(b'[Default Applications]\ninode/directory=dpane.desktop;\n')
-        self.assertEqual(run('capture-default-file-manager-change').returncode, 0)
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        with patch.dict(os.environ, env, clear=True):
+            mime_recovery.begin(planned=planned)
+            mime_recovery.apply_planned()
+        committed = self.home / '.local/state/dpane-installation-records' / installation_registry.COMMITTED
+        committed_bytes = committed.read_bytes()
+        unknown = json.loads(committed_bytes)
+        unknown['mime_recovery']['schema'] = 99
+        committed.write_bytes(mime_recovery._json(unknown))
+        refused = run('restore-default-file-manager')
+        self.assertEqual(refused.returncode, 3)
+        self.assertEqual(target.read_bytes(), planned)
+        committed.write_bytes(committed_bytes)
         shutil.rmtree(self.home / '.local/lib/dpane/runtime')
         restored = run('restore-default-file-manager')
         self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertEqual(target.read_bytes(), original)
+        remove = installation_registry.RegistryHandle.remove_mime
+        def interrupt(handle, name, expected):
+            remove(handle, name, expected)
+            raise OSError('injected cleanup interruption')
+        with patch.dict(os.environ, env, clear=True):
+            mime_recovery.begin(planned=planned)
+            mime_recovery.apply_planned()
+            with patch.object(installation_registry.RegistryHandle, 'remove_mime', interrupt):
+                with self.assertRaises(OSError):
+                    mime_recovery.restore()
+        finalized = run('finalize-default-file-manager-restore')
+        self.assertEqual(finalized.returncode, 0, finalized.stderr)
         self.assertEqual(target.read_bytes(), original)
 
     def test_capture_rejects_another_file_manager_and_keeps_prepare(self):

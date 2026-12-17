@@ -12,6 +12,7 @@ from unittest.mock import patch
 import installation_install
 import installation_registry
 import installation_paths
+import mime_recovery
 
 
 class FormalInstallationTests(unittest.TestCase):
@@ -73,6 +74,90 @@ class FormalInstallationTests(unittest.TestCase):
             installer.update('1.1')
         self.assertEqual(snapshot.read_bytes(), b'partial')
         self.assertFalse((directory / 'operation.pending').exists())
+
+    def test_formal_entry_accepts_complete_planned_mime_journal_only(self):
+        builder_path = Path(__file__).parents[1] / 'packaging/release/build_payload.py'
+        spec = importlib.util.spec_from_file_location('mime_entry_builder', builder_path)
+        builder = importlib.util.module_from_spec(spec); spec.loader.exec_module(builder)
+        formal_entry = Path(self.tmp.name) / 'formal-entry'
+        builder.build_entry_candidate(formal_entry, None, formal=True)
+        paths = formal_entry / 'installation_paths.py'
+        paths.write_text(paths.read_text() + (
+            '\nfrom types import SimpleNamespace\n'
+            f'pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(self.home)!r})\n'
+            '_real_stat, _real_fstat = os.stat, os.fstat\n'
+            '_mapped_uid = _real_stat("/").st_uid\n'
+            'def _normalize(info):\n'
+            '    if _mapped_uid not in (0, os.getuid()) and info.st_uid == _mapped_uid:\n'
+            '        values = list(info); values[4] = 0; return os.stat_result(values)\n'
+            '    return info\n'
+            'os.stat = lambda *a, **kw: _normalize(_real_stat(*a, **kw))\n'
+            'os.fstat = lambda fd: _normalize(_real_fstat(fd))\n'))
+        config = Path(self.tmp.name) / 'xdg-config'
+        config.mkdir(mode=0o700)
+        target = config / 'mimeapps.list'
+        target.write_bytes(b'[Default Applications]\ninode/directory=thunar.desktop;\n')
+        target.chmod(0o600)
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), HOME='/unused', PYTHONPATH='')
+        installer = installation_install.FormalInstaller(self.payload, formal_entry)
+        installer.install('1.0')
+        def launch():
+            return subprocess.run([str(self.home / '.local/bin/dpane')], cwd=self.home,
+                                  env=env, capture_output=True, text=True, timeout=10)
+        with patch.dict(os.environ, env, clear=True), patch.object(mime_recovery, 'ENABLED', True), \
+                patch.object(mime_recovery, 'APPLY_ENABLED', True), \
+                patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'):
+            mime_recovery.begin(planned=planned)
+            self.assertEqual(launch().returncode, 3)
+            mime_recovery.apply_planned()
+            result = launch()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            snapshot = self.home / '.local/state/dpane-installation-records' / installation_registry.MIME_APPLIED
+            snapshot.write_bytes(b'corrupted')
+            self.assertEqual(launch().returncode, 3)
+            self.assertEqual(target.read_bytes(), planned)
+
+    def test_formal_entry_rejects_unsupported_mime_reference_format(self):
+        builder_path = Path(__file__).parents[1] / 'packaging/release/build_payload.py'
+        spec = importlib.util.spec_from_file_location('old_mime_entry_builder', builder_path)
+        builder = importlib.util.module_from_spec(spec); spec.loader.exec_module(builder)
+        formal_entry = Path(self.tmp.name) / 'old-entry'
+        builder.build_entry_candidate(formal_entry, None, formal=True)
+        paths = formal_entry / 'installation_paths.py'
+        paths.write_text(paths.read_text() + (
+            '\nfrom types import SimpleNamespace\n'
+            f'pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(self.home)!r})\n'
+            '_real_stat, _real_fstat = os.stat, os.fstat\n'
+            '_mapped_uid = _real_stat("/").st_uid\n'
+            'def _normalize(info):\n'
+            '    if _mapped_uid not in (0, os.getuid()) and info.st_uid == _mapped_uid:\n'
+            '        values = list(info); values[4] = 0; return os.stat_result(values)\n'
+            '    return info\n'
+            'os.stat = lambda *a, **kw: _normalize(_real_stat(*a, **kw))\n'
+            'os.fstat = lambda fd: _normalize(_real_fstat(fd))\n'))
+        validator = formal_entry / 'installation_operation.py'
+        source = validator.read_text()
+        self.assertIn('not in (1, 2, 3)', source)
+        validator.write_text(source.replace('not in (1, 2, 3)', 'not in (1,)'))
+        config = Path(self.tmp.name) / 'xdg-config'
+        config.mkdir(mode=0o700)
+        target = config / 'mimeapps.list'
+        target.write_bytes(b'[Default Applications]\ninode/directory=thunar.desktop;\n')
+        target.chmod(0o600)
+        planned = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), HOME='/unused', PYTHONPATH='')
+        installation_install.FormalInstaller(self.payload, formal_entry).install('1.0')
+        with patch.dict(os.environ, env, clear=True), patch.object(mime_recovery, 'ENABLED', True), \
+                patch.object(mime_recovery, 'APPLY_ENABLED', True), \
+                patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'):
+            mime_recovery.begin(planned=planned)
+            mime_recovery.apply_planned()
+            result = subprocess.run([str(self.home / '.local/bin/dpane')], cwd=self.home,
+                                    env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 3)
+            self.assertIn('MIME', result.stderr)
+            self.assertEqual(target.read_bytes(), planned)
 
     def test_initial_config_directory_is_pinned_across_xdg_changes_and_update(self):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
