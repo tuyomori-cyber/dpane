@@ -48,9 +48,21 @@ def main(arguments: list[str]) -> int:
         cwd = os.getcwd()
         bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         if _owner(bus) is None:
+            # The installed formal entry supplies this descriptor only while
+            # it holds a verified shared installation lock.  Passing it to
+            # the GUI makes that lock survive this short-lived CLI client;
+            # ordinary development launches have no such environment value.
+            lock_fd = os.environ.get("DPANE_INSTALL_LOCK_FD")
+            pass_fds = ()
+            if lock_fd is not None:
+                if not lock_fd.isdecimal():
+                    raise ValueError("インストールロック記述子が不正です")
+                descriptor = int(lock_fd)
+                os.fstat(descriptor)
+                pass_fds = (descriptor,)
             subprocess.Popen([sys.executable, str(Path(__file__).with_name("dpane")), "--dpane-internal-gui"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             start_new_session=True)
+                             start_new_session=True, pass_fds=pass_fds)
         deadline = time.monotonic() + 10
         destination = None
         while time.monotonic() < deadline:

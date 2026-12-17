@@ -23,40 +23,58 @@ def main():
     try:
         layout = release_layout()
         with acquire(shared=True) as handle:
+            # ``dpane <path>`` is a short-lived CLI client which starts the
+            # GUI in a child process when necessary.  Pass this already-held
+            # descriptor through that single handoff so the child keeps the
+            # shared lifecycle lock for the GUI lifetime.  The environment is
+            # restored before this entry returns and ordinary launchers never
+            # opt into the handoff.
+            lock_fd = handle.lock_fd
+            was_inheritable = os.get_inheritable(lock_fd)
+            previous_lock_fd = os.environ.get('DPANE_INSTALL_LOCK_FD')
+            os.set_inheritable(lock_fd, True)
+            os.environ['DPANE_INSTALL_LOCK_FD'] = str(lock_fd)
             names = handle.names()
-            if names == {'operation.committed', 'operation.pending'}:
-                # A byte-identical P is only deferred post-commit cleanup.
-                # Launch never removes it; an administrator must do that
-                # explicitly under the exclusive lock.
-                if (handle.read('operation.pending')[0]
-                        != handle.read('operation.committed')[0]):
-                    raise LaunchError('未完了または不明な操作記録があります')
-            elif names != {'operation.committed'}:
-                raise LaunchError('未完了または不明な操作記録があります')
-            record = parse(handle.read('operation.committed')[0], parent=layout.parent,
-                           forwarder_dir=layout.forwarder_dir)
-            if record['operation'] == 'uninstall':
-                raise LaunchError('削除済みの配置は起動できません')
-            validate_recorded_entry(layout.parent / 'entry', record['contract'])
-            validate_install_candidate(layout.parent / 'runtime', record['contract']['version'],
-                                       record['runtime_files'])
-            versions = layout.parent / 'runtime/versions'
-            if set(path.name for path in versions.iterdir()) != {
-                    record['contract']['version'], *record['retained']}:
-                raise LaunchError('保持版一覧が確定記録と一致しません')
-            versions_fd = os.open(versions, DIR_FLAGS)
             try:
-                for name, files in record['retained'].items():
-                    if _validate_version(versions_fd, name) != files:
-                        raise LaunchError('保持版の内容が確定記録と一致しません')
+                if names == {'operation.committed', 'operation.pending'}:
+                    # A byte-identical P is only deferred post-commit cleanup.
+                    # Launch never removes it; an administrator must do that
+                    # explicitly under the exclusive lock.
+                    if (handle.read('operation.pending')[0]
+                            != handle.read('operation.committed')[0]):
+                        raise LaunchError('未完了または不明な操作記録があります')
+                elif names != {'operation.committed'}:
+                    raise LaunchError('未完了または不明な操作記録があります')
+                record = parse(handle.read('operation.committed')[0], parent=layout.parent,
+                               forwarder_dir=layout.forwarder_dir)
+                if record['operation'] == 'uninstall':
+                    raise LaunchError('削除済みの配置は起動できません')
+                validate_recorded_entry(layout.parent / 'entry', record['contract'])
+                validate_install_candidate(layout.parent / 'runtime', record['contract']['version'],
+                                           record['runtime_files'])
+                versions = layout.parent / 'runtime/versions'
+                if set(path.name for path in versions.iterdir()) != {
+                        record['contract']['version'], *record['retained']}:
+                    raise LaunchError('保持版一覧が確定記録と一致しません')
+                versions_fd = os.open(versions, DIR_FLAGS)
+                try:
+                    for name, files in record['retained'].items():
+                        if _validate_version(versions_fd, name) != files:
+                            raise LaunchError('保持版の内容が確定記録と一致しません')
+                finally:
+                    os.close(versions_fd)
+                main_file = layout.parent / 'runtime/versions' / record['contract']['version'] / 'dpane'
+                if not main_file.is_file():
+                    raise RuntimeError('起動対象がありません')
+                sys.path.insert(0, str(main_file.parent))
+                sys.argv[0] = str(main_file)
+                runpy.run_path(sys.argv[0], run_name='__main__')
             finally:
-                os.close(versions_fd)
-            main_file = layout.parent / 'runtime/versions' / record['contract']['version'] / 'dpane'
-            if not main_file.is_file():
-                raise RuntimeError('起動対象がありません')
-            sys.path.insert(0, str(main_file.parent))
-            sys.argv[0] = str(main_file)
-            runpy.run_path(sys.argv[0], run_name='__main__')
+                os.set_inheritable(lock_fd, was_inheritable)
+                if previous_lock_fd is None:
+                    os.environ.pop('DPANE_INSTALL_LOCK_FD', None)
+                else:
+                    os.environ['DPANE_INSTALL_LOCK_FD'] = previous_lock_fd
     except (EntryError, LaunchError, OperationRecordError, InstallationPathError,
             RegistryError, OSError, RuntimeError) as error:
         print(f'Dpane: 起動できません: {error}', file=sys.stderr)
