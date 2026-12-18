@@ -1,4 +1,5 @@
 import hashlib
+import errno
 import os
 from pathlib import Path
 import subprocess
@@ -532,6 +533,223 @@ class FormalInstallationTests(unittest.TestCase):
             mime_recovery.restore_candidate_registration()
             self.assertEqual(target.read_bytes(), before)
             self.assertFalse((apps / 'dpane.desktop').exists())
+
+    def _initial_storage_failure(self, number):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        with patch.object(installation_install, '_copy_tree', side_effect=OSError(number, 'injected')):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.install('1.0', candidate_required=True)
+        with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+            self.assertEqual(handle.names(), {installation_registry.PENDING, installation_registry.CANDIDATE_PENDING})
+        self.assertFalse((self.home / '.local/lib/dpane/entry').exists())
+        self.assertFalse((self.home / '.local/bin/dpane').exists())
+
+    def test_initial_enospc_preserves_pending(self):
+        self._initial_storage_failure(errno.ENOSPC)
+
+    def test_initial_read_only_failure_preserves_pending(self):
+        self._initial_storage_failure(errno.EROFS)
+
+    def test_initial_permission_failure_preserves_pending(self):
+        self._initial_storage_failure(errno.EACCES)
+
+    def test_reinstall_rejects_lock_and_inconsistent_uninstall_record(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        installer.uninstall()
+        self._candidate('1.1')
+        with installation_registry.acquire(shared=True):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.reinstall('1.1')
+        path = self.home / '.local/state/dpane-installation-records/operation.committed'
+        original = path.read_bytes()
+        record = json.loads(original)
+        files = record['uninstall']['versions']['1.0']
+        first = next(name for name, value in files.items() if value['type'] == 'file')
+        files[first]['sha256'] = '0' * 64
+        damaged = (json.dumps(record, sort_keys=True, separators=(',', ':')) + '\n').encode()
+        path.write_bytes(damaged)
+        with self.assertRaises(installation_install.InstallationError):
+            installer.reinstall('1.1')
+        self.assertEqual(path.read_bytes(), damaged)
+        self.assertFalse((self.home / '.local/lib/dpane/entry').exists())
+        self.assertFalse((self.home / '.local/bin/dpane').exists())
+
+    def _reinstall_scenario(self, complete=False):
+        root = Path(self.tmp.name)
+        data, config, empty = root / 'data', root / 'config', root / 'empty'
+        for path in (data, config, empty):
+            path.mkdir(mode=0o700)
+        apps = data / 'applications'
+        apps.mkdir(mode=0o700)
+        (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                           'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+        target = config / 'mimeapps.list'
+        target.write_bytes(b'[Default Applications]\ninode/directory=other.desktop;\n')
+        target.chmod(0o600)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+        with patch.dict(os.environ, env, clear=True), patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            installer.install_with_candidate('1.0')
+            settings = config / 'dpane'
+            settings.mkdir(mode=0o700)
+            (settings / 'bookmarks.json').write_text('{\"version\": 1, \"bookmarks\": []}')
+            (settings / 'bookmarks.json').chmod(0o600)
+            installer.uninstall()
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                removed = handle.read(installation_registry.COMMITTED)
+            self._candidate('1.1')
+            foreign = self.home / '.local/lib/dpane/entry'
+            foreign.mkdir()
+            (foreign / 'keep').write_text('foreign')
+            with self.assertRaises(installation_install.InstallationError):
+                installer.reinstall('1.1')
+            self.assertEqual((foreign / 'keep').read_text(), 'foreign')
+            (foreign / 'keep').unlink()
+            foreign.rmdir()
+            interruption = (patch.object(installation_registry.RegistryHandle, 'commit_staged',
+                                         side_effect=OSError('interrupted')) if complete else
+                            patch.object(installer, '_populate_initial_install', side_effect=OSError('interrupted')))
+            with interruption:
+                with self.assertRaises(installation_install.InstallationError):
+                    installer.reinstall('1.1')
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED, installation_registry.PENDING,
+                                                   installation_registry.CANDIDATE_PENDING})
+                self.assertEqual(handle.read(installation_registry.COMMITTED), removed)
+            import shutil
+            shutil.copytree(self.payload, root / 'runtime')
+            admin = self._independent_admin()
+            recovery = admin / 'mime_recovery.py'
+            recovery.write_text(recovery.read_text().replace(
+                "DESKTOP_ID = 'io.github.tuyomori_cyber.Dpane.desktop'", "DESKTOP_ID = 'dpane.desktop'"))
+            result = subprocess.run([str(admin / 'dpane-admin'), 'resume-install'],
+                                    cwd=self.home, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'),
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                mime_recovery.validate_for_launch(handle)
+                record = json.loads(handle.read(installation_registry.COMMITTED)[0])
+                self.assertEqual(record['config_directory'], str(settings))
+                self.assertEqual(record['contract']['version'], '1.1')
+            self.assertEqual((settings / 'bookmarks.json').read_text(), '{\"version\": 1, \"bookmarks\": []}')
+            self.assertTrue((apps / 'dpane.desktop').exists())
+            self.assertNotEqual(removed[0], json.dumps(record).encode())
+            installer.uninstall()
+            self.assertEqual((settings / 'bookmarks.json').read_text(), '{\"version\": 1, \"bookmarks\": []}')
+            result = subprocess.run([str(admin / 'dpane-admin'), 'reinstall', '--version', '1.1'],
+                                    cwd=self.home, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'),
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((apps / 'dpane.desktop').exists())
+            self.assertEqual((settings / 'bookmarks.json').read_text(), '{\"version\": 1, \"bookmarks\": []}')
+
+    def test_reinstall_resumes_before_placement_and_preserves_settings(self):
+        self._reinstall_scenario()
+
+    def test_reinstall_resumes_complete_placement_and_preserves_settings(self):
+        self._reinstall_scenario(complete=True)
+
+    def _resume_initial_install_scenario(self, complete=False, process_exit=False):
+        root = Path(self.tmp.name)
+        data, config, empty = root / 'data', root / 'config', root / 'empty'
+        for path in (data, config, empty):
+            path.mkdir(mode=0o700)
+        apps = data / 'applications'
+        apps.mkdir(mode=0o700)
+        (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                           'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+        target = config / 'mimeapps.list'
+        target.write_bytes(b'[Default Applications]\ninode/directory=other.desktop;\n')
+        target.chmod(0o600)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+        with patch.dict(os.environ, env, clear=True), patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            if process_exit:
+                child = os.fork()
+                if child == 0:
+                    interruption = (patch.object(installation_registry.RegistryHandle, 'commit_staged',
+                                                 side_effect=lambda *args: os._exit(71)) if complete else
+                                    patch.object(installer, '_populate_initial_install',
+                                                 side_effect=lambda *args: os._exit(71)))
+                    with interruption:
+                        installer.install_with_candidate('1.0')
+                    os._exit(72)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 71)
+            else:
+                interruption = (patch.object(installation_registry.RegistryHandle, 'commit_staged',
+                                             side_effect=OSError('interrupted')) if complete else
+                                patch.object(installer, '_populate_initial_install', side_effect=OSError('interrupted')))
+                with interruption:
+                    with self.assertRaises(installation_install.InstallationError):
+                        installer.install_with_candidate('1.0')
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.PENDING, installation_registry.CANDIDATE_PENDING})
+                original = handle.read(installation_registry.PENDING)
+            extra = self.home / '.local/lib/dpane/entry'
+            if not complete:
+                extra.mkdir()
+            (extra / 'unknown').write_text('keep')
+            with self.assertRaises(installation_install.InstallationError):
+                installer.resume_install()
+            self.assertEqual((extra / 'unknown').read_text(), 'keep')
+            (extra / 'unknown').unlink()
+            if not complete:
+                extra.rmdir()
+            payload_file = self.payload / 'dpane'
+            old = payload_file.read_bytes()
+            payload_file.write_bytes(old + b'changed')
+            with self.assertRaises(installation_install.InstallationError):
+                installer.resume_install()
+            payload_file.write_bytes(old)
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                self.assertEqual(handle.read(installation_registry.PENDING), original)
+            marker = self.home / '.local/state/dpane-installation-records' / installation_registry.CANDIDATE_PENDING
+            marker_data = marker.read_bytes()
+            marker.write_bytes(b'corrupt')
+            with self.assertRaises(installation_install.InstallationError):
+                installer.resume_install()
+            marker.write_bytes(marker_data)
+            if complete:
+                target_file = extra / 'dpane-entry'
+                target_info = target_file.stat()
+                real_fsync = os.fsync
+                def fail_file_sync(fd):
+                    info = os.fstat(fd)
+                    if (info.st_dev, info.st_ino) == (target_info.st_dev, target_info.st_ino):
+                        raise OSError('injected sync failure')
+                    return real_fsync(fd)
+                with patch.object(installation_install.os, 'fsync', side_effect=fail_file_sync):
+                    with self.assertRaises(installation_install.InstallationError):
+                        installer.resume_install()
+                with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                    self.assertEqual(handle.read(installation_registry.PENDING), original)
+            installer.resume_install()
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED})
+                self.assertEqual(json.loads(handle.read(installation_registry.COMMITTED)[0])['config_directory'],
+                                 str(config / 'dpane'))
+                mime_recovery.validate_for_launch(handle)
+            self.assertTrue((apps / 'dpane.desktop').exists())
+
+    def test_resume_initial_install_before_placement(self):
+        self._resume_initial_install_scenario()
+
+    def test_resume_initial_install_after_complete_placement(self):
+        self._resume_initial_install_scenario(complete=True)
+
+    def test_resume_initial_install_after_process_exit(self):
+        self._resume_initial_install_scenario(process_exit=True)
+
+    def test_resume_complete_initial_install_after_process_exit(self):
+        self._resume_initial_install_scenario(complete=True, process_exit=True)
 
     def test_install_with_candidate_completes_and_preserves_default(self):
         import candidate_default_probe

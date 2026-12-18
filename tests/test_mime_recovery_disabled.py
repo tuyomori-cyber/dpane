@@ -688,6 +688,55 @@ class MimeRecoveryTests(unittest.TestCase):
             with installation_registry.acquire(shared=True) as handle:
                 self.assertEqual(handle.names(), {installation_registry.COMMITTED})
 
+    def test_rebound_inode_reuse_recreates_only_its_exclusive_temporary(self):
+        directory = os.open(self.config, os.O_RDONLY | os.O_DIRECTORY)
+        first = os.open('.dpane-mime-rebound', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        actual = os.fstat(first)
+        original_fstat, original_stat = os.fstat, os.stat
+        synthetic_inode = actual.st_ino + 10**12
+        def substituted(info):
+            parts = list(info)
+            parts[1] = synthetic_inode
+            return os.stat_result(parts)
+        def fake_fstat(fd):
+            info = original_fstat(fd)
+            return substituted(info) if fd == first else info
+        def fake_stat(path, *args, **kwargs):
+            info = original_stat(path, *args, **kwargs)
+            return substituted(info) if path == '.dpane-mime-rebound' else info
+        verified = []
+        try:
+            with patch.object(mime_recovery.os, 'fstat', side_effect=fake_fstat), \
+                    patch.object(mime_recovery.os, 'stat', side_effect=fake_stat):
+                replacement = mime_recovery._avoid_reused_rebound_inode(
+                    directory, '.dpane-mime-rebound', first,
+                    [actual.st_dev, synthetic_inode, 0o600], lambda: verified.append(True))
+            try:
+                current = os.fstat(replacement)
+                self.assertNotEqual((current.st_dev, current.st_ino), (actual.st_dev, actual.st_ino))
+                self.assertEqual(verified, [True])
+                self.assertEqual(os.listdir(directory), ['.dpane-mime-rebound'])
+            finally:
+                os.close(replacement)
+        finally:
+            os.close(directory)
+
+    def test_rebound_inode_reuse_unlink_failure_preserves_temporary(self):
+        directory = os.open(self.config, os.O_RDONLY | os.O_DIRECTORY)
+        first = os.open('.dpane-mime-rebound', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        info = os.fstat(first)
+        try:
+            with patch.object(mime_recovery.os, 'unlink', side_effect=OSError('injected unlink failure')):
+                with self.assertRaises(OSError):
+                    mime_recovery._avoid_reused_rebound_inode(
+                        directory, '.dpane-mime-rebound', first,
+                        [info.st_dev, info.st_ino, 0o600], lambda: None)
+            self.assertEqual(os.listdir(directory), ['.dpane-mime-rebound'])
+            self.assertEqual(os.fstat(first).st_ino, info.st_ino)
+        finally:
+            os.close(first)
+            os.close(directory)
+
     def test_candidate_removal_failure_retains_pending_and_records(self):
         from mime_restore_plan import plan_candidate_association, plan_default_change
         data = Path(self.tmp.name) / 'data'

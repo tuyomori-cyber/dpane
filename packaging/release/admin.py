@@ -47,11 +47,15 @@ def _management(handle):
                 if name == registry.CANDIDATE_PENDING:
                     raw = handle.read(name)[0]
                     marker = json.loads(raw.decode('utf-8'))
-                    if (not isinstance(marker, dict) or set(marker) != {'schema', 'install_sha256'}
-                            or type(marker['schema']) is not int or marker['schema'] != 1
+                    if (not isinstance(marker, dict) or type(marker.get('schema')) is not int
+                            or (marker['schema'], set(marker)) not in
+                               ((1, {'schema', 'install_sha256'}),
+                                (2, {'schema', 'install_sha256', 'previous_sha256'}))
                             or raw != (json.dumps(marker, sort_keys=True, separators=(',', ':')) + '\n').encode()):
                         raise ValueError('候補未完了記録が不正です')
                     _sha256(marker['install_sha256'], '候補未完了の配置記録')
+                    if marker['schema'] == 2:
+                        _sha256(marker['previous_sha256'], '再配置前の確定記録')
                     result['records'][name] = {'status': 'parsed', 'value': marker}
                     continue
                 record = parse(handle.read(name)[0], parent=layout.parent,
@@ -112,9 +116,11 @@ def main():
         'set-default-file-manager はディレクトリの既定ファイラーを Dpane に変更します。'
         'restore-default-file-manager はその変更を取り消して候補を残します。'
         'restore-candidate-registration は候補を削除して登録前の設定を復元します。'
+        'reinstall は削除済み記録と設定先を引き継いで再配置します。'
+        'resume-install は未着手または完全配置の中断を再開します。'
         'uninstall は候補を取り消して配置物を削除します。'
         'resume-unstarted-uninstall は全対象が完全に残る場合だけ削除を再開します。'))
-    parser.add_argument('command', choices=('inspect', 'recover-first-commit', 'install', 'resume-candidate-install', 'update',
+    parser.add_argument('command', choices=('inspect', 'recover-first-commit', 'install', 'reinstall', 'resume-install', 'resume-candidate-install', 'update',
                                              'prune', 'uninstall', 'resume-unstarted-uninstall', 'cancel-unstarted-update',
                                              'resume-published-update', 'resume-unstarted-prune',
                                              'finalize-committed-cleanup', 'migrate-settings',
@@ -188,12 +194,12 @@ def main():
             print(f'Dpane: MIME復旧操作を停止しました: {error}', file=sys.stderr)
             return 3
         return 0
-    if args.command in ('install', 'resume-candidate-install', 'update', 'prune', 'uninstall', 'resume-unstarted-uninstall', 'cancel-unstarted-update',
+    if args.command in ('install', 'reinstall', 'resume-install', 'resume-candidate-install', 'update', 'prune', 'uninstall', 'resume-unstarted-uninstall', 'cancel-unstarted-update',
                         'resume-published-update', 'resume-unstarted-prune',
                         'finalize-committed-cleanup'):
-        if args.command in ('install', 'update', 'prune') and not args.version:
+        if args.command in ('install', 'reinstall', 'update', 'prune') and not args.version:
             parser.error('--version が必要です')
-        if args.command not in ('install', 'update', 'prune') and args.version:
+        if args.command not in ('install', 'reinstall', 'update', 'prune') and args.version:
             parser.error('この操作に --version は指定できません')
         from installation_install import FormalInstaller, InstallationError
         archive_root = Path(__file__).resolve().parent.parent
@@ -201,6 +207,10 @@ def main():
         try:
             if args.command == 'install':
                 installer.install_with_candidate(args.version)
+            elif args.command == 'reinstall':
+                installer.reinstall(args.version)
+            elif args.command == 'resume-install':
+                installer.resume_install()
             elif args.command == 'resume-candidate-install':
                 installer.resume_candidate_install()
             elif args.command == 'update':

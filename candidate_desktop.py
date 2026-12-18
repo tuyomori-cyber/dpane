@@ -51,18 +51,34 @@ def _candidate_install_view(handle):
     marker = handle.read(registry.CANDIDATE_PENDING)
     layout = installation_paths.release_layout()
     record = installation_operation.parse(committed[0], parent=layout.parent, forwarder_dir=layout.forwarder_dir)
-    if record['operation'] == 'install' and record['mime_recovery'] is None:
+    try:
+        marker_value = installation_launch._json(marker[0])
+    except installation_launch.LaunchError as error:
+        raise CandidateDesktopError('候補登録の未完了記録が不正です') from error
+    if (not isinstance(marker_value, dict) or type(marker_value.get('schema')) is not int
+            or marker[0] != _json(marker_value)):
+        raise CandidateDesktopError('候補登録の未完了記録が不正です')
+    if marker_value.get('schema') == 1 and set(marker_value) == {'schema', 'install_sha256'}:
+        initial_operation, initial_previous = 'install', None
+    elif marker_value.get('schema') == 2 and set(marker_value) == {'schema', 'install_sha256', 'previous_sha256'}:
+        installation_operation._sha256(marker_value['previous_sha256'], '再配置前の確定記録')
+        initial_operation = 'reinstall'
+        initial_previous = {'sha256': marker_value['previous_sha256']}
+    else:
+        raise CandidateDesktopError('候補登録の未完了記録が未対応です')
+    installation_operation._sha256(marker_value['install_sha256'], '候補登録前の配置記録')
+    if (record['operation'] == initial_operation and record['mime_recovery'] is None
+            and record['previous'] == initial_previous):
         install_digest = hashlib.sha256(committed[0]).hexdigest()
     elif (record['operation'] == 'mime-change' and isinstance(record['mime_recovery'], dict)
           and record['mime_recovery'].get('schema') == 2 and isinstance(record['previous'], dict)):
         install_digest = record['previous']['sha256']
-        initial = dict(record, operation='install', mime_recovery=None, previous=None)
+        initial = dict(record, operation=initial_operation, mime_recovery=None, previous=initial_previous)
         if hashlib.sha256(_json(initial)).hexdigest() != install_digest:
-            raise CandidateDesktopError('初回配置と候補登録の来歴が一致しません')
+            raise CandidateDesktopError('配置と候補登録の来歴が一致しません')
     else:
-        raise CandidateDesktopError('候補登録中の初回配置ではありません')
-    expected = {'schema': 1, 'install_sha256': install_digest}
-    if marker[0] != _json(expected):
+        raise CandidateDesktopError('候補登録中の配置ではありません')
+    if marker_value['install_sha256'] != install_digest:
         raise CandidateDesktopError('候補登録の未完了記録が一致しません')
     class CandidateInstallView:
         def __getattr__(self, name):

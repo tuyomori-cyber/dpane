@@ -181,7 +181,25 @@ def main():
                         raise RuntimeError('候補の取消し結果が不正です')
                     if (candidate_home / '.local/lib/dpane/runtime').exists() or (apps / 'dpane.desktop').exists():
                         raise RuntimeError('候補または本体が残っています')
-                print('PASS: candidate installation, GUI lock, update, prune and uninstall in a private session')
+                    candidate_installer.reinstall('1.2')
+                candidate_launch = subprocess.run([str(candidate_home / '.local/bin/dpane'), str(target)],
+                    env=candidate_env, capture_output=True, text=True, timeout=30)
+                if candidate_launch.returncode:
+                    raise RuntimeError(f'再インストール後の正式入口起動失敗: {candidate_launch.stderr}')
+                gui_pid = bus.call_sync(
+                    'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+                    'GetConnectionUnixProcessID', GLib.Variant('(s)', ('local.dirgroup.webui',)),
+                    GLib.VariantType.new('(u)'), Gio.DBusCallFlags.NONE, 1000, None).unpack()[0]
+                with patch.dict(os.environ, candidate_env, clear=True), \
+                        patch.object(installation_paths.pwd, 'getpwuid',
+                                     return_value=SimpleNamespace(pw_dir=str(candidate_home))):
+                    try:
+                        candidate_installer.uninstall()
+                    except installation_install.InstallationError:
+                        pass
+                    else:
+                        raise RuntimeError('再インストール後のGUI稼働中に削除できました')
+                print('PASS: candidate install, GUI lock, update, uninstall and reinstall in a private session')
             finally:
                 if gui_pid is not None:
                     try:

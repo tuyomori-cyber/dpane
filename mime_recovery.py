@@ -611,6 +611,25 @@ def _load_committed_nested_default(handle, *, allow_next=False, allow_source=Fal
             nested_prepare, planned, default_raw, metadata, default_identity)
 
 
+def _avoid_reused_rebound_inode(config, temporary, fd, old_identity, verify_default):
+    """Replace our new empty file while pinning a reused old inode."""
+    first = os.fstat(fd)
+    if [first.st_dev, first.st_ino] != old_identity[:2]:
+        return fd
+    verify_default()
+    named = os.stat(temporary, dir_fd=config, follow_symlinks=False)
+    if ((named.st_dev, named.st_ino) != (first.st_dev, first.st_ino)
+            or not stat.S_ISREG(named.st_mode) or named.st_uid != os.getuid()
+            or named.st_nlink != 1):
+        raise MimeRecoveryError('復元用一時ファイルが変更されました')
+    os.unlink(temporary, dir_fd=config)
+    os.fsync(config)
+    replacement = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                          os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=config)
+    os.close(fd)
+    return replacement
+
+
 def _stage_nested_rebound(handle):
     """Stage a verified B1 copy for a completed nested B2, without replacing it."""
     initial = _load_committed_nested_default(handle)
@@ -633,6 +652,9 @@ def _stage_nested_rebound(handle):
         fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                      0o600, dir_fd=config)
         try:
+            # The old B1 inode may have been legitimately recycled.  Keep
+            # that inode open while creating a distinct exclusive temporary.
+            fd = _avoid_reused_rebound_inode(config, temporary, fd, old_identity, verify_default)
             os.fchmod(fd, old_identity[2])
             view = memoryview(applied[0])
             while view:
