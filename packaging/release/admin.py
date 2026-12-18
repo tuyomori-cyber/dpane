@@ -111,9 +111,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         'set-default-file-manager はディレクトリの既定ファイラーを Dpane に変更します。'
         'restore-default-file-manager はその変更を取り消して候補を残します。'
-        'restore-candidate-registration は候補を削除して登録前の設定を復元します。'))
+        'restore-candidate-registration は候補を削除して登録前の設定を復元します。'
+        'uninstall は候補を取り消して配置物を削除します。'
+        'resume-unstarted-uninstall は全対象が完全に残る場合だけ削除を再開します。'))
     parser.add_argument('command', choices=('inspect', 'recover-first-commit', 'install', 'resume-candidate-install', 'update',
-                                             'prune', 'cancel-unstarted-update',
+                                             'prune', 'uninstall', 'resume-unstarted-uninstall', 'cancel-unstarted-update',
                                              'resume-published-update', 'resume-unstarted-prune',
                                              'finalize-committed-cleanup', 'migrate-settings',
                                              'begin-default-file-manager-change',
@@ -186,7 +188,7 @@ def main():
             print(f'Dpane: MIME復旧操作を停止しました: {error}', file=sys.stderr)
             return 3
         return 0
-    if args.command in ('install', 'resume-candidate-install', 'update', 'prune', 'cancel-unstarted-update',
+    if args.command in ('install', 'resume-candidate-install', 'update', 'prune', 'uninstall', 'resume-unstarted-uninstall', 'cancel-unstarted-update',
                         'resume-published-update', 'resume-unstarted-prune',
                         'finalize-committed-cleanup'):
         if args.command in ('install', 'update', 'prune') and not args.version:
@@ -205,6 +207,12 @@ def main():
                 installer.update(args.version)
             elif args.command == 'prune':
                 installer.prune(args.version)
+            elif args.command == 'uninstall':
+                result = installer.uninstall()
+                print('Dpane: 候補登録を取り消し、設定を復元しました。' if result == 'candidate-restored'
+                      else 'Dpane: 取消しが必要な候補登録はありません。')
+            elif args.command == 'resume-unstarted-uninstall':
+                installer.resume_unstarted_uninstall()
             elif args.command == 'cancel-unstarted-update':
                 installer.cancel_unstarted_update()
             elif args.command == 'resume-published-update':

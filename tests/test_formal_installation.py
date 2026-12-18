@@ -65,6 +65,228 @@ class FormalInstallationTests(unittest.TestCase):
         self._candidate(version)
         return installer.update(version)
 
+    def test_uninstall_removes_recorded_versions_and_preserves_settings(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        self._update_candidate(installer, '1.1')
+        settings = self.home / '.config' / 'dpane'
+        settings.mkdir(parents=True, exist_ok=True)
+        (settings / 'keep').write_text('user data')
+        neighbor = self.home / '.local/lib/dpane/unrelated'
+        neighbor.write_text('keep')
+        self.assertEqual(installer.uninstall(), 'no-candidate')
+        self.assertFalse((self.home / '.local/lib/dpane/runtime').exists())
+        self.assertFalse((self.home / '.local/lib/dpane/entry').exists())
+        self.assertFalse((self.home / '.local/bin/dpane').exists())
+        self.assertEqual((settings / 'keep').read_text(), 'user data')
+        self.assertEqual(neighbor.read_text(), 'keep')
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(json.loads(handle.read('operation.committed')[0])['operation'], 'uninstall')
+            self.assertEqual(handle.names(), {'operation.committed'})
+
+    def test_uninstall_resume_requires_intact_recorded_targets(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        with patch.object(installer, '_remove_uninstall_targets', side_effect=OSError('interrupted')):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.uninstall()
+        installer.resume_unstarted_uninstall()
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(json.loads(handle.read('operation.committed')[0])['operation'], 'uninstall')
+
+    def test_uninstall_partial_removal_and_unknown_objects_stop(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        unknown = self.home / '.local/lib/dpane/entry/unknown'
+        unknown.write_text('keep')
+        with self.assertRaises(installation_install.InstallationError):
+            installer.uninstall()
+        self.assertEqual(unknown.read_text(), 'keep')
+        unknown.unlink()
+        with patch.object(installer, '_remove_entry_tree', side_effect=OSError('interrupted')):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.uninstall()
+        with self.assertRaises(installation_install.InstallationError):
+            installer.resume_unstarted_uninstall()
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed', 'operation.pending'})
+        self.assertTrue((self.home / '.local/lib/dpane/entry').exists())
+
+    def test_uninstall_rejects_shared_lock(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        with installation_registry.acquire(shared=True):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.uninstall()
+        self.assertTrue((self.home / '.local/lib/dpane/runtime').exists())
+
+    def test_uninstall_rejects_corrupt_record_and_keeps_targets(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        record = self.home / '.local/state/dpane-installation-records/operation.committed'
+        record.write_bytes(b'broken')
+        with self.assertRaises(installation_install.InstallationError):
+            installer.uninstall()
+        self.assertEqual(record.read_bytes(), b'broken')
+        self.assertTrue((self.home / '.local/bin/dpane').exists())
+
+    def test_uninstall_refuses_unknown_object_added_after_pending(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        original = installer._remove_uninstall_targets
+        unknown = self.home / '.local/lib/dpane/entry/unknown'
+        def mutate(*args):
+            unknown.write_text('keep')
+            return original(*args)
+        with patch.object(installer, '_remove_uninstall_targets', side_effect=mutate):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.uninstall()
+        self.assertEqual(unknown.read_text(), 'keep')
+        self.assertTrue((self.home / '.local/bin/dpane').exists())
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed', 'operation.pending'})
+
+    def test_uninstall_sync_failure_preserves_pending_and_survivors(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        original = installer._remove_uninstall_targets
+        real_fsync = os.fsync
+        bin_info = (self.home / '.local/bin').stat()
+        def sync(fd):
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) == (bin_info.st_dev, bin_info.st_ino):
+                raise OSError('injected sync failure')
+            return real_fsync(fd)
+        def fail_sync(*args):
+            with patch.object(installation_install.os, 'fsync', side_effect=sync):
+                return original(*args)
+        with patch.object(installer, '_remove_uninstall_targets', side_effect=fail_sync):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.uninstall()
+        self.assertFalse((self.home / '.local/bin/dpane').exists())
+        self.assertTrue((self.home / '.local/lib/dpane/entry').exists())
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed', 'operation.pending'})
+        with self.assertRaises(installation_install.InstallationError):
+            installer.resume_unstarted_uninstall()
+
+    def test_uninstall_commit_failure_preserves_pending_and_rejects_resume(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        with patch.object(installation_registry.RegistryHandle, 'commit_staged', side_effect=OSError('sync failure')):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.uninstall()
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed', 'operation.pending'})
+        with self.assertRaises(installation_install.InstallationError):
+            installer.resume_unstarted_uninstall()
+
+    def _independent_admin(self):
+        source = Path(__file__).parents[1] / 'packaging/release/build_payload.py'
+        spec = importlib.util.spec_from_file_location('uninstall_admin_builder', source)
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        admin = Path(self.tmp.name) / 'admin'
+        builder.build_admin_candidate(admin)
+        paths = admin / 'installation_paths.py'
+        paths.write_text(paths.read_text() + "\nfrom types import SimpleNamespace\n"
+                         + f"pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(self.home)!r})\n"
+                         + "_real_stat, _real_fstat = os.stat, os.fstat\n"
+                         + "_mapped_uid = _real_stat('/').st_uid\n"
+                         + "def _normalize(info):\n"
+                         + "    if _mapped_uid not in (0, os.getuid()) and info.st_uid == _mapped_uid:\n"
+                         + "        values = list(info); values[4] = 0; return os.stat_result(values)\n"
+                         + "    return info\n"
+                         + "os.stat = lambda *a, **kw: _normalize(_real_stat(*a, **kw))\n"
+                         + "os.fstat = lambda fd: _normalize(_real_fstat(fd))\n")
+        return admin
+
+    def test_independent_admin_uninstalls_after_payload_disappears(self):
+        admin = self._independent_admin()
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        import shutil
+        shutil.rmtree(self.payload)
+        shutil.rmtree(self.entry)
+        result = subprocess.run([str(admin / 'dpane-admin'), 'uninstall'], cwd=self.home,
+                                env=dict(os.environ, HOME=str(self.home), PYTHONDONTWRITEBYTECODE='1'),
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('取消しが必要な候補登録はありません', result.stdout)
+        self.assertFalse((self.home / '.local/lib/dpane/runtime').exists())
+
+    def _uninstall_candidate_scenario(self, change_default=False, external_change=False, interrupted=False, independent=False):
+        root = Path(self.tmp.name)
+        data, config, empty = root / 'data', root / 'config', root / 'empty'
+        for path in (data, config, empty):
+            path.mkdir(mode=0o700)
+        apps = data / 'applications'
+        apps.mkdir(mode=0o700)
+        (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                           'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+        target = config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=other.desktop;\n'
+        target.write_bytes(before)
+        target.chmod(0o600)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+        with patch.dict(os.environ, env, clear=True), patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            installer.install_with_candidate('1.0')
+            if change_default:
+                mime_recovery.set_default_file_manager()
+            if external_change:
+                modified = target.read_bytes() + b'text/plain=other.desktop;\n'
+                target.write_bytes(modified)
+                with self.assertRaises(installation_install.InstallationError):
+                    installer.uninstall()
+                self.assertEqual(target.read_bytes(), modified)
+                self.assertTrue((apps / 'dpane.desktop').exists())
+                self.assertTrue((self.home / '.local/lib/dpane/runtime').exists())
+            else:
+                if interrupted:
+                    with patch.object(installer, '_remove_uninstall_targets', side_effect=OSError('interrupted')):
+                        with self.assertRaisesRegex(installation_install.InstallationError, '候補取消し完了後'):
+                            installer.uninstall()
+                    self.assertEqual(target.read_bytes(), before)
+                    self.assertFalse((apps / 'dpane.desktop').exists())
+                    installer.resume_unstarted_uninstall()
+                elif independent:
+                    admin = self._independent_admin()
+                    recovery = admin / 'mime_recovery.py'
+                    recovery.write_text(recovery.read_text().replace(
+                        "DESKTOP_ID = 'io.github.tuyomori_cyber.Dpane.desktop'", "DESKTOP_ID = 'dpane.desktop'"))
+                    result = subprocess.run([str(admin / 'dpane-admin'), 'uninstall'], cwd=self.home,
+                                            env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'),
+                                            capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('候補登録を取り消し', result.stdout)
+                else:
+                    self.assertEqual(installer.uninstall(), 'candidate-restored')
+                self.assertEqual(target.read_bytes(), before)
+                self.assertFalse((apps / 'dpane.desktop').exists())
+                self.assertFalse((self.home / '.local/lib/dpane/runtime').exists())
+                with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                    self.assertEqual(handle.mime_names(), set())
+                    self.assertEqual(json.loads(handle.read('operation.committed')[0])['operation'], 'uninstall')
+
+    def test_uninstall_restores_candidate(self):
+        self._uninstall_candidate_scenario()
+
+    def test_uninstall_restores_candidate_and_changed_default(self):
+        self._uninstall_candidate_scenario(change_default=True)
+
+    def test_uninstall_preserves_external_mime_change(self):
+        self._uninstall_candidate_scenario(external_change=True)
+
+    def test_uninstall_resumes_after_candidate_restoration(self):
+        self._uninstall_candidate_scenario(change_default=True, interrupted=True)
+
+    def test_uninstall_candidate_using_independent_admin(self):
+        self._uninstall_candidate_scenario(change_default=True, independent=True)
+
     def test_candidate_requirements_read_rejects_bad_input_and_symlink(self):
         name = self.payload / 'candidate-requirements.json'
         value = {'schema': 1, 'entry_format': 1, 'record_format': 1,

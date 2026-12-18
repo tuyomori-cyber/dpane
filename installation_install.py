@@ -274,6 +274,271 @@ class FormalInstaller:
                 installation_operation.OperationRecordError) as error:
             raise InstallationError(f'更新を停止しました: {error}') from error
 
+    def _uninstall_preflight(self, handle, layout, parent_fd, forwarder_fd, record):
+        if record['operation'] == 'uninstall':
+            raise InstallationError('既にアンインストールされています')
+        installation_paths.verify_directory_path(layout.parent, parent_fd)
+        installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
+        handle.validate()
+        installation_entry.validate_recorded_entry(layout.parent / 'entry', record['contract'])
+        installation_launch.validate_install_candidate(layout.parent / 'runtime',
+                                                       record['contract']['version'], record['runtime_files'])
+        runtime_fd = installation_launch._directory(parent_fd, 'runtime')
+        try:
+            link = os.stat('current', dir_fd=runtime_fd, follow_symlinks=False)
+            if (not stat.S_ISLNK(link.st_mode) or link.st_uid != os.getuid()
+                    or os.readlink('current', dir_fd=runtime_fd) != 'versions/' + record['contract']['version']):
+                raise InstallationError('稼働版リンクの所有者または内容が不正です')
+        finally:
+            os.close(runtime_fd)
+        self._validate_retained(layout, record)
+        self._validate_forwarder(forwarder_fd, record['forwarder'])
+
+    def uninstall(self):
+        """Restore the candidate and remove only the recorded installation."""
+        import mime_recovery
+        layout = installation_paths.release_layout()
+        restored = False
+        try:
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                if handle.names() != {installation_registry.COMMITTED}:
+                    raise InstallationError('未完了または不明な操作記録があります')
+                parent_fd = installation_paths.open_existing_directory(layout.parent)
+                try:
+                    forwarder_fd = installation_paths.open_existing_directory(layout.forwarder_dir)
+                except BaseException:
+                    os.close(parent_fd)
+                    raise
+                try:
+                    old = installation_operation.parse(handle.read(installation_registry.COMMITTED)[0],
+                                                       parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+                    self._uninstall_preflight(handle, layout, parent_fd, forwarder_fd, old)
+                    if handle.mime_names():
+                        mime_recovery._require_enabled()
+                        if not mime_recovery._is_candidate_journal(handle):
+                            raise InstallationError('候補取消しの記録を確認できません')
+                        mime_recovery._restore_candidate(handle)
+                        restored = True
+                    committed = handle.read(installation_registry.COMMITTED)
+                    old = installation_operation.parse(committed[0], parent=layout.parent,
+                                                       forwarder_dir=layout.forwarder_dir)
+                    reference = old['mime_recovery']
+                    if (handle.names() != {installation_registry.COMMITTED} or handle.mime_names()
+                            or (reference is not None and (reference['schema'], reference.get('phase'))
+                                not in ((3, 'restored'), (6, 'settings-restored')))):
+                        raise InstallationError('候補取消しの完了を確認できません')
+                    self._uninstall_preflight(handle, layout, parent_fd, forwarder_fd, old)
+                    versions = dict(old['retained'])
+                    versions[old['contract']['version']] = old['runtime_files']
+                    value = dict(old, operation='uninstall', prune=None,
+                                 uninstall={'versions': versions, 'entry_files': old['contract']['entry_files'],
+                                            'forwarder': old['forwarder']},
+                                 previous={'sha256': installation_operation.previous_digest(committed[0])})
+                    installation_operation.validate(value, parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+                    pending_bytes = (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode()
+                    handle.create(installation_registry.PENDING, pending_bytes)
+                    pending = handle.read(installation_registry.PENDING)
+                    if pending[0] != pending_bytes:
+                        raise InstallationError('削除前の操作記録が変更されました')
+                    self._remove_uninstall_targets(handle, layout, parent_fd, forwarder_fd, old, committed, pending)
+                finally:
+                    os.close(forwarder_fd)
+                    os.close(parent_fd)
+        except (OSError, ValueError, installation_registry.RegistryError,
+                installation_paths.InstallationPathError, installation_launch.LaunchError,
+                installation_entry.EntryError, installation_contract.ContractError,
+                installation_operation.OperationRecordError, mime_recovery.MimeRecoveryError,
+                InstallationError) as error:
+            stage = '候補取消し完了後' if restored else '候補取消し完了前'
+            raise InstallationError(f'アンインストールを停止しました（{stage}）: {error}') from error
+        return 'candidate-restored' if restored else 'no-candidate'
+
+    def resume_unstarted_uninstall(self):
+        """Resume only when every target remains intact and both records match."""
+        layout = installation_paths.release_layout()
+        try:
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                if handle.names() != {installation_registry.COMMITTED, installation_registry.PENDING} or handle.mime_names():
+                    raise InstallationError('削除再開の記録が揃っていません')
+                committed, pending = handle.read(installation_registry.COMMITTED), handle.read(installation_registry.PENDING)
+                old = installation_operation.parse(committed[0], parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+                value = installation_operation.parse(pending[0], parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+                versions = dict(old['retained'])
+                versions[old['contract']['version']] = old['runtime_files']
+                expected = dict(old, operation='uninstall', prune=None,
+                                uninstall={'versions': versions, 'entry_files': old['contract']['entry_files'],
+                                           'forwarder': old['forwarder']},
+                                previous={'sha256': installation_operation.previous_digest(committed[0])})
+                reference = old['mime_recovery']
+                if (old['operation'] == 'uninstall' or value != expected or
+                        (reference is not None and (reference['schema'], reference.get('phase'))
+                         not in ((3, 'restored'), (6, 'settings-restored')))):
+                    raise InstallationError('削除記録の前後関係が不正です')
+                parent_fd = installation_paths.open_existing_directory(layout.parent)
+                try:
+                    forwarder_fd = installation_paths.open_existing_directory(layout.forwarder_dir)
+                except BaseException:
+                    os.close(parent_fd)
+                    raise
+                try:
+                    self._uninstall_preflight(handle, layout, parent_fd, forwarder_fd, old)
+                    self._remove_uninstall_targets(handle, layout, parent_fd, forwarder_fd, old, committed, pending)
+                finally:
+                    os.close(forwarder_fd)
+                    os.close(parent_fd)
+        except (OSError, ValueError, installation_registry.RegistryError,
+                installation_paths.InstallationPathError, installation_launch.LaunchError,
+                installation_entry.EntryError, installation_contract.ContractError,
+                installation_operation.OperationRecordError, InstallationError) as error:
+            raise InstallationError(f'アンインストールの再開を停止しました: {error}') from error
+
+    def _remove_uninstall_targets(self, handle, layout, parent_fd, forwarder_fd, old, committed, pending):
+        def check():
+            installation_paths.verify_directory_path(layout.parent, parent_fd)
+            installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
+            if (handle.names() != {installation_registry.COMMITTED, installation_registry.PENDING}
+                    or handle.mime_names() or handle.read(installation_registry.COMMITTED) != committed
+                    or handle.read(installation_registry.PENDING) != pending):
+                raise InstallationError('削除中に操作記録が変更されました')
+        check()
+        self._uninstall_preflight(handle, layout, parent_fd, forwarder_fd, old)
+        self._validate_forwarder(forwarder_fd, old['forwarder'])
+        forwarder_info, _, _ = installation_launch._file(forwarder_fd, 'dpane')
+        check()
+        self._validate_forwarder(forwarder_fd, old['forwarder'])
+        if not _same(forwarder_info, os.stat('dpane', dir_fd=forwarder_fd, follow_symlinks=False)):
+            raise InstallationError('転送ファイルが置換されました')
+        os.unlink('dpane', dir_fd=forwarder_fd)
+        os.fsync(forwarder_fd)
+        self._remove_entry_tree(parent_fd, old['contract']['entry_files'], check)
+        runtime = installation_launch._directory(parent_fd, 'runtime')
+        try:
+            versions = installation_launch._directory(runtime, 'versions')
+            try:
+                def check_runtime():
+                    check()
+                    self._check_prune_parents(layout, parent_fd, runtime, versions)
+                check_runtime()
+                link_info = os.stat('current', dir_fd=runtime, follow_symlinks=False)
+                if not stat.S_ISLNK(link_info.st_mode) or link_info.st_uid != os.getuid():
+                    raise InstallationError('稼働版リンクの所有者または種別が不正です')
+                if os.readlink('current', dir_fd=runtime) != 'versions/' + old['contract']['version']:
+                    raise InstallationError('稼働版リンクが変更されました')
+                check_runtime()
+                if not _same(link_info, os.stat('current', dir_fd=runtime, follow_symlinks=False)):
+                    raise InstallationError('稼働版リンクが置換されました')
+                os.unlink('current', dir_fd=runtime)
+                os.fsync(runtime)
+                for version, files in sorted({**old['retained'], old['contract']['version']: old['runtime_files']}.items()):
+                    self._remove_version(versions, version, files, check_runtime)
+                check_runtime()
+                if os.listdir(versions):
+                    raise InstallationError('版ディレクトリに未知物があります')
+                os.rmdir('versions', dir_fd=runtime)
+                os.fsync(runtime)
+            finally:
+                os.close(versions)
+            check()
+            if not _same(os.fstat(runtime), os.stat('runtime', dir_fd=parent_fd, follow_symlinks=False)):
+                raise InstallationError('本体ディレクトリが置換されました')
+            if installation_launch._marker(runtime) != {'schema': 1, 'kind': 'isolated-install'}:
+                raise InstallationError('本体マーカーが変更されました')
+            if set(os.listdir(runtime)) != {installation_launch.MARKER}:
+                raise InstallationError('本体に未知物があります')
+            os.unlink(installation_launch.MARKER, dir_fd=runtime)
+            os.fsync(runtime)
+            check()
+            if os.listdir(runtime) or not _same(os.fstat(runtime), os.stat('runtime', dir_fd=parent_fd, follow_symlinks=False)):
+                raise InstallationError('本体が変更されました')
+            os.rmdir('runtime', dir_fd=parent_fd)
+            os.fsync(parent_fd)
+        finally:
+            os.close(runtime)
+        check()
+        if any(name in os.listdir(parent_fd) for name in ('entry', 'runtime')) or 'dpane' in os.listdir(forwarder_fd):
+            raise InstallationError('削除対象が残っています')
+        handle.commit_staged(pending, committed)
+
+    def _remove_entry_tree(self, parent_fd, files, check):
+        root = installation_launch._directory(parent_fd, 'entry')
+        try:
+            root_info = os.fstat(root)
+            if installation_launch._manifest(root) != files:
+                raise InstallationError('入口の内容が変更されました')
+            identities = {}
+            def capture(fd, prefix=''):
+                for name in os.listdir(fd):
+                    key = prefix + name
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    identities[key + ('/' if stat.S_ISDIR(info.st_mode) else '')] = info
+                    if stat.S_ISDIR(info.st_mode):
+                        child = installation_launch._directory(fd, name)
+                        try:
+                            if (not _same(info, os.fstat(child)) or files.get(key + '/') !=
+                                    {'type': 'directory', 'mode': stat.S_IMODE(info.st_mode)}):
+                                raise InstallationError('入口が置換または変更されました')
+                            capture(child, key + '/')
+                        finally:
+                            os.close(child)
+            capture(root)
+            if set(identities) != set(files):
+                raise InstallationError('入口の項目が変更されました')
+            def remove(fd, prefix='', chain=()):
+                names = sorted(key[len(prefix):].rstrip('/') for key in identities
+                               if key.startswith(prefix) and key != prefix
+                               and '/' not in key[len(prefix):].rstrip('/'))
+                for name in names:
+                    check()
+                    if not _same(root_info, os.stat('entry', dir_fd=parent_fd, follow_symlinks=False)):
+                        raise InstallationError('入口が置換されました')
+                    for parent, part, child, expected in chain:
+                        current = os.fstat(child)
+                        if (not _same(expected, os.stat(part, dir_fd=parent, follow_symlinks=False))
+                                or not _same(expected, current)
+                                or (expected.st_mode, expected.st_uid) != (current.st_mode, current.st_uid)):
+                            raise InstallationError('入口の親が置換されました')
+                    key = prefix + name
+                    if key + '/' in identities:
+                        expected = identities[key + '/']
+                        child = installation_launch._directory(fd, name)
+                        try:
+                            opened = os.fstat(child)
+                            if (not _same(expected, opened) or
+                                    (expected.st_mode, expected.st_uid) != (opened.st_mode, opened.st_uid)):
+                                raise InstallationError('入口の項目が置換されました')
+                            remove(child, key + '/', chain + ((fd, name, child, expected),))
+                            check()
+                            if not _same(root_info, os.stat('entry', dir_fd=parent_fd, follow_symlinks=False)):
+                                raise InstallationError('入口が置換されました')
+                            for ancestor, part, opened, original in chain:
+                                current = os.fstat(opened)
+                                if (not _same(original, os.stat(part, dir_fd=ancestor, follow_symlinks=False))
+                                        or not _same(original, current)
+                                        or (original.st_mode, original.st_uid) != (current.st_mode, current.st_uid)):
+                                    raise InstallationError('入口の親が置換されました')
+                            if os.listdir(child) or not _same(expected, os.stat(name, dir_fd=fd, follow_symlinks=False)):
+                                raise InstallationError('入口に未知物があります')
+                            os.rmdir(name, dir_fd=fd)
+                        finally:
+                            os.close(child)
+                    else:
+                        info, digest, _ = installation_launch._file(fd, name)
+                        expected = identities[key]
+                        if (not _same(info, expected) or (info.st_mode, info.st_uid, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                                != (expected.st_mode, expected.st_uid, expected.st_size, expected.st_mtime_ns, expected.st_ctime_ns)
+                                or {'type': 'file', 'mode': stat.S_IMODE(info.st_mode), 'sha256': digest} != files[key]):
+                            raise InstallationError('入口ファイルが変更されました')
+                        os.unlink(name, dir_fd=fd)
+                    os.fsync(fd)
+            remove(root)
+            check()
+            if os.listdir(root) or not _same(root_info, os.stat('entry', dir_fd=parent_fd, follow_symlinks=False)):
+                raise InstallationError('入口に未知物があります')
+            os.rmdir('entry', dir_fd=parent_fd)
+            os.fsync(parent_fd)
+        finally:
+            os.close(root)
+
     def prune(self, version):
         """Delete one recorded retained version; no unrecorded object is removed."""
         layout = installation_paths.release_layout()

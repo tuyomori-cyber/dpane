@@ -156,6 +156,12 @@ def main():
                         pass
                     else:
                         raise RuntimeError('候補付きGUIの実行中に更新できました')
+                    try:
+                        candidate_installer.uninstall()
+                    except installation_install.InstallationError:
+                        pass
+                    else:
+                        raise RuntimeError('候補付きGUIの実行中にアンインストールできました')
                     os.kill(gui_pid, signal.SIGKILL)
                     gui_pid = None
                     deadline = time.monotonic() + 10
@@ -171,7 +177,11 @@ def main():
                     import candidate_default_probe
                     if candidate_default_probe._query_effective() != 'other.desktop':
                         raise RuntimeError('更新中に既定ファイラーが変化しました')
-                print('PASS: candidate installation, GUI lock, update and prune in a private session')
+                    if candidate_installer.uninstall() != 'candidate-restored':
+                        raise RuntimeError('候補の取消し結果が不正です')
+                    if (candidate_home / '.local/lib/dpane/runtime').exists() or (apps / 'dpane.desktop').exists():
+                        raise RuntimeError('候補または本体が残っています')
+                print('PASS: candidate installation, GUI lock, update, prune and uninstall in a private session')
             finally:
                 if gui_pid is not None:
                     try:
