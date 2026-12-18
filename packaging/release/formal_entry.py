@@ -51,8 +51,9 @@ def main():
                 record = parse(handle.read('operation.committed')[0], parent=layout.parent,
                                forwarder_dir=layout.forwarder_dir)
                 reference = record['mime_recovery']
-                if (reference is not None and reference['schema'] != 3
-                        and not handle.mime_names()):
+                if (reference is not None and not handle.mime_names()
+                        and (reference['schema'], reference.get('phase')) not in
+                            ((3, 'restored'), (6, 'settings-restored'))):
                     raise LaunchError('参照されたMIME復旧記録がありません')
                 if record['operation'] == 'uninstall':
                     raise LaunchError('削除済みの配置は起動できません')

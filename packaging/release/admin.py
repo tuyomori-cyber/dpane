@@ -1,7 +1,8 @@
 #!/usr/bin/python3 -I
-"""Independent diagnostic and limited first-commit recovery candidate."""
+"""Independent installation, diagnostic and recovery command."""
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -15,13 +16,86 @@ import installation_registry as registry
 def inspect():
     """Attempt a locked snapshot, then report a non-authoritative fallback."""
     try:
-        handle = registry.acquire(shared=True)
+        handle = registry.acquire(shared=True, mime_recovery=True)
     except (registry.RegistryError, foundation.FoundationError, OSError) as error:
         result = {'lock': 'unavailable', 'lock_error': str(error), 'authorizes_recovery': False}
         return _snapshots(result)
     with handle:
         result = {'lock': 'shared', 'authorizes_recovery': False}
+        result['management'] = _management(handle)
         return _snapshots(result)
+
+
+def _management(handle):
+    """Report record contents independently; do not infer ownership or recovery."""
+    from installation_operation import parse, _sha256
+    try:
+        layout = paths.release_layout()
+        names = handle.names()
+        mime_names = handle.mime_names()
+        result = {'status': 'available', 'operation_records': sorted(names),
+                  'mime_records': sorted(mime_names), 'records': {},
+                  'ownership_verified': False}
+        if registry.COMMITTED not in names:
+            result['committed_state'] = 'unknown-or-absent'
+        elif names == {registry.COMMITTED} and not mime_names:
+            result['committed_state'] = 'committed-record-present'
+        else:
+            result['committed_state'] = 'unfinished-or-recovery-evidence'
+        for name in sorted(names):
+            try:
+                if name == registry.CANDIDATE_PENDING:
+                    raw = handle.read(name)[0]
+                    marker = json.loads(raw.decode('utf-8'))
+                    if (not isinstance(marker, dict) or set(marker) != {'schema', 'install_sha256'}
+                            or type(marker['schema']) is not int or marker['schema'] != 1
+                            or raw != (json.dumps(marker, sort_keys=True, separators=(',', ':')) + '\n').encode()):
+                        raise ValueError('候補未完了記録が不正です')
+                    _sha256(marker['install_sha256'], '候補未完了の配置記録')
+                    result['records'][name] = {'status': 'parsed', 'value': marker}
+                    continue
+                record = parse(handle.read(name)[0], parent=layout.parent,
+                               forwarder_dir=layout.forwarder_dir)
+                result['records'][name] = {'status': 'parsed', 'value': record}
+            except (OSError, ValueError, registry.RegistryError) as error:
+                result['records'][name] = {'status': 'unknown', 'error': str(error)}
+        committed = result['records'].get(registry.COMMITTED, {})
+        if committed.get('status') == 'parsed':
+            result['targets'] = _inspect_targets(layout, committed['value'])
+        return result
+    except (OSError, ValueError, paths.InstallationPathError, registry.RegistryError) as error:
+        return {'status': 'unknown', 'error': str(error), 'ownership_verified': False}
+
+
+def _inspect_targets(layout, record):
+    """Compare recorded active targets; a match alone never proves ownership."""
+    from installation_entry import EntryError, validate_recorded_entry
+    from installation_launch import LaunchError, validate_install_candidate
+    from installation_install import FormalInstaller, InstallationError
+    installer = FormalInstaller(layout.parent, layout.parent)
+    def check_forwarder():
+        fd = paths.open_existing_directory(layout.forwarder_dir)
+        try:
+            installer._validate_forwarder(fd, record['forwarder'])
+        finally:
+            os.close(fd)
+    checks = {
+        'entry': lambda: validate_recorded_entry(layout.parent / 'entry', record['contract']),
+        'runtime': lambda: validate_install_candidate(layout.parent / 'runtime',
+                                                       record['contract']['version'],
+                                                       record['runtime_files']),
+        'retained': lambda: installer._validate_retained(layout, record),
+        'forwarder': check_forwarder,
+    }
+    result = {}
+    for name, check in checks.items():
+        try:
+            check()
+            result[name] = {'status': 'matches-record'}
+        except (OSError, ValueError, EntryError, LaunchError, InstallationError,
+                paths.InstallationPathError) as error:
+            result[name] = {'status': 'unknown-or-mismatch', 'error': str(error)}
+    return result
 
 
 def _snapshots(result):
@@ -34,14 +108,19 @@ def _snapshots(result):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('inspect', 'recover-first-commit', 'install', 'update',
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        'set-default-file-manager はディレクトリの既定ファイラーを Dpane に変更します。'
+        'restore-default-file-manager はその変更を取り消して候補を残します。'
+        'restore-candidate-registration は候補を削除して登録前の設定を復元します。'))
+    parser.add_argument('command', choices=('inspect', 'recover-first-commit', 'install', 'resume-candidate-install', 'update',
                                              'prune', 'cancel-unstarted-update',
                                              'resume-published-update', 'resume-unstarted-prune',
                                              'finalize-committed-cleanup', 'migrate-settings',
                                              'begin-default-file-manager-change',
                                              'capture-default-file-manager-change',
+                                             'set-default-file-manager',
                                              'restore-default-file-manager',
+                                             'restore-candidate-registration',
                                              'finalize-default-file-manager-restore',
                                              'cancel-unstarted-default-file-manager-restore'))
     parser.add_argument('--version', help='install、update、pruneで対象にする版')
@@ -71,11 +150,14 @@ def main():
         return 0
     if args.command in ('begin-default-file-manager-change',
                         'capture-default-file-manager-change', 'restore-default-file-manager',
+                        'set-default-file-manager',
+                        'restore-candidate-registration',
                         'finalize-default-file-manager-restore',
                         'cancel-unstarted-default-file-manager-restore'):
         if args.version or args.from_dir:
             parser.error('この操作に --version / --from-dir は指定できません')
         from mime_recovery import (MimeRecoveryError, begin, capture_applied, restore,
+                                   set_default_file_manager, restore_candidate_registration,
                                    finalize_cleanup, cancel_unstarted_restore)
         try:
             if args.command == 'begin-default-file-manager-change':
@@ -87,6 +169,12 @@ def main():
             elif args.command == 'restore-default-file-manager':
                 restore()
                 print('Dpane: MIME設定を復元しました。')
+            elif args.command == 'set-default-file-manager':
+                set_default_file_manager()
+                print('Dpane: ディレクトリの既定ファイラーを変更しました。')
+            elif args.command == 'restore-candidate-registration':
+                restore_candidate_registration()
+                print('Dpane: 候補登録を取り消し、MIME設定を復元しました。')
             elif args.command == 'finalize-default-file-manager-restore':
                 finalize_cleanup()
                 print('Dpane: MIME復元後の記録を後処理しました。')
@@ -98,7 +186,7 @@ def main():
             print(f'Dpane: MIME復旧操作を停止しました: {error}', file=sys.stderr)
             return 3
         return 0
-    if args.command in ('install', 'update', 'prune', 'cancel-unstarted-update',
+    if args.command in ('install', 'resume-candidate-install', 'update', 'prune', 'cancel-unstarted-update',
                         'resume-published-update', 'resume-unstarted-prune',
                         'finalize-committed-cleanup'):
         if args.command in ('install', 'update', 'prune') and not args.version:
@@ -110,7 +198,9 @@ def main():
         installer = FormalInstaller(archive_root / 'runtime', archive_root / 'entry')
         try:
             if args.command == 'install':
-                installer.install(args.version)
+                installer.install_with_candidate(args.version)
+            elif args.command == 'resume-candidate-install':
+                installer.resume_candidate_install()
             elif args.command == 'update':
                 installer.update(args.version)
             elif args.command == 'prune':

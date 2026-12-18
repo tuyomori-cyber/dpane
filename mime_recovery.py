@@ -1,10 +1,8 @@
-"""Disabled experimental recovery for the GIO MIME write target.
+"""Journalled candidate registration and recovery for the GIO MIME target.
 
-This module neither registers a desktop candidate nor invokes GIO.  It stores
-the exact user configuration target before an explicit external GIO change,
-then restores the complete original file only if the complete applied file
-is unchanged.  A partial journal
-is deliberately retained and blocks unrelated installation operations.
+The complete before and planned configurations are recorded before writes.
+Unknown or partially verified states remain recorded and block unrelated
+operations. GIO observations are kept separate from restoration success.
 """
 import hashlib
 import json
@@ -12,10 +10,12 @@ import os
 import secrets
 import stat
 
+import installation_launch
 import installation_operation
 import installation_paths
 import installation_registry as registry
-from mime_restore_plan import MimePlanError, plan_associations, _locate_all
+from mime_restore_plan import (MimePlanError, plan_associations, plan_candidate_association, plan_default_change,
+                               _locate_all)
 
 
 class MimeRecoveryError(ValueError):
@@ -25,7 +25,7 @@ class MimeRecoveryError(ValueError):
 MAX_BYTES = 1024 * 1024
 ABSENT = b'\0dpane-mimeapps-absent\0'
 ENABLED = True  # Restore only; recording and application are separately disabled.
-APPLY_ENABLED = False  # Default changes remain a separate, unapproved phase.
+APPLY_ENABLED = False  # Legacy unscoped application remains disabled.
 ALLOW_LEGACY_FOR_TEST = False  # Never authorize the unplanned experimental journal.
 DESKTOP_ID = 'io.github.tuyomori_cyber.Dpane.desktop'
 CONTEXT_KEYS = ('HOME', 'XDG_CONFIG_HOME', 'XDG_CONFIG_DIRS', 'XDG_DATA_HOME',
@@ -37,9 +37,9 @@ def _require_enabled():
         raise MimeRecoveryError('MIME復旧候補は対象と記録の安全性を検証中です')
 
 
-def _require_apply_enabled():
+def _require_apply_enabled(*, candidate_registration=False):
     _require_enabled()
-    if not APPLY_ENABLED:
+    if not APPLY_ENABLED and not candidate_registration:
         raise MimeRecoveryError('MIME設定の変更操作はまだ利用できません')
 
 
@@ -132,8 +132,13 @@ def _load_json(handle, name):
 def _prepared(handle):
     prepare, value = _load_json(handle, registry.MIME_PREPARE)
     snapshot = handle.read(registry.MIME_BEFORE)
-    if (not isinstance(value, dict) or set(value) != {'schema', 'target_directory', 'before_absent', 'before_sha256', 'environment', 'before_mode', 'before_identity', 'parent_identity'}
-            or type(value['schema']) is not int or value['schema'] != 2 or type(value['before_absent']) is not bool
+    base_fields = {'schema', 'target_directory', 'before_absent', 'before_sha256', 'environment',
+                   'before_mode', 'before_identity', 'parent_identity'}
+    if (not isinstance(value, dict) or type(value.get('schema')) is not int or value['schema'] not in (2, 3)
+            or set(value) != (base_fields | ({'desktop_prepare_sha256', 'desktop_metadata_sha256',
+                                              'desktop_directory', 'desktop_parent_identity'}
+                                            if value['schema'] == 3 else set()))
+            or type(value['before_absent']) is not bool
             or (value['before_mode'] is not None and (type(value['before_mode']) is not int
                 or not 0 <= value['before_mode'] <= 0o777 or value['before_mode'] & 0o022))
             or (value['before_absent'] != (value['before_mode'] is None))
@@ -150,6 +155,16 @@ def _prepared(handle):
             or any(v is not None and not isinstance(v, str) for v in value['environment'].values())
             or value['before_sha256'] != hashlib.sha256(snapshot[0]).hexdigest()):
         raise MimeRecoveryError('変更前のMIME復旧記録が不正です')
+    if value['schema'] == 3:
+        desktop_prepare, desktop_plan = _load_json(handle, registry.DESKTOP_PREPARE)
+        desktop_metadata = handle.read(registry.DESKTOP_METADATA)
+        observation = desktop_plan.get('observation') if isinstance(desktop_plan, dict) else None
+        if (value['desktop_prepare_sha256'] != hashlib.sha256(desktop_prepare[0]).hexdigest()
+                or value['desktop_metadata_sha256'] != hashlib.sha256(desktop_metadata[0]).hexdigest()
+                or not isinstance(observation, dict)
+                or value['desktop_directory'] != observation.get('desktop_directory')
+                or value['desktop_parent_identity'] != observation.get('desktop_parent_identity')):
+            raise MimeRecoveryError('候補desktopの記録が一致しません')
     return prepare, snapshot, value
 
 
@@ -187,6 +202,1228 @@ def _reference(metadata, *, restored=False):
     return result
 
 
+def _rebind_applied_identity(prepared, applied, metadata, staged_identity):
+    """Build a replacement metadata value; this never authorizes a transition.
+
+    The caller must verify the old committed record, all snapshots, the
+    staged file and parent under the lifecycle lock before persisting or using
+    this value. A later state transition must bind its digest before rename.
+    """
+    if not isinstance(prepared, dict) or not isinstance(applied, bytes) or not isinstance(metadata, dict):
+        raise MimeRecoveryError('復旧記録の更新情報が不正です')
+    old_identity = metadata.get('applied_identity')
+    for identity in (old_identity, staged_identity):
+        if (not isinstance(identity, list) or len(identity) != 3
+                or any(type(part) is not int or part < 0 for part in identity)):
+            raise MimeRecoveryError('復元対象の実体識別が不正です')
+    expected = dict(prepared, applied_sha256=hashlib.sha256(applied).hexdigest(),
+                    applied_identity=old_identity, planned=True)
+    if (metadata != expected or staged_identity[2] != old_identity[2]
+            or staged_identity[:2] == old_identity[:2]):
+        raise MimeRecoveryError('既存の復旧記録または予定した権限が一致しません')
+    return dict(expected, applied_identity=staged_identity)
+
+
+def _rebound_reference(prepared, applied, metadata, next_metadata):
+    """Build a syntactic reference binding the original and rebound records."""
+    if not isinstance(next_metadata, dict):
+        raise MimeRecoveryError('復元後の補助記録が不正です')
+    expected = _rebind_applied_identity(prepared, applied, metadata,
+                                        next_metadata.get('applied_identity'))
+    if next_metadata != expected:
+        raise MimeRecoveryError('復元後の補助記録が一致しません')
+    reference = _reference(metadata)
+    reference.update(schema=4, phase='rebound',
+                     next_metadata_sha256=hashlib.sha256(_json(next_metadata)).hexdigest())
+    return reference
+
+
+def _stage_rebound_metadata(handle):
+    """Persist a verified provisional identity; does not perform restoration.
+
+    This isolated building block intentionally leaves its record in a
+    fail-closed state. It cannot authorize a rename or remove its evidence.
+    """
+    staged_name = '.dpane-mime-rebound'
+    if handle.names() != {registry.COMMITTED} or handle.mime_names() != registry.MIME_RECORDS:
+        raise MimeRecoveryError('基礎のMIME復旧記録が未完了です')
+    committed, record = _record(handle)
+    prepare, snapshot, prepared = _prepared(handle)
+    old_raw, metadata = _load_json(handle, registry.MIME_METADATA)
+    applied = handle.read(registry.MIME_APPLIED)
+    try:
+        reference = _reference(metadata)
+    except (TypeError, KeyError) as error:
+        raise MimeRecoveryError('基礎のMIME復旧記録が不正です') from error
+    if (record['operation'] != 'mime-change' or record['mime_recovery'] != reference
+            or old_raw[0] != _json(metadata)):
+        raise MimeRecoveryError('基礎のMIME復旧参照が一致しません')
+    _check_environment(prepared)
+    config = _open_target(prepared['target_directory'])
+    try:
+        _check_parent(config, prepared)
+        installation_paths.verify_directory_path(prepared['target_directory'], config)
+        if any(name.startswith('.dpane-mime-') for name in os.listdir(config)):
+            raise MimeRecoveryError('不明なMIME一時ファイルがあります')
+        old_identity = metadata.get('applied_identity') if isinstance(metadata, dict) else None
+        if (not isinstance(old_identity, list) or len(old_identity) != 3
+                or any(type(part) is not int or part < 0 for part in old_identity)
+                or old_identity[2] > 0o777 or old_identity[2] & 0o022):
+            raise MimeRecoveryError('基礎のMIME復旧記録が不正です')
+        if metadata != dict(prepared, applied_sha256=hashlib.sha256(applied[0]).hexdigest(),
+                            applied_identity=old_identity, planned=True):
+            raise MimeRecoveryError('基礎のMIME復旧記録が一致しません')
+        fd = os.open(staged_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=config)
+        try:
+            os.fchmod(fd, old_identity[2])
+            remaining = memoryview(applied[0])
+            while remaining:
+                count = os.write(fd, remaining)
+                if count <= 0:
+                    raise OSError('復元用一時ファイルを完全に書き込めません')
+                remaining = remaining[count:]
+            os.fsync(fd)
+            held = os.fstat(fd)
+            identity = [held.st_dev, held.st_ino, stat.S_IMODE(held.st_mode)]
+        finally:
+            os.close(fd)
+        os.fsync(config)
+        content = _read(config, staged_name)
+        if content != applied[0]:
+            raise MimeRecoveryError('一時ファイルと保存済み設定が一致しません')
+        updated = _rebind_applied_identity(prepared, applied[0], metadata, identity)
+        current = os.stat(staged_name, dir_fd=config, follow_symlinks=False)
+        if (handle.read(registry.COMMITTED) != committed
+                or handle.names() != {registry.COMMITTED}
+                or handle.mime_names() != registry.MIME_RECORDS
+                or handle.read(registry.MIME_PREPARE) != prepare
+                or handle.read(registry.MIME_BEFORE) != snapshot
+                or handle.read(registry.MIME_METADATA) != old_raw
+                or handle.read(registry.MIME_APPLIED) != applied
+                or _read(config, staged_name) != content
+                or [current.st_dev, current.st_ino, stat.S_IMODE(current.st_mode)] != identity):
+            raise MimeRecoveryError('記録または一時ファイルが検査中に変更されました')
+        _check_environment(prepared)
+        _check_parent(config, prepared)
+        installation_paths.verify_directory_path(prepared['target_directory'], config)
+        handle.create(registry.MIME_NEXT_METADATA, _json(updated))
+        return handle.read(registry.MIME_NEXT_METADATA)
+    finally:
+        os.close(config)
+
+
+def _begin_nested_default(handle, planned):
+    """Stage a default-change proposal over a verified active base journal."""
+    if not isinstance(planned, bytes) or len(planned) > MAX_BYTES:
+        raise MimeRecoveryError('既定変更の予定が不正です')
+    names = handle.mime_names()
+    candidate_names = registry.MIME_RECORDS | {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
+    if handle.names() != {registry.COMMITTED} or names not in (registry.MIME_RECORDS, candidate_names):
+        raise MimeRecoveryError('基礎のMIME復旧記録が未完了です')
+    committed, record = _record(handle)
+    prepare, before, prepared = _prepared(handle)
+    candidate = prepared['schema'] == 3
+    if candidate != (names == candidate_names):
+        raise MimeRecoveryError('候補の復旧参照が一致しません')
+    metadata_raw, metadata = _load_json(handle, registry.MIME_METADATA)
+    applied = handle.read(registry.MIME_APPLIED)
+    identity = metadata.get('applied_identity') if isinstance(metadata, dict) else None
+    if (not isinstance(identity, list) or len(identity) != 3
+            or any(type(part) is not int or part < 0 for part in identity)
+            or metadata_raw[0] != _json(metadata)
+            or metadata != dict(prepared, applied_sha256=hashlib.sha256(applied[0]).hexdigest(),
+                                applied_identity=identity, planned=True)
+            or record['operation'] not in ('mime-change', 'update', 'prune')
+            or record['mime_recovery'] != _reference(metadata)):
+        raise MimeRecoveryError('基礎のMIME復旧記録が一致しません')
+    base_before = None if prepared['before_absent'] else before[0]
+    _verify_candidate_association_planned(base_before, applied[0])
+    if candidate:
+        from candidate_desktop import _validate_candidate
+        _validate_candidate(handle, after_config=applied[0], after_identity=identity,
+                            metadata_ready=True, active=True)
+    try:
+        if plan_default_change(applied[0], DESKTOP_ID) != planned or planned == applied[0]:
+            raise MimeRecoveryError('既定変更の予定が一致しません')
+    except MimePlanError as error:
+        raise MimeRecoveryError(f'既定変更の予定が不正です: {error}') from error
+    _check_environment(prepared)
+    config = _open_target(prepared['target_directory'])
+    try:
+        _reject_temporaries(config)
+        _check_parent(config, prepared)
+        installation_paths.verify_directory_path(prepared['target_directory'], config)
+        def verify_base(expected_names):
+            _check_environment(prepared)
+            _check_parent(config, prepared)
+            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            if (handle.names() != {registry.COMMITTED} or handle.mime_names() != expected_names
+                    or handle.read(registry.COMMITTED) != committed
+                    or handle.read(registry.MIME_PREPARE) != prepare
+                    or handle.read(registry.MIME_BEFORE) != before
+                    or handle.read(registry.MIME_METADATA) != metadata_raw
+                    or handle.read(registry.MIME_APPLIED) != applied
+                    or _read(config) != applied[0] or _file_identity(config) != identity):
+                raise MimeRecoveryError('基礎の設定または復旧記録が変更されました')
+        verify_base(names)
+        nested = {'schema': 1, 'committed_sha256': hashlib.sha256(committed[0]).hexdigest(),
+                  'metadata_sha256': hashlib.sha256(metadata_raw[0]).hexdigest(),
+                  'before_identity': identity, 'planned_sha256': hashlib.sha256(planned).hexdigest()}
+        handle.create(registry.MIME_DEFAULT_APPLIED, planned)
+        nested_applied = handle.read(registry.MIME_DEFAULT_APPLIED)
+        if nested_applied[0] != planned:
+            raise MimeRecoveryError('既定変更の予定が変更されました')
+        verify_base(names | {registry.MIME_DEFAULT_APPLIED})
+        handle.create(registry.MIME_DEFAULT_PREPARE, _json(nested))
+        verify_base(names | {registry.MIME_DEFAULT_APPLIED, registry.MIME_DEFAULT_PREPARE})
+        if (handle.read(registry.MIME_DEFAULT_APPLIED) != nested_applied
+                or handle.read(registry.MIME_DEFAULT_PREPARE)[0] != _json(nested)):
+            raise MimeRecoveryError('既定変更の準備記録が変更されました')
+    finally:
+        os.close(config)
+
+
+def _load_nested_default(handle):
+    """Validate every immutable input of a prepared nested default change."""
+    expected_names = registry.MIME_RECORDS | {registry.MIME_DEFAULT_APPLIED, registry.MIME_DEFAULT_PREPARE}
+    candidate_names = expected_names | {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
+    names = handle.mime_names()
+    if handle.names() != {registry.COMMITTED} or names not in (expected_names, candidate_names):
+        raise MimeRecoveryError('既定変更の準備記録が未完了です')
+    committed, record = _record(handle)
+    prepare, before, prepared = _prepared(handle)
+    candidate = prepared['schema'] == 3
+    if candidate != (names == candidate_names):
+        raise MimeRecoveryError('候補の復旧参照が一致しません')
+    metadata_raw, metadata = _load_json(handle, registry.MIME_METADATA)
+    applied = handle.read(registry.MIME_APPLIED)
+    nested_prepare, nested = _load_json(handle, registry.MIME_DEFAULT_PREPARE)
+    planned = handle.read(registry.MIME_DEFAULT_APPLIED)
+    identity = metadata.get('applied_identity') if isinstance(metadata, dict) else None
+    if (not isinstance(identity, list) or len(identity) != 3
+            or any(type(part) is not int or part < 0 for part in identity)
+            or metadata_raw[0] != _json(metadata)
+            or metadata != dict(prepared, applied_sha256=hashlib.sha256(applied[0]).hexdigest(),
+                                applied_identity=identity, planned=True)
+            or record['operation'] not in ('mime-change', 'update', 'prune')
+            or record['mime_recovery'] != _reference(metadata)):
+        raise MimeRecoveryError('基礎のMIME復旧記録が一致しません')
+    expected = {'schema': 1, 'committed_sha256': hashlib.sha256(committed[0]).hexdigest(),
+                'metadata_sha256': hashlib.sha256(metadata_raw[0]).hexdigest(),
+                'before_identity': identity, 'planned_sha256': hashlib.sha256(planned[0]).hexdigest()}
+    if (not isinstance(nested, dict) or type(nested.get('schema')) is not int
+            or nested != expected or nested_prepare[0] != _json(expected)):
+        raise MimeRecoveryError('既定変更の準備記録が一致しません')
+    base_before = None if prepared['before_absent'] else before[0]
+    _verify_candidate_association_planned(base_before, applied[0])
+    if candidate:
+        from candidate_desktop import _validate_candidate
+        _validate_candidate(handle, after_config=applied[0], after_identity=identity,
+                            metadata_ready=True, active=True,
+                            extra_names={registry.MIME_DEFAULT_APPLIED, registry.MIME_DEFAULT_PREPARE})
+    try:
+        if plan_default_change(applied[0], DESKTOP_ID) != planned[0] or planned[0] == applied[0]:
+            raise MimeRecoveryError('既定変更の予定が一致しません')
+    except MimePlanError as error:
+        raise MimeRecoveryError(f'既定変更の予定が不正です: {error}') from error
+    return committed, record, prepare, before, prepared, metadata_raw, applied, nested_prepare, planned, identity
+
+
+def _apply_nested_default(handle):
+    """Apply and durably record a previously prepared default change."""
+    initial = _load_nested_default(handle)
+    (committed, old, _prepare, _before, prepared, metadata_raw, applied,
+     nested_prepare, planned, identity) = initial
+    candidate = prepared['schema'] == 3
+    _check_environment(prepared)
+    config = _open_target(prepared['target_directory'])
+    temporary = '.dpane-mime-default'
+    try:
+        _reject_temporaries(config)
+        def verify_base():
+            _check_environment(prepared)
+            _check_parent(config, prepared)
+            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            if (_load_nested_default(handle) != initial or _read(config) != applied[0]
+                    or _file_identity(config) != identity):
+                raise MimeRecoveryError('既定変更前の設定または記録が変更されました')
+        verify_base()
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=config)
+        try:
+            os.fchmod(fd, identity[2])
+            view = memoryview(planned[0])
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError('既定変更の一時ファイルを完全に書き込めません')
+                view = view[written:]
+            os.fsync(fd)
+            info = os.fstat(fd)
+            staged_identity = [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)]
+        finally:
+            os.close(fd)
+        os.fsync(config)
+        verify_base()
+        current = os.stat(temporary, dir_fd=config, follow_symlinks=False)
+        if ([current.st_dev, current.st_ino, stat.S_IMODE(current.st_mode)] != staged_identity
+                or _read(config, temporary) != planned[0]):
+            raise MimeRecoveryError('既定変更の一時ファイルが変更されました')
+        os.replace(temporary, 'mimeapps.list', src_dir_fd=config, dst_dir_fd=config)
+        os.fsync(config)
+        if _read(config) != planned[0] or _file_identity(config) != staged_identity:
+            raise MimeRecoveryError('既定変更後の設定が予定と一致しません')
+        installation_paths.verify_directory_path(prepared['target_directory'], config)
+        if candidate:
+            from candidate_desktop import _validate_candidate
+            _validate_candidate(handle, after_config=planned[0], after_identity=staged_identity,
+                metadata_ready=True, active=True, new_default=True,
+                extra_names={registry.MIME_DEFAULT_APPLIED, registry.MIME_DEFAULT_PREPARE})
+        default_meta = {'schema': 1, 'prepare_sha256': hashlib.sha256(nested_prepare[0]).hexdigest(),
+                        'applied_sha256': hashlib.sha256(planned[0]).hexdigest(),
+                        'applied_identity': staged_identity}
+        handle.create(registry.MIME_DEFAULT_METADATA, _json(default_meta))
+        nested_metadata = handle.read(registry.MIME_DEFAULT_METADATA)
+        if candidate:
+            _validate_candidate(handle, after_config=planned[0], after_identity=staged_identity,
+                metadata_ready=True, active=True, new_default=True,
+                extra_names={registry.MIME_DEFAULT_APPLIED, registry.MIME_DEFAULT_PREPARE,
+                             registry.MIME_DEFAULT_METADATA})
+        reference = _reference(json.loads(metadata_raw[0]))
+        reference.update(schema=5, phase='default',
+                         default_prepare_sha256=hashlib.sha256(nested_prepare[0]).hexdigest(),
+                         default_applied_sha256=hashlib.sha256(planned[0]).hexdigest(),
+                         default_metadata_sha256=hashlib.sha256(nested_metadata[0]).hexdigest())
+        value = dict(old, operation='mime-change', mime_recovery=reference, prune=None, uninstall=None,
+                     previous={'sha256': installation_operation.previous_digest(committed[0])})
+        layout = installation_paths.release_layout()
+        installation_operation.validate(value, parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+        pending_bytes = _json(value)
+        handle.create(registry.PENDING, pending_bytes)
+        expected_names = registry.MIME_RECORDS | {registry.MIME_DEFAULT_APPLIED,
+                                                  registry.MIME_DEFAULT_PREPARE,
+                                                  registry.MIME_DEFAULT_METADATA}
+        if candidate:
+            expected_names |= {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
+        if (handle.names() != {registry.COMMITTED, registry.PENDING}
+                or handle.mime_names() != expected_names
+                or handle.read(registry.COMMITTED) != committed
+                or handle.read(registry.MIME_PREPARE) != initial[2]
+                or handle.read(registry.MIME_BEFORE) != initial[3]
+                or handle.read(registry.MIME_METADATA) != metadata_raw
+                or handle.read(registry.MIME_APPLIED) != applied
+                or handle.read(registry.MIME_DEFAULT_PREPARE) != nested_prepare
+                or handle.read(registry.MIME_DEFAULT_APPLIED) != planned
+                or handle.read(registry.MIME_DEFAULT_METADATA) != nested_metadata
+                or nested_metadata[0] != _json(default_meta)
+                or _read(config) != planned[0] or _file_identity(config) != staged_identity):
+            raise MimeRecoveryError('既定変更の確定前に設定または記録が変わりました')
+        _check_environment(prepared)
+        _check_parent(config, prepared)
+        installation_paths.verify_directory_path(prepared['target_directory'], config)
+        pending = handle.read(registry.PENDING)
+        if pending[0] != pending_bytes:
+            raise MimeRecoveryError('既定変更の操作記録が変更されました')
+        handle.commit_staged(pending, committed)
+    finally:
+        os.close(config)
+
+
+def _load_committed_nested_default(handle, *, allow_next=False, allow_source=False):
+    """Validate a completed B2 journal without consulting installed payloads."""
+    expected_names = registry.MIME_RECORDS | {registry.MIME_DEFAULT_APPLIED,
+        registry.MIME_DEFAULT_PREPARE, registry.MIME_DEFAULT_METADATA}
+    if allow_next:
+        expected_names |= {registry.MIME_NEXT_METADATA}
+    if allow_source:
+        expected_names |= {registry.MIME_DEFAULT_SOURCE}
+    if {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA} <= handle.mime_names():
+        expected_names |= {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
+    if handle.names() != {registry.COMMITTED} or handle.mime_names() != expected_names:
+        raise MimeRecoveryError('確定した既定変更の記録が揃っていません')
+    committed, record = _record(handle)
+    prepare, before, prepared = _prepared(handle)
+    metadata_raw, metadata = _load_json(handle, registry.MIME_METADATA)
+    applied = handle.read(registry.MIME_APPLIED)
+    nested_prepare, nested = _load_json(handle, registry.MIME_DEFAULT_PREPARE)
+    planned = handle.read(registry.MIME_DEFAULT_APPLIED)
+    default_raw, default = _load_json(handle, registry.MIME_DEFAULT_METADATA)
+    if record['operation'] not in ('mime-change', 'update', 'prune') or not isinstance(record.get('previous'), dict):
+        raise MimeRecoveryError('確定記録が既定変更を参照していません')
+    identity = metadata.get('applied_identity') if isinstance(metadata, dict) else None
+    default_identity = default.get('applied_identity') if isinstance(default, dict) else None
+    for item in (identity, default_identity):
+        if (not isinstance(item, list) or len(item) != 3
+                or any(type(part) is not int or part < 0 for part in item)):
+            raise MimeRecoveryError('MIME設定の実体識別が不正です')
+    if (metadata_raw[0] != _json(metadata)
+            or metadata != dict(prepared, applied_sha256=hashlib.sha256(applied[0]).hexdigest(),
+                                applied_identity=identity, planned=True)):
+        raise MimeRecoveryError('基礎のMIME復旧記録が一致しません')
+    base_hash = nested.get('committed_sha256') if isinstance(nested, dict) else None
+    try:
+        installation_operation._sha256(base_hash, '既定変更前の確定記録')
+    except installation_operation.OperationRecordError as error:
+        raise MimeRecoveryError('既定変更前の記録識別が不正です') from error
+    if record['operation'] == 'mime-change' and record['previous']['sha256'] != base_hash:
+        raise MimeRecoveryError('既定変更前の記録が一致しません')
+    expected_nested = {'schema': 1, 'committed_sha256': base_hash,
+                       'metadata_sha256': hashlib.sha256(metadata_raw[0]).hexdigest(),
+                       'before_identity': identity, 'planned_sha256': hashlib.sha256(planned[0]).hexdigest()}
+    if (not isinstance(nested, dict) or type(nested.get('schema')) is not int
+            or nested != expected_nested or nested_prepare[0] != _json(expected_nested)):
+        raise MimeRecoveryError('既定変更の準備記録が一致しません')
+    expected_default = {'schema': 1, 'prepare_sha256': hashlib.sha256(nested_prepare[0]).hexdigest(),
+                        'applied_sha256': hashlib.sha256(planned[0]).hexdigest(),
+                        'applied_identity': default_identity}
+    if (not isinstance(default, dict) or type(default.get('schema')) is not int
+            or default != expected_default or default_raw[0] != _json(expected_default)):
+        raise MimeRecoveryError('既定変更の確定情報が一致しません')
+    reference = _reference(metadata)
+    reference.update(schema=5, phase='default',
+                     default_prepare_sha256=hashlib.sha256(nested_prepare[0]).hexdigest(),
+                     default_applied_sha256=hashlib.sha256(planned[0]).hexdigest(),
+                     default_metadata_sha256=hashlib.sha256(default_raw[0]).hexdigest())
+    if record['operation'] not in ('mime-change', 'update', 'prune') or record['mime_recovery'] != reference:
+        raise MimeRecoveryError('既定変更と確定記録が一致しません')
+    base_before = None if prepared['before_absent'] else before[0]
+    _verify_candidate_association_planned(base_before, applied[0])
+    try:
+        if plan_default_change(applied[0], DESKTOP_ID) != planned[0] or planned[0] == applied[0]:
+            raise MimeRecoveryError('既定変更の予定が一致しません')
+    except MimePlanError as error:
+        raise MimeRecoveryError(f'既定変更の予定が不正です: {error}') from error
+    if prepared['schema'] == 3:
+        import candidate_desktop
+        extras = {registry.MIME_DEFAULT_PREPARE, registry.MIME_DEFAULT_APPLIED,
+                  registry.MIME_DEFAULT_METADATA}
+        if allow_next:
+            extras.add(registry.MIME_NEXT_METADATA)
+        if allow_source:
+            extras.add(registry.MIME_DEFAULT_SOURCE)
+        candidate_desktop._validate_candidate(handle, after_config=planned[0],
+            after_identity=default_identity, metadata_ready=True, active=True,
+            extra_names=extras, new_default=True, verify_gio=False, independent=True)
+    elif {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA} & expected_names:
+        raise MimeRecoveryError('候補とMIME復旧記録が対応していません')
+    return (committed, record, prepare, before, prepared, metadata_raw, applied,
+            nested_prepare, planned, default_raw, metadata, default_identity)
+
+
+def _stage_nested_rebound(handle):
+    """Stage a verified B1 copy for a completed nested B2, without replacing it."""
+    initial = _load_committed_nested_default(handle)
+    (_committed, _record_value, _prepare, _before, prepared, _metadata_raw, applied,
+     _nested_prepare, planned, _default_raw, metadata, default_identity) = initial
+    _check_environment(prepared)
+    config = _open_target(prepared['target_directory'])
+    temporary = '.dpane-mime-rebound'
+    try:
+        _reject_temporaries(config)
+        def verify_default():
+            _check_environment(prepared)
+            _check_parent(config, prepared)
+            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            if (_load_committed_nested_default(handle) != initial
+                    or _read(config) != planned[0] or _file_identity(config) != default_identity):
+                raise MimeRecoveryError('既定変更後の設定または記録が変更されました')
+        verify_default()
+        old_identity = metadata['applied_identity']
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=config)
+        try:
+            os.fchmod(fd, old_identity[2])
+            view = memoryview(applied[0])
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError('復元用一時ファイルを完全に書き込めません')
+                view = view[written:]
+            os.fsync(fd)
+            info = os.fstat(fd)
+            identity = [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)]
+        finally:
+            os.close(fd)
+        os.fsync(config)
+        verify_default()
+        current = os.stat(temporary, dir_fd=config, follow_symlinks=False)
+        if ([current.st_dev, current.st_ino, stat.S_IMODE(current.st_mode)] != identity
+                or _read(config, temporary) != applied[0]):
+            raise MimeRecoveryError('復元用一時ファイルが変更されました')
+        rebound = _rebind_applied_identity(prepared, applied[0], metadata, identity)
+        handle.create(registry.MIME_NEXT_METADATA, _json(rebound))
+        if handle.read(registry.MIME_NEXT_METADATA)[0] != _json(rebound):
+            raise MimeRecoveryError('復元後の補助記録が変更されました')
+    finally:
+        os.close(config)
+
+
+def _restore_nested_default(handle):
+    """Restore B1 from a verified staged copy; cleanup remains disabled."""
+    has_source = registry.MIME_DEFAULT_SOURCE in handle.mime_names()
+    initial = _load_committed_nested_default(handle, allow_next=True, allow_source=has_source)
+    (committed, old, prepare, before, prepared, metadata_raw, applied,
+     nested_prepare, planned, default_raw, metadata, default_identity) = initial
+    source = None
+    if old['operation'] in ('update', 'prune'):
+        if registry.MIME_DEFAULT_SOURCE not in handle.mime_names():
+            handle.create(registry.MIME_DEFAULT_SOURCE, committed[0])
+        source = handle.read(registry.MIME_DEFAULT_SOURCE)
+        if source[0] != committed[0]:
+            raise MimeRecoveryError('既定復元元の確定記録が一致しません')
+        initial = _load_committed_nested_default(handle, allow_next=True, allow_source=True)
+    elif has_source:
+        raise MimeRecoveryError('不要な既定復元元記録があります')
+    next_raw, next_metadata = _load_json(handle, registry.MIME_NEXT_METADATA)
+    if next_raw[0] != _json(next_metadata):
+        raise MimeRecoveryError('復元後の補助記録が不正です')
+    reference = _rebound_reference(prepared, applied[0], metadata, next_metadata)
+    next_identity = next_metadata['applied_identity']
+    candidate_records = None
+    if prepared['schema'] == 3:
+        import candidate_desktop
+        candidate_records = candidate_desktop._validate_candidate(handle,
+            after_config=planned[0], after_identity=default_identity, metadata_ready=True,
+            active=True, extra_names={registry.MIME_DEFAULT_PREPARE, registry.MIME_DEFAULT_APPLIED,
+                                     registry.MIME_DEFAULT_METADATA, registry.MIME_NEXT_METADATA}
+                                     | ({registry.MIME_DEFAULT_SOURCE} if source else set()),
+            new_default=True, verify_gio=False, independent=True)
+    def verify_candidate(effective):
+        if candidate_records is None:
+            return
+        prepare_raw, desktop_metadata_raw, observation = candidate_records
+        if (handle.read(registry.DESKTOP_PREPARE) != prepare_raw
+                or handle.read(registry.DESKTOP_METADATA) != desktop_metadata_raw):
+            raise MimeRecoveryError('候補の管理記録が変更されました')
+        desktop_meta = json.loads(desktop_metadata_raw[0])
+        apps = installation_paths.open_existing_directory(observation['desktop_directory'])
+        try:
+            found, digest, _ = installation_launch._file(apps, DESKTOP_ID)
+            desktop_plan = json.loads(prepare_raw[0])
+            if ([os.fstat(apps).st_dev, os.fstat(apps).st_ino] != observation['desktop_parent_identity']
+                    or [found.st_dev, found.st_ino, stat.S_IMODE(found.st_mode)] != desktop_meta['identity']
+                    or digest != desktop_plan['candidate_sha256']
+                    or (effective is not None and (
+                        candidate_desktop.candidate_default_probe._query_effective() != effective
+                        or DESKTOP_ID not in candidate_desktop.candidate_default_probe._query_associated()))):
+                raise MimeRecoveryError('候補または実効既定が変更されました')
+            installation_paths.verify_directory_path(observation['desktop_directory'], apps)
+        finally:
+            os.close(apps)
+    _check_environment(prepared)
+    config = _open_target(prepared['target_directory'])
+    temporary = '.dpane-mime-rebound'
+    try:
+        def verify_target():
+            _check_environment(prepared)
+            _check_parent(config, prepared)
+            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            if any(name.startswith('.dpane-mime-') and name != temporary for name in os.listdir(config)):
+                raise MimeRecoveryError('不明なMIME一時ファイルがあります')
+            current = os.stat(temporary, dir_fd=config, follow_symlinks=False)
+            if (_read(config) != planned[0] or _file_identity(config) != default_identity
+                    or _read(config, temporary) != applied[0]
+                    or [current.st_dev, current.st_ino, stat.S_IMODE(current.st_mode)] != next_identity):
+                raise MimeRecoveryError('復元前の設定または一時ファイルが変更されました')
+        if _load_committed_nested_default(handle, allow_next=True, allow_source=source is not None) != initial:
+            raise MimeRecoveryError('既定変更の記録が変更されました')
+        verify_target()
+        value = dict(old, operation='mime-change', mime_recovery=reference, prune=None, uninstall=None,
+                     previous={'sha256': installation_operation.previous_digest(committed[0])})
+        layout = installation_paths.release_layout()
+        installation_operation.validate(value, parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+        pending_bytes = _json(value)
+        handle.create(registry.PENDING, pending_bytes)
+        expected_names = registry.MIME_RECORDS | {registry.MIME_DEFAULT_PREPARE,
+            registry.MIME_DEFAULT_APPLIED, registry.MIME_DEFAULT_METADATA, registry.MIME_NEXT_METADATA}
+        if candidate_records is not None:
+            expected_names |= {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
+        if source is not None:
+            expected_names |= {registry.MIME_DEFAULT_SOURCE}
+        if (handle.names() != {registry.COMMITTED, registry.PENDING} or handle.mime_names() != expected_names
+                or handle.read(registry.COMMITTED) != committed
+                or handle.read(registry.MIME_PREPARE) != prepare
+                or handle.read(registry.MIME_BEFORE) != before
+                or handle.read(registry.MIME_METADATA) != metadata_raw
+                or handle.read(registry.MIME_APPLIED) != applied
+                or handle.read(registry.MIME_DEFAULT_PREPARE) != nested_prepare
+                or handle.read(registry.MIME_DEFAULT_APPLIED) != planned
+                or handle.read(registry.MIME_DEFAULT_METADATA) != default_raw
+                or handle.read(registry.MIME_NEXT_METADATA) != next_raw
+                or (source is not None and handle.read(registry.MIME_DEFAULT_SOURCE) != source)):
+            raise MimeRecoveryError('復元前の操作記録が変更されました')
+        verify_target()
+        verify_candidate(None)
+        pending = handle.read(registry.PENDING)
+        if pending[0] != pending_bytes:
+            raise MimeRecoveryError('復元の操作記録が変更されました')
+        os.replace(temporary, 'mimeapps.list', src_dir_fd=config, dst_dir_fd=config)
+        os.fsync(config)
+        if _read(config) != applied[0] or _file_identity(config) != next_identity:
+            raise MimeRecoveryError('復元後の設定が予定と一致しません')
+        if candidate_records is not None:
+            verify_candidate(None)
+        _check_environment(prepared)
+        _check_parent(config, prepared)
+        installation_paths.verify_directory_path(prepared['target_directory'], config)
+        if (handle.names() != {registry.COMMITTED, registry.PENDING} or handle.mime_names() != expected_names
+                or handle.read(registry.COMMITTED) != committed or handle.read(registry.PENDING) != pending
+                or handle.read(registry.MIME_PREPARE) != prepare or handle.read(registry.MIME_BEFORE) != before
+                or handle.read(registry.MIME_METADATA) != metadata_raw or handle.read(registry.MIME_APPLIED) != applied
+                or handle.read(registry.MIME_DEFAULT_PREPARE) != nested_prepare
+                or handle.read(registry.MIME_DEFAULT_APPLIED) != planned
+                or handle.read(registry.MIME_DEFAULT_METADATA) != default_raw
+                or handle.read(registry.MIME_NEXT_METADATA) != next_raw
+                or (source is not None and handle.read(registry.MIME_DEFAULT_SOURCE) != source)):
+            raise MimeRecoveryError('復元後に操作記録が変更されました')
+        handle.commit_staged(pending, committed)
+    finally:
+        os.close(config)
+
+
+def _load_rebound_state(handle, *, candidate_config=None, candidate_identity=None):
+    """Validate the rebound C and retained nested history, without cleanup."""
+    names = registry.MIME_RECORDS | {registry.MIME_DEFAULT_APPLIED, registry.MIME_DEFAULT_PREPARE,
+                                     registry.MIME_DEFAULT_METADATA, registry.MIME_NEXT_METADATA}
+    source = handle.read(registry.MIME_DEFAULT_SOURCE) if registry.MIME_DEFAULT_SOURCE in handle.mime_names() else None
+    if source is not None:
+        names |= {registry.MIME_DEFAULT_SOURCE}
+    if {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA} <= handle.mime_names():
+        names |= {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
+    if handle.names() != {registry.COMMITTED} or handle.mime_names() != names:
+        raise MimeRecoveryError('復元後の記録が揃っていません')
+    committed, record = _record(handle)
+    if (record['operation'] not in ('mime-change', 'update', 'prune')
+            or not isinstance(record['mime_recovery'], dict)
+            or record['mime_recovery'].get('schema') not in (4, 7)
+            or (record['mime_recovery']['schema'] == 4 and record['operation'] != 'mime-change')):
+        raise MimeRecoveryError('復元後の確定記録ではありません')
+    prepare, before, prepared = _prepared(handle)
+    metadata_raw, metadata = _load_json(handle, registry.MIME_METADATA)
+    applied = handle.read(registry.MIME_APPLIED)
+    nested_prepare, nested = _load_json(handle, registry.MIME_DEFAULT_PREPARE)
+    planned = handle.read(registry.MIME_DEFAULT_APPLIED)
+    default_raw, default = _load_json(handle, registry.MIME_DEFAULT_METADATA)
+    next_raw, next_metadata = _load_json(handle, registry.MIME_NEXT_METADATA)
+    identity = metadata.get('applied_identity') if isinstance(metadata, dict) else None
+    default_identity = default.get('applied_identity') if isinstance(default, dict) else None
+    for item in (identity, default_identity):
+        if (not isinstance(item, list) or len(item) != 3
+                or any(type(part) is not int or part < 0 for part in item)):
+            raise MimeRecoveryError('MIME設定の実体識別が不正です')
+    if (metadata_raw[0] != _json(metadata)
+            or metadata != dict(prepared, applied_sha256=hashlib.sha256(applied[0]).hexdigest(),
+                                applied_identity=identity, planned=True)):
+        raise MimeRecoveryError('基礎のMIME復旧記録が一致しません')
+    if not isinstance(nested, dict) or type(nested.get('schema')) is not int:
+        raise MimeRecoveryError('既定変更の準備記録が不正です')
+    base_digest = nested.get('committed_sha256')
+    try:
+        installation_operation._sha256(base_digest, '基礎の確定記録')
+    except installation_operation.OperationRecordError as error:
+        raise MimeRecoveryError('基礎の確定記録の識別が不正です') from error
+    expected_nested = {'schema': 1, 'committed_sha256': base_digest,
+        'metadata_sha256': hashlib.sha256(metadata_raw[0]).hexdigest(),
+        'before_identity': identity, 'planned_sha256': hashlib.sha256(planned[0]).hexdigest()}
+    expected_default = {'schema': 1, 'prepare_sha256': hashlib.sha256(nested_prepare[0]).hexdigest(),
+        'applied_sha256': hashlib.sha256(planned[0]).hexdigest(), 'applied_identity': default_identity}
+    if (nested != expected_nested or nested_prepare[0] != _json(expected_nested)
+            or not isinstance(default, dict) or type(default.get('schema')) is not int
+            or default != expected_default or default_raw[0] != _json(expected_default)
+            or next_raw[0] != _json(next_metadata)):
+        raise MimeRecoveryError('既定変更の復旧記録が一致しません')
+    rebound_reference = _rebound_reference(prepared, applied[0], metadata, next_metadata)
+    if record['mime_recovery']['schema'] == 7:
+        if source is None:
+            raise MimeRecoveryError('再利用する候補の復元元記録がありません')
+        rebound_reference = dict(rebound_reference, schema=7, phase='rebound-bound',
+            source_sha256=hashlib.sha256(source[0]).hexdigest(),
+            default_prepare_sha256=hashlib.sha256(nested_prepare[0]).hexdigest(),
+            default_applied_sha256=hashlib.sha256(planned[0]).hexdigest(),
+            default_metadata_sha256=hashlib.sha256(default_raw[0]).hexdigest())
+    if record['mime_recovery'] != rebound_reference:
+        raise MimeRecoveryError('復元後の参照が一致しません')
+    previous_ref = _reference(metadata)
+    previous_ref.update(schema=5, phase='default',
+        default_prepare_sha256=hashlib.sha256(nested_prepare[0]).hexdigest(),
+        default_applied_sha256=hashlib.sha256(planned[0]).hexdigest(),
+        default_metadata_sha256=hashlib.sha256(default_raw[0]).hexdigest())
+    if source is not None:
+        layout = installation_paths.release_layout()
+        previous = installation_operation.parse(source[0], parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+        base_ref = _rebound_reference(prepared, applied[0], metadata, next_metadata)
+        expected_record = dict(previous, operation='mime-change', mime_recovery=base_ref,
+                               prune=None, uninstall=None, previous={'sha256': hashlib.sha256(source[0]).hexdigest()})
+        valid_old = previous['operation'] in ('mime-change', 'update', 'prune') and previous['mime_recovery'] == previous_ref
+        if record['mime_recovery']['schema'] == 4:
+            valid = record == expected_record
+        elif record['operation'] == 'mime-change':
+            valid = record['previous']['sha256'] == hashlib.sha256(_json(expected_record)).hexdigest()
+        else:
+            valid = True
+        if not valid_old or not valid:
+            raise MimeRecoveryError('復元前後の確定記録の来歴が一致しません')
+    else:
+        previous = dict(record, mime_recovery=previous_ref, previous={'sha256': base_digest})
+        if hashlib.sha256(_json(previous)).hexdigest() != record['previous']['sha256']:
+            raise MimeRecoveryError('復元前後の確定記録の来歴が一致しません')
+    base_before = None if prepared['before_absent'] else before[0]
+    _verify_candidate_association_planned(base_before, applied[0])
+    try:
+        if plan_default_change(applied[0], DESKTOP_ID) != planned[0] or planned[0] == applied[0]:
+            raise MimeRecoveryError('既定変更の予定が一致しません')
+    except MimePlanError as error:
+        raise MimeRecoveryError(f'既定変更の予定が不正です: {error}') from error
+    if prepared['schema'] == 3:
+        import candidate_desktop
+        candidate_desktop._validate_candidate(handle,
+            after_config=applied[0] if candidate_config is None else candidate_config,
+            after_identity=next_metadata['applied_identity'] if candidate_identity is None else candidate_identity,
+            metadata_ready=True, active=True,
+            extra_names={registry.MIME_DEFAULT_PREPARE, registry.MIME_DEFAULT_APPLIED,
+                         registry.MIME_DEFAULT_METADATA, registry.MIME_NEXT_METADATA}
+                         | ({registry.MIME_DEFAULT_SOURCE} if source else set()),
+            verify_gio=False, independent=True)
+    elif {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA} & names:
+        raise MimeRecoveryError('候補とMIME復旧記録が対応していません')
+    return (committed, record, prepare, before, prepared, metadata_raw, applied,
+            next_raw, next_metadata, nested_prepare, planned, default_raw)
+
+
+def _bind_rebound_state(handle):
+    """Bind a restored default's retained history before later maintenance."""
+    names = handle.names()
+    if names not in ({registry.COMMITTED}, {registry.COMMITTED, registry.PENDING}):
+        raise MimeRecoveryError('候補復元後の操作記録が未完了です')
+    committed = handle.read(registry.COMMITTED)
+    pending = handle.read(registry.PENDING) if registry.PENDING in names else None
+    if pending is not None and pending[0] == committed[0]:
+        handle.finalize_committed_cleanup()
+        pending = None
+    class PreviousView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def names(self):
+            current = handle.names()
+            if (pending is not None and current == {registry.COMMITTED, registry.PENDING}
+                    and handle.read(registry.COMMITTED) == committed and handle.read(registry.PENDING) == pending):
+                return {registry.COMMITTED}
+            return current
+    view = PreviousView()
+    state = _load_rebound_state(view)
+    (_committed, old, _prepare, _before, prepared, metadata_raw, applied,
+     _next_raw, next_metadata, nested_prepare, planned, default_raw) = state
+    if prepared['schema'] != 3:
+        raise MimeRecoveryError('再利用する候補の記録ではありません')
+    if old['mime_recovery']['schema'] == 7:
+        if pending is not None:
+            raise MimeRecoveryError('再利用前の未完了操作が残っています')
+        return
+    if registry.MIME_DEFAULT_SOURCE not in handle.mime_names():
+        if pending is not None:
+            raise MimeRecoveryError('再利用前の復元元記録がありません')
+        _nested_raw, nested = _load_json(handle, registry.MIME_DEFAULT_PREPARE)
+        _metadata_raw, metadata = _load_json(handle, registry.MIME_METADATA)
+        reference = _reference(metadata)
+        reference.update(schema=5, phase='default',
+            default_prepare_sha256=hashlib.sha256(nested_prepare[0]).hexdigest(),
+            default_applied_sha256=hashlib.sha256(planned[0]).hexdigest(),
+            default_metadata_sha256=hashlib.sha256(default_raw[0]).hexdigest())
+        source_value = dict(old, mime_recovery=reference, previous={'sha256': nested['committed_sha256']})
+        source_bytes = _json(source_value)
+        if hashlib.sha256(source_bytes).hexdigest() != old['previous']['sha256']:
+            raise MimeRecoveryError('再利用する復元元の来歴が一致しません')
+        handle.create(registry.MIME_DEFAULT_SOURCE, source_bytes)
+        state = _load_rebound_state(view)
+    source = handle.read(registry.MIME_DEFAULT_SOURCE)
+    reference = dict(old['mime_recovery'], schema=7, phase='rebound-bound',
+        source_sha256=hashlib.sha256(source[0]).hexdigest(),
+        default_prepare_sha256=hashlib.sha256(nested_prepare[0]).hexdigest(),
+        default_applied_sha256=hashlib.sha256(planned[0]).hexdigest(),
+        default_metadata_sha256=hashlib.sha256(default_raw[0]).hexdigest())
+    value = dict(old, operation='mime-change', mime_recovery=reference, prune=None, uninstall=None,
+                 previous={'sha256': hashlib.sha256(committed[0]).hexdigest()})
+    layout = installation_paths.release_layout()
+    installation_operation.validate(value, parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+    if pending is None:
+        handle.create(registry.PENDING, _json(value))
+        pending = handle.read(registry.PENDING)
+    if pending[0] != _json(value) or _load_rebound_state(view) != state:
+        raise MimeRecoveryError('候補復元後の再利用記録が一致しません')
+    handle.commit_staged(pending, committed)
+
+
+_REBIND_CLEANUP_ORDER = (registry.MIME_DEFAULT_SOURCE, registry.MIME_DEFAULT_APPLIED,
+    registry.MIME_DEFAULT_PREPARE, registry.MIME_DEFAULT_METADATA, registry.MIME_OLD_METADATA, registry.MIME_REBIND)
+
+
+def _finish_candidate_rebind(handle):
+    """Retire old default history after the new base is durably published."""
+    names = handle.names()
+    if names not in ({registry.COMMITTED}, {registry.COMMITTED, registry.PENDING}):
+        raise MimeRecoveryError('候補再利用の確定記録が未完了です')
+    committed = handle.read(registry.COMMITTED)
+    if registry.PENDING in names:
+        if handle.read(registry.PENDING)[0] != committed[0]:
+            raise MimeRecoveryError('候補再利用の未完了操作が一致しません')
+        handle.finalize_committed_cleanup()
+    _committed, record = _record(handle)
+    base_names = registry.MIME_RECORDS | {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
+    extras = handle.mime_names() - base_names
+    if (record['operation'] != 'mime-change' or not isinstance(record.get('mime_recovery'), dict)
+            or record['mime_recovery'].get('schema') != 2 or handle.mime_names() != base_names | extras
+            or extras not in [set(_REBIND_CLEANUP_ORDER[i:]) for i in range(len(_REBIND_CLEANUP_ORDER))]):
+        raise MimeRecoveryError('候補再利用の後処理記録が不正です')
+    old_raw = handle.read(registry.MIME_REBIND)
+    layout = installation_paths.release_layout()
+    old = installation_operation.parse(old_raw[0], parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+    if (not isinstance(old.get('mime_recovery'), dict) or old['mime_recovery'].get('schema') != 7
+            or hashlib.sha256(old_raw[0]).hexdigest() != record['previous']['sha256']):
+        raise MimeRecoveryError('候補再利用前の確定記録が一致しません')
+    metadata_raw, metadata = _load_json(handle, registry.MIME_METADATA)
+    applied = handle.read(registry.MIME_APPLIED)
+    identity = metadata.get('applied_identity') if isinstance(metadata, dict) else None
+    if (metadata_raw[0] != _json(metadata) or record['mime_recovery'] != _reference(metadata)
+            or hashlib.sha256(metadata_raw[0]).hexdigest() != old['mime_recovery']['next_metadata_sha256']
+            or record != dict(old, operation='mime-change', mime_recovery=_reference(metadata),
+                              prune=None, uninstall=None, previous={'sha256': hashlib.sha256(old_raw[0]).hexdigest()})):
+        raise MimeRecoveryError('候補再利用後の確定記録が一致しません')
+    expected_hashes = {registry.MIME_DEFAULT_SOURCE: old['mime_recovery']['source_sha256'],
+        registry.MIME_DEFAULT_PREPARE: old['mime_recovery']['default_prepare_sha256'],
+        registry.MIME_DEFAULT_APPLIED: old['mime_recovery']['default_applied_sha256'],
+        registry.MIME_DEFAULT_METADATA: old['mime_recovery']['default_metadata_sha256'],
+        registry.MIME_OLD_METADATA: old['mime_recovery']['metadata_sha256']}
+    def check():
+        import candidate_desktop
+        if (handle.names() != {registry.COMMITTED} or handle.read(registry.COMMITTED) != committed
+                or handle.mime_names() != base_names | extras or handle.read(registry.MIME_REBIND) != old_raw
+                or handle.read(registry.MIME_METADATA) != metadata_raw or handle.read(registry.MIME_APPLIED) != applied):
+            raise MimeRecoveryError('候補再利用の記録が変更されました')
+        entries = {name: handle.read(name) for name in extras}
+        if any(hashlib.sha256(entries[name][0]).hexdigest() != expected_hashes[name]
+               for name in extras if name in expected_hashes):
+            raise MimeRecoveryError('候補再利用の履歴が変更されました')
+        candidate_desktop._validate_candidate(handle, after_config=applied[0], after_identity=identity,
+            metadata_ready=True, active=True, verify_gio=False, independent=True, extra_names=extras)
+        return entries
+    for name in _REBIND_CLEANUP_ORDER:
+        if name not in extras:
+            continue
+        entries = check()
+        handle.remove_nested_mime_record(name, entries[name])
+        extras.remove(name)
+
+
+def _rearm_candidate(handle):
+    """Promote restored B1 metadata, retaining enough history to resume."""
+    names = handle.names()
+    if names not in ({registry.COMMITTED}, {registry.COMMITTED, registry.PENDING}):
+        raise MimeRecoveryError('候補再利用の操作記録が未完了です')
+    committed = handle.read(registry.COMMITTED)
+    layout = installation_paths.release_layout()
+    old = installation_operation.parse(committed[0], parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+    if (isinstance(old.get('mime_recovery'), dict) and old['mime_recovery'].get('schema') == 2
+            and registry.MIME_REBIND in handle.mime_names()):
+        _finish_candidate_rebind(handle)
+        return
+    if (not isinstance(old.get('mime_recovery'), dict) or old['mime_recovery'].get('schema') != 7):
+        raise MimeRecoveryError('再利用できる候補の記録ではありません')
+    pending = handle.read(registry.PENDING) if registry.PENDING in names else None
+    if pending is not None and pending[0] == committed[0]:
+        handle.finalize_committed_cleanup()
+        pending = None
+    extra_names = {registry.MIME_REBIND, registry.MIME_OLD_METADATA}
+    if registry.MIME_REBIND not in handle.mime_names():
+        if pending is not None:
+            raise MimeRecoveryError('候補再利用前の記録がありません')
+        handle.create(registry.MIME_REBIND, committed[0])
+    rebound = handle.read(registry.MIME_REBIND)
+    if rebound[0] != committed[0]:
+        raise MimeRecoveryError('候補再利用前の記録が一致しません')
+    swapped = registry.MIME_NEXT_METADATA not in handle.mime_names()
+    if registry.MIME_OLD_METADATA not in handle.mime_names():
+        if pending is not None or swapped:
+            raise MimeRecoveryError('候補再利用前のメタデータがありません')
+        handle.create(registry.MIME_OLD_METADATA, handle.read(registry.MIME_METADATA)[0])
+    old_metadata = handle.read(registry.MIME_OLD_METADATA)
+    if hashlib.sha256(old_metadata[0]).hexdigest() != old['mime_recovery']['metadata_sha256']:
+        raise MimeRecoveryError('候補再利用前のメタデータが一致しません')
+    class ReboundView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def names(self):
+            current = handle.names()
+            if (pending is not None and current == {registry.COMMITTED, registry.PENDING}
+                    and handle.read(registry.COMMITTED) == committed and handle.read(registry.PENDING) == pending):
+                return {registry.COMMITTED}
+            return current
+        def mime_names(self):
+            current = handle.mime_names() - extra_names
+            if swapped:
+                current.add(registry.MIME_NEXT_METADATA)
+            return current
+        def read(self, name):
+            if swapped and name == registry.MIME_METADATA:
+                return handle.read(registry.MIME_OLD_METADATA)
+            if swapped and name == registry.MIME_NEXT_METADATA:
+                return handle.read(registry.MIME_METADATA)
+            return handle.read(name)
+    view = ReboundView()
+    state = _load_rebound_state(view)
+    next_metadata = state[8]
+    new_reference = _reference(next_metadata)
+    value = dict(old, operation='mime-change', mime_recovery=new_reference, prune=None, uninstall=None,
+                 previous={'sha256': hashlib.sha256(committed[0]).hexdigest()})
+    installation_operation.validate(value, parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+    if pending is None:
+        if swapped:
+            raise MimeRecoveryError('候補再利用の未完了記録がありません')
+        handle.create(registry.PENDING, _json(value))
+        pending = handle.read(registry.PENDING)
+    if (pending[0] != _json(value) or handle.read(registry.MIME_REBIND) != rebound
+            or handle.read(registry.MIME_OLD_METADATA) != old_metadata):
+        raise MimeRecoveryError('候補再利用の準備記録が変更されました')
+    _load_rebound_state(view)
+    if not swapped:
+        old_current = handle.read(registry.MIME_METADATA)
+        new_current = handle.read(registry.MIME_NEXT_METADATA)
+        if (old_current[0] != old_metadata[0]
+                or hashlib.sha256(new_current[0]).hexdigest() != old['mime_recovery']['next_metadata_sha256']):
+            raise MimeRecoveryError('候補再利用のメタデータが一致しません')
+        handle.promote_mime_metadata(old_current, new_current)
+        swapped = True
+        _load_rebound_state(view)
+    if (handle.read(registry.MIME_REBIND) != rebound or handle.read(registry.MIME_OLD_METADATA) != old_metadata
+            or handle.read(registry.PENDING) != pending or handle.read(registry.COMMITTED) != committed):
+        raise MimeRecoveryError('候補再利用の確定前に記録が変更されました')
+    handle.commit_staged(pending, committed)
+    _finish_candidate_rebind(handle)
+
+
+def _restore_rebound_settings(handle):
+    """Restore B0 from B1 and remove a verified candidate; retain the journal."""
+    initial = _load_rebound_state(handle)
+    (committed, old, prepare, before, prepared, metadata_raw, applied, next_raw,
+     next_metadata, nested_prepare, planned, default_raw) = initial
+    source = handle.read(registry.MIME_DEFAULT_SOURCE) if registry.MIME_DEFAULT_SOURCE in handle.mime_names() else None
+    candidate_records = None
+    if prepared['schema'] == 3:
+        import candidate_desktop
+        candidate_records = candidate_desktop._validate_candidate(handle, after_config=applied[0],
+            after_identity=next_metadata['applied_identity'], metadata_ready=True, active=True,
+            extra_names={registry.MIME_DEFAULT_PREPARE, registry.MIME_DEFAULT_APPLIED,
+                         registry.MIME_DEFAULT_METADATA, registry.MIME_NEXT_METADATA}
+                         | ({registry.MIME_DEFAULT_SOURCE} if source else set()),
+            verify_gio=False, independent=True)
+    _check_environment(prepared)
+    config = _open_target(prepared['target_directory'])
+    identity = next_metadata['applied_identity']
+    original = None if prepared['before_absent'] else before[0]
+    temporary = '.dpane-mime-base-restore'
+    try:
+        _reject_temporaries(config)
+        def verify_target():
+            _check_environment(prepared)
+            _check_parent(config, prepared)
+            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            if _read(config) != applied[0] or _file_identity(config) != identity:
+                raise MimeRecoveryError('候補復元前の設定が変更されました')
+        verify_target()
+        reference = dict(old['mime_recovery'], schema=6, phase='settings-restored',
+                         default_prepare_sha256=hashlib.sha256(nested_prepare[0]).hexdigest(),
+                         default_applied_sha256=hashlib.sha256(planned[0]).hexdigest(),
+                         default_metadata_sha256=hashlib.sha256(default_raw[0]).hexdigest())
+        value = dict(old, operation='mime-restore', mime_recovery=reference, prune=None, uninstall=None,
+                     previous={'sha256': installation_operation.previous_digest(committed[0])})
+        layout = installation_paths.release_layout()
+        installation_operation.validate(value, parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+        pending_bytes = _json(value)
+        handle.create(registry.PENDING, pending_bytes)
+        expected_names = registry.MIME_RECORDS | {registry.MIME_DEFAULT_PREPARE,
+            registry.MIME_DEFAULT_APPLIED, registry.MIME_DEFAULT_METADATA, registry.MIME_NEXT_METADATA}
+        if candidate_records is not None:
+            expected_names |= {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
+        if source is not None:
+            expected_names |= {registry.MIME_DEFAULT_SOURCE}
+        def verify_records():
+            if (handle.names() != {registry.COMMITTED, registry.PENDING} or handle.mime_names() != expected_names
+                    or handle.read(registry.COMMITTED) != committed or handle.read(registry.PENDING)[0] != pending_bytes
+                    or handle.read(registry.MIME_PREPARE) != prepare or handle.read(registry.MIME_BEFORE) != before
+                    or handle.read(registry.MIME_METADATA) != metadata_raw or handle.read(registry.MIME_APPLIED) != applied
+                    or handle.read(registry.MIME_NEXT_METADATA) != next_raw
+                    or handle.read(registry.MIME_DEFAULT_PREPARE) != nested_prepare
+                    or handle.read(registry.MIME_DEFAULT_APPLIED) != planned
+                    or handle.read(registry.MIME_DEFAULT_METADATA) != default_raw
+                    or (source is not None and handle.read(registry.MIME_DEFAULT_SOURCE) != source)):
+                raise MimeRecoveryError('候補復元の記録が変更されました')
+            if candidate_records is not None and (handle.read(registry.DESKTOP_PREPARE) != candidate_records[0]
+                    or handle.read(registry.DESKTOP_METADATA) != candidate_records[1]):
+                raise MimeRecoveryError('候補の管理記録が変更されました')
+        def candidate_file(apps):
+            observation = candidate_records[2]
+            found, digest, _ = installation_launch._file(apps, DESKTOP_ID)
+            plan = json.loads(candidate_records[0][0])
+            meta = json.loads(candidate_records[1][0])
+            if ([os.fstat(apps).st_dev, os.fstat(apps).st_ino] != observation['desktop_parent_identity']
+                    or [found.st_dev, found.st_ino, stat.S_IMODE(found.st_mode)] != meta['identity']
+                    or digest != plan['candidate_sha256']):
+                raise MimeRecoveryError('候補の実体が変更されました')
+            installation_paths.verify_directory_path(observation['desktop_directory'], apps)
+        verify_records()
+        verify_target()
+        if candidate_records is not None:
+            apps = installation_paths.open_existing_directory(candidate_records[2]['desktop_directory'])
+            try:
+                candidate_file(apps)
+            finally:
+                os.close(apps)
+        if original is None:
+            os.unlink('mimeapps.list', dir_fd=config)
+        else:
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=config)
+            try:
+                os.fchmod(fd, prepared['before_mode'])
+                view = memoryview(original)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError('候補復元の一時ファイルを書き込めません')
+                    view = view[written:]
+                os.fsync(fd)
+                info = os.fstat(fd)
+                staged_identity = [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)]
+            finally:
+                os.close(fd)
+            os.fsync(config)
+            verify_records()
+            verify_target()
+            if any(name.startswith('.dpane-mime-') and name != temporary for name in os.listdir(config)):
+                raise MimeRecoveryError('不明なMIME一時ファイルがあります')
+            current = os.stat(temporary, dir_fd=config, follow_symlinks=False)
+            if ([current.st_dev, current.st_ino, stat.S_IMODE(current.st_mode)] != staged_identity
+                    or _read(config, temporary) != original):
+                raise MimeRecoveryError('候補復元の一時ファイルが変更されました')
+            os.replace(temporary, 'mimeapps.list', src_dir_fd=config, dst_dir_fd=config)
+        os.fsync(config)
+        if (_read(config) != original
+                or (original is not None and _file_identity(config) != staged_identity)):
+            raise MimeRecoveryError('候補復元後の設定が一致しません')
+        _check_environment(prepared)
+        _check_parent(config, prepared)
+        installation_paths.verify_directory_path(prepared['target_directory'], config)
+        verify_records()
+        if candidate_records is not None:
+            apps = installation_paths.open_existing_directory(candidate_records[2]['desktop_directory'])
+            try:
+                candidate_file(apps)
+                verify_records()
+                os.unlink(DESKTOP_ID, dir_fd=apps)
+                os.fsync(apps)
+                if DESKTOP_ID in os.listdir(apps):
+                    raise MimeRecoveryError('候補の撤去を確認できません')
+                installation_paths.verify_directory_path(candidate_records[2]['desktop_directory'], apps)
+            finally:
+                os.close(apps)
+            _check_environment(prepared)
+            _check_parent(config, prepared)
+            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            if (_read(config) != original
+                    or (original is not None and _file_identity(config) != staged_identity)):
+                raise MimeRecoveryError('候補撤去中に設定が変更されました')
+            verify_records()
+        pending = handle.read(registry.PENDING)
+        handle.commit_staged(pending, committed)
+    finally:
+        os.close(config)
+
+
+def _restore_candidate_association(handle):
+    """Restore a candidate-only association, retaining all journal records."""
+    import candidate_desktop
+    committed, old = _record(handle)
+    prepare, before, prepared = _prepared(handle)
+    metadata_raw, metadata = _load_json(handle, registry.MIME_METADATA)
+    applied = handle.read(registry.MIME_APPLIED)
+    identity = metadata.get('applied_identity') if isinstance(metadata, dict) else None
+    if (prepared['schema'] != 3 or prepared['before_absent']
+            or metadata_raw[0] != _json(metadata)
+            or metadata != dict(prepared, applied_sha256=hashlib.sha256(applied[0]).hexdigest(),
+                                applied_identity=identity, planned=True)
+            or old['operation'] not in ('mime-change', 'update', 'prune') or old['mime_recovery'] != _reference(metadata)):
+        raise MimeRecoveryError('候補関連付けの復元記録が一致しません')
+    _verify_candidate_association_planned(before[0], applied[0])
+    desktop = candidate_desktop._validate_candidate(handle, after_config=applied[0],
+        after_identity=identity, metadata_ready=True, active=True, verify_gio=False, independent=True)
+    expected_names = registry.MIME_RECORDS | {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
+    records = {name: handle.read(name) for name in expected_names}
+    _check_environment(prepared)
+    config = _open_target(prepared['target_directory'])
+    apps = None
+    temporary = '.dpane-mime-candidate-restore'
+    try:
+        apps = installation_paths.open_existing_directory(desktop[2]['desktop_directory'])
+        def verify_records(pending=None):
+            names = {registry.COMMITTED} if pending is None else {registry.COMMITTED, registry.PENDING}
+            if (handle.names() != names or handle.mime_names() != expected_names
+                    or handle.read(registry.COMMITTED) != committed
+                    or (pending is not None and handle.read(registry.PENDING) != pending)
+                    or any(handle.read(name) != value for name, value in records.items())):
+                raise MimeRecoveryError('候補復元の操作記録が変更されました')
+        def verify_candidate():
+            found, digest, _ = installation_launch._file(apps, DESKTOP_ID)
+            candidate_plan, candidate_meta = json.loads(desktop[0][0]), json.loads(desktop[1][0])
+            if ([os.fstat(apps).st_dev, os.fstat(apps).st_ino] != desktop[2]['desktop_parent_identity']
+                    or [found.st_dev, found.st_ino, stat.S_IMODE(found.st_mode)] != candidate_meta['identity']
+                    or digest != candidate_plan['candidate_sha256']):
+                raise MimeRecoveryError('候補の実体が変更されました')
+            installation_paths.verify_directory_path(desktop[2]['desktop_directory'], apps)
+        def verify_target():
+            _check_environment(prepared)
+            _check_parent(config, prepared)
+            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            if _read(config) != applied[0] or _file_identity(config) != identity:
+                raise MimeRecoveryError('候補の関連付けが変更されました')
+        _reject_temporaries(config)
+        verify_records(); verify_target(); verify_candidate()
+        value = dict(old, operation='mime-restore', mime_recovery=_reference(metadata, restored=True),
+                     prune=None, uninstall=None,
+                     previous={'sha256': installation_operation.previous_digest(committed[0])})
+        layout = installation_paths.release_layout()
+        installation_operation.validate(value, parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+        handle.create(registry.PENDING, _json(value))
+        pending = handle.read(registry.PENDING)
+        if pending[0] != _json(value):
+            raise MimeRecoveryError('候補復元の未完了記録が変更されました')
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=config)
+        try:
+            os.fchmod(fd, prepared['before_mode'])
+            view = memoryview(before[0])
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError('候補復元の一時ファイルを書き込めません')
+                view = view[written:]
+            os.fsync(fd)
+            staged = os.fstat(fd)
+        finally:
+            os.close(fd)
+        os.fsync(config)
+        verify_records(pending); verify_target(); verify_candidate()
+        if any(name.startswith('.dpane-mime-') and name != temporary for name in os.listdir(config)):
+            raise MimeRecoveryError('不明なMIME一時ファイルがあります')
+        named = os.stat(temporary, dir_fd=config, follow_symlinks=False)
+        if ((named.st_dev, named.st_ino, stat.S_IMODE(named.st_mode))
+                != (staged.st_dev, staged.st_ino, prepared['before_mode'])
+                or _read(config, temporary) != before[0]):
+            raise MimeRecoveryError('候補復元の一時ファイルが変更されました')
+        os.replace(temporary, 'mimeapps.list', src_dir_fd=config, dst_dir_fd=config)
+        os.fsync(config)
+        if (_read(config) != before[0] or _file_identity(config)
+                != [staged.st_dev, staged.st_ino, prepared['before_mode']]):
+            raise MimeRecoveryError('候補復元後の設定が一致しません')
+        verify_records(pending); verify_candidate()
+        os.unlink(DESKTOP_ID, dir_fd=apps)
+        os.fsync(apps)
+        _check_environment(prepared)
+        _check_parent(config, prepared)
+        installation_paths.verify_directory_path(prepared['target_directory'], config)
+        installation_paths.verify_directory_path(desktop[2]['desktop_directory'], apps)
+        if (DESKTOP_ID in os.listdir(apps) or _read(config) != before[0]
+                or _file_identity(config) != [staged.st_dev, staged.st_ino, prepared['before_mode']]):
+            raise MimeRecoveryError('候補撤去後の状態が変更されました')
+        verify_records(pending)
+        handle.commit_staged(pending, committed)
+    finally:
+        if apps is not None:
+            os.close(apps)
+        os.close(config)
+
+
+def _resume_candidate_removal(handle):
+    """Resume only a recorded B0 state whose candidate is still intact."""
+    if handle.names() != {registry.COMMITTED, registry.PENDING}:
+        raise MimeRecoveryError('再開可能な候補撤去の操作記録ではありません')
+    committed, pending = handle.read(registry.COMMITTED), handle.read(registry.PENDING)
+    class CommittedView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def names(self):
+            return {registry.COMMITTED} if handle.names() == {registry.COMMITTED, registry.PENDING} else handle.names()
+    view = CommittedView()
+    _prepare, before, prepared = _prepared(handle)
+    if prepared['schema'] != 3 or prepared['before_absent']:
+        raise MimeRecoveryError('候補撤去の再開条件を満たしません')
+    _check_environment(prepared)
+    config = _open_target(prepared['target_directory'])
+    apps = None
+    try:
+        _check_parent(config, prepared)
+        installation_paths.verify_directory_path(prepared['target_directory'], config)
+        _reject_temporaries(config)
+        original = before[0]
+        identity = _file_identity(config)
+        if (_read(config) != original or identity[2] != prepared['before_mode']):
+            raise MimeRecoveryError('復元後の設定が変更されました')
+        initial = _load_rebound_state(view, candidate_config=original, candidate_identity=identity)
+        (_committed, old, prepare, _before, _prepared_value, metadata_raw, applied,
+         next_raw, next_metadata, nested_prepare, planned, default_raw) = initial
+        reference = dict(old['mime_recovery'], schema=6, phase='settings-restored',
+            default_prepare_sha256=hashlib.sha256(nested_prepare[0]).hexdigest(),
+            default_applied_sha256=hashlib.sha256(planned[0]).hexdigest(),
+            default_metadata_sha256=hashlib.sha256(default_raw[0]).hexdigest())
+        expected = dict(old, operation='mime-restore', mime_recovery=reference, prune=None, uninstall=None,
+                        previous={'sha256': installation_operation.previous_digest(committed[0])})
+        if pending[0] != _json(expected):
+            raise MimeRecoveryError('候補撤去の未完了記録が一致しません')
+        desktop_prepare = handle.read(registry.DESKTOP_PREPARE)
+        desktop_metadata = handle.read(registry.DESKTOP_METADATA)
+        plan, metadata = json.loads(desktop_prepare[0]), json.loads(desktop_metadata[0])
+        names = handle.mime_names()
+        records = {name: handle.read(name) for name in names}
+        observation = plan['observation']
+        apps = installation_paths.open_existing_directory(observation['desktop_directory'])
+        def verify():
+            _check_environment(prepared)
+            _check_parent(config, prepared)
+            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            installation_paths.verify_directory_path(observation['desktop_directory'], apps)
+            _reject_temporaries(config)
+            if (_read(config) != original or _file_identity(config) != identity
+                    or handle.names() != {registry.COMMITTED, registry.PENDING}
+                    or handle.read(registry.COMMITTED) != committed or handle.read(registry.PENDING) != pending
+                    or handle.read(registry.DESKTOP_PREPARE) != desktop_prepare
+                    or handle.read(registry.DESKTOP_METADATA) != desktop_metadata
+                    or _load_rebound_state(view, candidate_config=original, candidate_identity=identity) != initial):
+                raise MimeRecoveryError('候補撤去の再開中に記録または設定が変更されました')
+            found, digest, _ = installation_launch._file(apps, DESKTOP_ID)
+            if ([os.fstat(apps).st_dev, os.fstat(apps).st_ino] != observation['desktop_parent_identity']
+                    or [found.st_dev, found.st_ino, stat.S_IMODE(found.st_mode)] != metadata['identity']
+                    or digest != plan['candidate_sha256']):
+                raise MimeRecoveryError('候補の実体が変更されました')
+        verify()
+        os.unlink(DESKTOP_ID, dir_fd=apps)
+        os.fsync(apps)
+        if (DESKTOP_ID in os.listdir(apps) or _read(config) != original
+                or _file_identity(config) != identity
+                or handle.names() != {registry.COMMITTED, registry.PENDING}
+                or handle.read(registry.COMMITTED) != committed
+                or handle.read(registry.PENDING) != pending or handle.mime_names() != names
+                or any(handle.read(name) != value for name, value in records.items())):
+            raise MimeRecoveryError('候補撤去後の状態が変更されました')
+        _check_environment(prepared)
+        _check_parent(config, prepared)
+        installation_paths.verify_directory_path(prepared['target_directory'], config)
+        installation_paths.verify_directory_path(observation['desktop_directory'], apps)
+        handle.commit_staged(pending, committed)
+    finally:
+        if apps is not None:
+            os.close(apps)
+        os.close(config)
+
+
 def _verify_applied_default(applied):
     lines, _, targets = _locate_all(applied)
     index = targets.get('Default Applications')
@@ -218,6 +1455,11 @@ def _verify_association_changes(before, applied):
 
 def _verify_planned(before, planned):
     """Permit only the intended directory keys and necessary new sections."""
+    try:
+        _verify_candidate_association_planned(before, planned)
+        return
+    except MimeRecoveryError:
+        pass
     old_lines, old_sections, old_targets = _locate_all(before)
     new_lines, new_sections, new_targets = _locate_all(planned)
     _verify_applied_default(planned)
@@ -231,15 +1473,37 @@ def _verify_planned(before, planned):
         raise MimeRecoveryError('適用予定に無関係な行の変更があります')
 
 
-def begin(*, planned=None):
+def _verify_candidate_association_planned(before, planned):
+    """Validate an association-only proposal; this does not enable applying it."""
+    try:
+        expected = plan_candidate_association(before, DESKTOP_ID)
+    except MimePlanError as error:
+        raise MimeRecoveryError(f'関連付けの適用予定が不正です: {error}') from error
+    if planned != expected or planned == before:
+        raise MimeRecoveryError('関連付けの適用予定が一致しません')
+
+
+def begin(*, planned=None, candidate=False, _candidate_registration=False):
     """Persist the target and pre-change bytes before the user invokes GIO."""
-    _require_apply_enabled()
+    if type(_candidate_registration) is not bool or (_candidate_registration and not candidate):
+        raise MimeRecoveryError('候補登録の操作条件が不正です')
+    _require_apply_enabled(candidate_registration=_candidate_registration)
     if planned is None and not ALLOW_LEGACY_FOR_TEST:
         raise MimeRecoveryError('予定を伴わない旧変更操作は利用できません')
     if planned is not None and (not isinstance(planned, bytes) or len(planned) > MAX_BYTES):
         raise MimeRecoveryError('適用予定の設定が不正です')
-    with registry.acquire(mime_recovery=True) as handle:
-        if handle.mime_names():
+    if type(candidate) is not bool or (candidate and planned is None):
+        raise MimeRecoveryError('候補関連付けの準備条件が不正です')
+    with registry.acquire(mime_recovery=True) as actual_handle:
+        handle = actual_handle
+        if _candidate_registration and registry.CANDIDATE_PENDING not in handle.names():
+            raise MimeRecoveryError('候補登録の未完了記録がありません')
+        desktop_prepare = desktop_metadata = None
+        if candidate:
+            from candidate_desktop import _candidate_install_view, _validate_candidate
+            handle = _candidate_install_view(handle)
+            desktop_prepare, desktop_metadata, observation = _validate_candidate(handle)
+        elif handle.mime_names():
             raise MimeRecoveryError('既存のMIME復旧記録があるため開始できません')
         _committed, old = _record(handle)
         reference = old['mime_recovery']
@@ -252,6 +1516,14 @@ def begin(*, planned=None):
         try:
             _reject_temporaries(config)
             before = _read(config)
+            if candidate:
+                _verify_candidate_association_planned(before, planned)
+                before_hash = None if before is None else hashlib.sha256(before).hexdigest()
+                if (before_hash != observation['config_sha256']
+                        or (before is None) != observation['config_absent']
+                        or handle.read(registry.DESKTOP_PREPARE) != desktop_prepare
+                        or handle.read(registry.DESKTOP_METADATA) != desktop_metadata):
+                    raise MimeRecoveryError('候補の準備後に設定が変更されました')
             before_mode = None if before is None else stat.S_IMODE(
                 os.stat('mimeapps.list', dir_fd=config, follow_symlinks=False).st_mode)
             before_identity = None if before is None else _file_identity(config)
@@ -261,10 +1533,16 @@ def begin(*, planned=None):
             installation_paths.verify_directory_path(target, config)
             stored = ABSENT if before is None else before
             handle.create(registry.MIME_BEFORE, stored)
-            handle.create(registry.MIME_PREPARE, _json({'schema': 2, 'target_directory': target,
+            prepared = {'schema': 3 if candidate else 2, 'target_directory': target,
                          'before_absent': before is None, 'before_sha256': hashlib.sha256(stored).hexdigest(),
                          'environment': _environment(), 'before_mode': before_mode,
-                         'before_identity': before_identity, 'parent_identity': [parent.st_dev, parent.st_ino]}))
+                         'before_identity': before_identity, 'parent_identity': [parent.st_dev, parent.st_ino]}
+            if candidate:
+                prepared.update(desktop_prepare_sha256=hashlib.sha256(desktop_prepare[0]).hexdigest(),
+                                desktop_metadata_sha256=hashlib.sha256(desktop_metadata[0]).hexdigest(),
+                                desktop_directory=observation['desktop_directory'],
+                                desktop_parent_identity=observation['desktop_parent_identity'])
+            handle.create(registry.MIME_PREPARE, _json(prepared))
             if (_read(config) != before
                     or (before is not None and _file_identity(config) != before_identity)):
                 raise MimeRecoveryError('記録中にGIO設定先が変更されました')
@@ -277,19 +1555,37 @@ def begin(*, planned=None):
                         or (before is not None and _file_identity(config) != before_identity)):
                     raise MimeRecoveryError('適用予定の記録中に設定先が変更されました')
                 installation_paths.verify_directory_path(target, config)
+                if candidate and (handle.read(registry.DESKTOP_PREPARE) != desktop_prepare
+                                  or handle.read(registry.DESKTOP_METADATA) != desktop_metadata):
+                    raise MimeRecoveryError('候補の記録が変更されました')
         finally:
             os.close(config)
 
 
-def apply_planned():
+def apply_planned(*, _candidate_registration=False):
     """Isolated candidate: apply previously recorded bytes, never invoke GIO."""
-    _require_apply_enabled()
-    with registry.acquire(mime_recovery=True) as handle:
-        if (handle.names() != {registry.COMMITTED}
-                or handle.mime_names() != {registry.MIME_BEFORE, registry.MIME_PREPARE, registry.MIME_APPLIED}):
+    if type(_candidate_registration) is not bool:
+        raise MimeRecoveryError('候補登録の操作条件が不正です')
+    _require_apply_enabled(candidate_registration=_candidate_registration)
+    with registry.acquire(mime_recovery=True) as actual_handle:
+        handle = actual_handle
+        if _candidate_registration and registry.CANDIDATE_PENDING not in handle.names():
+            raise MimeRecoveryError('候補登録の未完了記録がありません')
+        basic_names = {registry.MIME_BEFORE, registry.MIME_PREPARE, registry.MIME_APPLIED}
+        candidate_names = basic_names | {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
+        names = handle.mime_names()
+        if _candidate_registration and names != candidate_names:
+            raise MimeRecoveryError('候補登録以外の設定は適用できません')
+        if names == candidate_names:
+            from candidate_desktop import _candidate_install_view
+            handle = _candidate_install_view(handle)
+        if (handle.names() != {registry.COMMITTED} or names not in (basic_names, candidate_names)):
             raise MimeRecoveryError('適用予定の記録が未完了です')
         committed, _old = _record(handle)
         prepare, snapshot, prepared = _prepared(handle)
+        candidate = prepared['schema'] == 3
+        if candidate != (names == candidate_names):
+            raise MimeRecoveryError('候補の復旧参照が一致しません')
         _check_environment(prepared)
         planned = handle.read(registry.MIME_APPLIED)
         before = None if prepared['before_absent'] else snapshot[0]
@@ -311,6 +1607,9 @@ def apply_planned():
                         or handle.read(registry.MIME_BEFORE) != snapshot
                         or handle.read(registry.MIME_APPLIED) != planned):
                     raise MimeRecoveryError('適用前の設定または記録が変更されました')
+                if candidate:
+                    from candidate_desktop import _validate_candidate
+                    _validate_candidate(handle, prepared=True)
             verify_before()
             fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                          0o600, dir_fd=config)
@@ -341,6 +1640,9 @@ def apply_planned():
             applied_identity = _file_identity(config)
             if applied_identity[:2] != [temp_info.st_dev, temp_info.st_ino]:
                 raise MimeRecoveryError('適用後の対象が置換されました')
+            if candidate:
+                from candidate_desktop import _validate_candidate
+                _validate_candidate(handle, after_config=planned[0], after_identity=applied_identity)
             _publish_applied(handle, config, committed, _old, prepared, planned[0], applied_identity, True)
         finally:
             os.close(config)
@@ -350,6 +1652,10 @@ def _publish_applied(handle, config, committed, old, prepared, applied, applied_
     metadata = dict(prepared, applied_sha256=hashlib.sha256(applied).hexdigest(),
                     applied_identity=applied_identity, planned=planned)
     handle.create(registry.MIME_METADATA, _json(metadata))
+    if prepared['schema'] == 3:
+        from candidate_desktop import _validate_candidate
+        _validate_candidate(handle, after_config=applied, after_identity=applied_identity,
+                            metadata_ready=True)
     value = dict(old, operation='mime-change', mime_recovery=_reference(metadata), prune=None,
                  uninstall=None, previous={'sha256': installation_operation.previous_digest(committed[0])})
     layout = installation_paths.release_layout()
@@ -408,6 +1714,154 @@ def capture_applied(*, planned=False):
 
 _CLEANUP_ORDER = (registry.MIME_APPLIED, registry.MIME_BEFORE,
                   registry.MIME_PREPARE, registry.MIME_METADATA)
+
+
+_CANDIDATE_CLEANUP_ORDER = (registry.MIME_APPLIED, registry.MIME_BEFORE,
+    registry.DESKTOP_METADATA, registry.DESKTOP_PREPARE, registry.MIME_PREPARE, registry.MIME_METADATA)
+_NESTED_CANDIDATE_CLEANUP_ORDER = (registry.MIME_DEFAULT_APPLIED, registry.MIME_DEFAULT_PREPARE,
+    registry.MIME_DEFAULT_METADATA, registry.MIME_NEXT_METADATA) + _CANDIDATE_CLEANUP_ORDER
+
+
+def _finalize_candidate_cleanup(handle):
+    """Retire a candidate restoration journal in restartable order."""
+    names = handle.names()
+    if names not in ({registry.COMMITTED}, {registry.COMMITTED, registry.PENDING}):
+        raise MimeRecoveryError('候補後処理の操作記録が不正です')
+    committed = handle.read(registry.COMMITTED)
+    layout = installation_paths.release_layout()
+    record = installation_operation.parse(committed[0], parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+    ref = record['mime_recovery']
+    if record['operation'] != 'mime-restore' or not ref or ref.get('schema') not in (3, 6):
+        raise MimeRecoveryError('候補の復元確定記録を確認できません')
+    remaining = handle.mime_names()
+    order = _NESTED_CANDIDATE_CLEANUP_ORDER if ref['schema'] == 6 else _CANDIDATE_CLEANUP_ORDER
+    if registry.MIME_DEFAULT_SOURCE in remaining:
+        if ref['schema'] != 6:
+            raise MimeRecoveryError('不要な既定復元元記録があります')
+        order = (registry.MIME_DEFAULT_SOURCE,) + order
+    if remaining not in [set(order[i:]) for i in range(len(order) + 1)]:
+        raise MimeRecoveryError('候補後処理の記録順序が不正です')
+    if not remaining:
+        if registry.PENDING in names:
+            raise MimeRecoveryError('候補後処理の未完了操作を採用できません')
+        return
+    metadata_raw, metadata = _load_json(handle, registry.MIME_METADATA)
+    prepared_fields = {'schema', 'target_directory', 'before_absent', 'before_sha256', 'environment',
+        'before_mode', 'before_identity', 'parent_identity', 'desktop_prepare_sha256',
+        'desktop_metadata_sha256', 'desktop_directory', 'desktop_parent_identity'}
+    if (not isinstance(metadata, dict) or set(metadata) != prepared_fields | {'applied_sha256', 'applied_identity', 'planned'}
+            or metadata_raw[0] != _json(metadata) or metadata.get('schema') != 3
+            or metadata.get('planned') is not True or metadata.get('before_absent') is not False
+            or type(metadata.get('before_mode')) is not int or metadata['before_mode'] & ~0o755
+            or not isinstance(metadata.get('before_identity'), list) or len(metadata['before_identity']) != 3
+            or not isinstance(metadata.get('applied_identity'), list) or len(metadata['applied_identity']) != 3
+            or any(type(x) is not int or x < 0 for x in metadata['before_identity'] + metadata['applied_identity'])
+            or metadata['before_identity'][2] != metadata['before_mode']
+            or not isinstance(metadata.get('environment'), dict)
+            or set(metadata['environment']) != set(CONTEXT_KEYS)
+            or not isinstance(metadata.get('parent_identity'), list) or len(metadata['parent_identity']) != 2
+            or not isinstance(metadata.get('desktop_parent_identity'), list) or len(metadata['desktop_parent_identity']) != 2
+            or any(type(x) is not int or x < 0 for x in metadata['parent_identity'] + metadata['desktop_parent_identity'])):
+        raise MimeRecoveryError('候補後処理のメタデータが不正です')
+    expected_ref = _reference(metadata, restored=True)
+    if ref['schema'] == 6:
+        expected_ref = dict(_reference(metadata), schema=6, phase='settings-restored',
+            next_metadata_sha256=ref['next_metadata_sha256'],
+            default_prepare_sha256=ref['default_prepare_sha256'],
+            default_applied_sha256=ref['default_applied_sha256'],
+            default_metadata_sha256=ref['default_metadata_sha256'])
+        if 'source_sha256' in ref:
+            expected_ref['source_sha256'] = ref['source_sha256']
+    if expected_ref != ref:
+        raise MimeRecoveryError('候補後処理の確定参照が一致しません')
+    for field in ('desktop_prepare_sha256', 'desktop_metadata_sha256'):
+        try:
+            installation_operation._sha256(metadata[field], '候補の管理記録')
+        except installation_operation.OperationRecordError as error:
+            raise MimeRecoveryError('候補後処理の記録識別が不正です') from error
+    environment = metadata['environment']
+    data_home = environment['XDG_DATA_HOME']
+    if not data_home or not os.path.isabs(data_home):
+        data_home = os.path.join(environment['HOME'] or str(layout.home), '.local', 'share')
+    if (not os.path.isabs(data_home) or any(part in ('.', '..') for part in data_home.split('/'))
+            or metadata['desktop_directory'] != os.path.join(data_home, 'applications')):
+        raise MimeRecoveryError('候補後処理の配置先が不正です')
+    _check_environment(metadata)
+    config = _open_target(metadata['target_directory'])
+    apps = None
+    try:
+        apps = installation_paths.open_existing_directory(metadata['desktop_directory'])
+        def check():
+            _check_environment(metadata)
+            _reject_temporaries(config)
+            _check_parent(config, metadata)
+            installation_paths.verify_directory_path(metadata['target_directory'], config)
+            installation_paths.verify_directory_path(metadata['desktop_directory'], apps)
+            current = _read(config)
+            if (current is None or hashlib.sha256(current).hexdigest() != ref['before_sha256']
+                    or _file_identity(config)[2] != metadata['before_mode']
+                    or [os.fstat(apps).st_dev, os.fstat(apps).st_ino] != metadata['desktop_parent_identity']
+                    or DESKTOP_ID in os.listdir(apps) or handle.read(registry.COMMITTED) != committed
+                    or handle.mime_names() != remaining):
+                raise MimeRecoveryError('候補復元後の状態が変更されました')
+            entries = {name: handle.read(name) for name in remaining}
+            prepared = {key: metadata[key] for key in prepared_fields}
+            if registry.MIME_DEFAULT_SOURCE in entries:
+                source = entries[registry.MIME_DEFAULT_SOURCE][0]
+                previous = installation_operation.parse(source, parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+                if 'source_sha256' in ref:
+                    source_valid = (hashlib.sha256(source).hexdigest() == ref['source_sha256']
+                                    and previous['operation'] in ('mime-change', 'update', 'prune'))
+                else:
+                    _next_raw, next_metadata = _load_json(handle, registry.MIME_NEXT_METADATA)
+                    applied = handle.read(registry.MIME_APPLIED)[0]
+                    rebound_ref = _rebound_reference(prepared, applied, metadata, next_metadata)
+                    rebound = dict(record, operation='mime-change', mime_recovery=rebound_ref, prune=None, uninstall=None,
+                                   previous={'sha256': hashlib.sha256(source).hexdigest()})
+                    source_valid = (previous['operation'] in ('update', 'prune')
+                                    and hashlib.sha256(_json(rebound)).hexdigest() == record['previous']['sha256'])
+                if not source_valid:
+                    raise MimeRecoveryError('候補復元元の来歴が一致しません')
+            expected = {registry.MIME_APPLIED: ref['applied_sha256'], registry.MIME_BEFORE: ref['before_sha256'],
+                        registry.DESKTOP_PREPARE: metadata['desktop_prepare_sha256'],
+                        registry.DESKTOP_METADATA: metadata['desktop_metadata_sha256']}
+            if registry.MIME_DEFAULT_SOURCE in entries:
+                expected[registry.MIME_DEFAULT_SOURCE] = hashlib.sha256(source).hexdigest()
+            if ref['schema'] == 6:
+                expected.update({registry.MIME_DEFAULT_APPLIED: ref['default_applied_sha256'],
+                    registry.MIME_DEFAULT_PREPARE: ref['default_prepare_sha256'],
+                    registry.MIME_DEFAULT_METADATA: ref['default_metadata_sha256'],
+                    registry.MIME_NEXT_METADATA: ref['next_metadata_sha256']})
+            for name, entry in entries.items():
+                if name in expected:
+                    valid = hashlib.sha256(entry[0]).hexdigest() == expected[name]
+                elif name == registry.MIME_PREPARE:
+                    valid = entry[0] == _json(prepared)
+                else:
+                    valid = entry == metadata_raw
+                if not valid:
+                    raise MimeRecoveryError('候補後処理の記録が変更されました')
+            return entries
+        check()
+        if registry.PENDING in names:
+            if handle.read(registry.PENDING)[0] != committed[0]:
+                raise MimeRecoveryError('候補後処理の未完了記録が一致しません')
+            handle.finalize_committed_cleanup()
+        for name in order:
+            if name not in remaining:
+                continue
+            entries = check()
+            if name in {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}:
+                handle.remove_desktop_record(name, entries[name])
+            elif name not in registry.MIME_RECORDS:
+                handle.remove_nested_mime_record(name, entries[name])
+            else:
+                handle.remove_mime(name, entries[name])
+            remaining.remove(name)
+    finally:
+        if apps is not None:
+            os.close(apps)
+        os.close(config)
 
 
 def _finalize_cleanup(handle):
@@ -493,10 +1947,33 @@ def _finalize_cleanup(handle):
         os.close(config)
 
 
+def _is_candidate_journal(handle):
+    names = handle.mime_names()
+    candidate_names = {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA,
+        registry.MIME_NEXT_METADATA, registry.MIME_DEFAULT_PREPARE,
+        registry.MIME_DEFAULT_APPLIED, registry.MIME_DEFAULT_METADATA, registry.MIME_DEFAULT_SOURCE,
+        registry.MIME_REBIND, registry.MIME_OLD_METADATA}
+    if candidate_names & names:
+        return True
+    if registry.MIME_METADATA in names:
+        _raw, metadata = _load_json(handle, registry.MIME_METADATA)
+        if isinstance(metadata, dict) and metadata.get('schema') == 3:
+            return True
+    if registry.COMMITTED in handle.names():
+        layout = installation_paths.release_layout()
+        record = installation_operation.parse(handle.read(registry.COMMITTED)[0], parent=layout.parent,
+                                              forwarder_dir=layout.forwarder_dir)
+        return isinstance(record.get('mime_recovery'), dict) and record['mime_recovery'].get('schema') == 6
+    return False
+
+
 def finalize_cleanup():
     _require_enabled()
     with registry.acquire(mime_recovery=True) as handle:
-        _finalize_cleanup(handle)
+        if _is_candidate_journal(handle):
+            _finalize_candidate_cleanup(handle)
+        else:
+            _finalize_cleanup(handle)
 
 
 def cancel_unstarted_restore():
@@ -545,13 +2022,38 @@ def cancel_unstarted_restore():
             os.close(config)
 
 
-def validate_for_launch(handle):
+def validate_for_launch(handle, *, _independent=False):
     """Read-only validation of a complete active journal under the held lock."""
-    if handle.names() != {registry.COMMITTED} or handle.mime_names() != registry.MIME_RECORDS:
+    candidate_names = registry.MIME_RECORDS | {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
+    nested_names = candidate_names | {registry.MIME_DEFAULT_PREPARE, registry.MIME_DEFAULT_APPLIED,
+                                      registry.MIME_DEFAULT_METADATA}
+    rebound_names = nested_names | {registry.MIME_NEXT_METADATA}
+    rebound_source_names = rebound_names | {registry.MIME_DEFAULT_SOURCE}
+    names = handle.mime_names()
+    if handle.names() != {registry.COMMITTED} or names not in (registry.MIME_RECORDS, candidate_names,
+                                                               nested_names, rebound_names, rebound_source_names):
         raise MimeRecoveryError('MIME復旧記録が未完了です')
     _committed, record = _record(handle)
-    if record['operation'] != 'mime-change':
+    if record['operation'] not in ('mime-change', 'update', 'prune'):
         raise MimeRecoveryError('確定記録がMIME変更を参照していません')
+    if names in (rebound_names, rebound_source_names):
+        try:
+            state = _load_rebound_state(handle)
+        except ValueError as error:
+            raise MimeRecoveryError(f'復元済みの候補を検証できません: {error}') from error
+        if state[4]['schema'] != 3:
+            raise MimeRecoveryError('候補と復元後の記録が一致しません')
+        _check_environment(state[4])
+        return
+    if names == nested_names:
+        try:
+            state = _load_committed_nested_default(handle)
+        except ValueError as error:
+            raise MimeRecoveryError(f'既定変更の候補を検証できません: {error}') from error
+        if state[4]['schema'] != 3:
+            raise MimeRecoveryError('候補と既定変更の記録が一致しません')
+        _check_environment(state[4])
+        return
     _prepare, _snapshot, prepared = _prepared(handle)
     raw, metadata = _load_json(handle, registry.MIME_METADATA)
     applied = handle.read(registry.MIME_APPLIED)
@@ -564,6 +2066,17 @@ def validate_for_launch(handle):
                                 applied_identity=identity, planned=True)
             or record['mime_recovery'] != _reference(metadata)):
         raise MimeRecoveryError('MIME復旧記録と確定記録が一致しません')
+    if (prepared['schema'] == 3) != (names == candidate_names):
+        raise MimeRecoveryError('候補とMIME復旧記録が一致しません')
+    if prepared['schema'] == 3:
+        import candidate_desktop
+        _verify_candidate_association_planned(None if prepared['before_absent'] else _snapshot[0], applied[0])
+        try:
+            candidate_desktop._validate_candidate(handle, after_config=applied[0], after_identity=identity,
+                                                   metadata_ready=True, active=True, verify_gio=False,
+                                                   independent=_independent)
+        except candidate_desktop.CandidateDesktopError as error:
+            raise MimeRecoveryError(f'候補を検証できません: {error}') from error
     config = installation_paths.open_existing_directory(prepared['target_directory'])
     try:
         _reject_temporaries(config)
@@ -577,6 +2090,9 @@ def restore():
     """Restore only unchanged target keys and retire the journal after commit."""
     _require_enabled()
     with registry.acquire(mime_recovery=True) as handle:
+        if _is_candidate_journal(handle):
+            _restore_candidate_default(handle)
+            return 'restore-default'
         expected = {registry.MIME_BEFORE, registry.MIME_PREPARE, registry.MIME_APPLIED, registry.MIME_METADATA}
         if handle.mime_names() != expected:
             raise MimeRecoveryError('復元に必要なMIME記録が揃っていません')
@@ -654,3 +2170,101 @@ def restore():
             raise MimeRecoveryError(f'設定を解釈できません: {error}') from error
         finally:
             os.close(config)
+
+
+def set_default_file_manager():
+    """Explicitly set the registered candidate as the directory default."""
+    _require_enabled()
+    with registry.acquire(mime_recovery=True) as handle:
+        if registry.COMMITTED in handle.names():
+            layout = installation_paths.release_layout()
+            record = installation_operation.parse(handle.read(registry.COMMITTED)[0], parent=layout.parent,
+                                                  forwarder_dir=layout.forwarder_dir)
+            reference = record.get('mime_recovery')
+            if isinstance(reference, dict) and reference.get('schema') == 4:
+                _bind_rebound_state(handle)
+                record = installation_operation.parse(handle.read(registry.COMMITTED)[0], parent=layout.parent,
+                                                      forwarder_dir=layout.forwarder_dir)
+                reference = record.get('mime_recovery')
+            if ((isinstance(reference, dict) and reference.get('schema') == 7)
+                    or registry.MIME_REBIND in handle.mime_names()):
+                _rearm_candidate(handle)
+        expected = registry.MIME_RECORDS | {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
+        if handle.names() != {registry.COMMITTED} or handle.mime_names() != expected:
+            raise MimeRecoveryError('既定変更を開始できる候補登録ではありません')
+        _raw, _record_value = _record(handle)
+        applied = handle.read(registry.MIME_APPLIED)[0]
+        try:
+            planned = plan_default_change(applied, DESKTOP_ID)
+        except MimePlanError as error:
+            raise MimeRecoveryError(f'既定変更の予定を作成できません: {error}') from error
+        _begin_nested_default(handle, planned)
+        _apply_nested_default(handle)
+
+
+def _restore_candidate_default(handle):
+    """Undo only an explicit default change, preserving candidate registration."""
+    if handle.names() != {registry.COMMITTED}:
+        raise MimeRecoveryError('既定復元の操作記録が未完了です')
+    _committed, record = _record(handle)
+    reference = record.get('mime_recovery')
+    if record['operation'] not in ('mime-change', 'update', 'prune') or not isinstance(reference, dict):
+        raise MimeRecoveryError('既定復元の変更記録を確認できません')
+    schema = reference.get('schema')
+    if schema == 5:
+        if registry.MIME_NEXT_METADATA not in handle.mime_names():
+            _stage_nested_rebound(handle)
+        _restore_nested_default(handle)
+    elif schema in (4, 7):
+        _load_rebound_state(handle)
+    elif schema == 2:
+        validate_for_launch(handle)
+    else:
+        raise MimeRecoveryError('候補付き既定変更の状態は未対応です')
+
+
+def restore_candidate_registration():
+    """Explicitly remove a candidate and restore the saved configuration."""
+    _require_enabled()
+    with registry.acquire(mime_recovery=True) as handle:
+        if not _is_candidate_journal(handle):
+            raise MimeRecoveryError('復元できる候補登録の記録がありません')
+        _restore_candidate(handle)
+
+
+def _restore_candidate(handle):
+    """Restore supported candidate states; preserve every ambiguous state."""
+    names = handle.names()
+    if names == {registry.COMMITTED, registry.PENDING}:
+        layout = installation_paths.release_layout()
+        committed = handle.read(registry.COMMITTED)
+        pending = handle.read(registry.PENDING)
+        old = installation_operation.parse(committed[0], parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+        if pending[0] == committed[0]:
+            _finalize_candidate_cleanup(handle)
+            return
+        if (old['operation'] in ('mime-change', 'update', 'prune') and isinstance(old['mime_recovery'], dict)
+                and old['mime_recovery'].get('schema') in (4, 7)):
+            _resume_candidate_removal(handle)
+            _finalize_candidate_cleanup(handle)
+            return
+        raise MimeRecoveryError('候補復元の未完了状態を自動的に再開できません')
+    if names != {registry.COMMITTED}:
+        raise MimeRecoveryError('候補復元の操作記録が未完了です')
+    _committed, record = _record(handle)
+    reference = record.get('mime_recovery')
+    if not isinstance(reference, dict):
+        raise MimeRecoveryError('候補復元の確定参照がありません')
+    schema = reference.get('schema')
+    if record['operation'] in ('mime-change', 'update', 'prune') and schema == 2:
+        _restore_candidate_association(handle)
+    elif record['operation'] in ('mime-change', 'update', 'prune') and schema == 5:
+        if registry.MIME_NEXT_METADATA not in handle.mime_names():
+            _stage_nested_rebound(handle)
+        _restore_nested_default(handle)
+        _restore_rebound_settings(handle)
+    elif record['operation'] in ('mime-change', 'update', 'prune') and schema in (4, 7):
+        _restore_rebound_settings(handle)
+    elif record['operation'] != 'mime-restore' or schema not in (3, 6):
+        raise MimeRecoveryError('候補復元の状態は未対応です')
+    _finalize_candidate_cleanup(handle)

@@ -1,9 +1,69 @@
 import unittest
 
-from mime_restore_plan import MimePlanError, plan, plan_associations
+from mime_restore_plan import (MimePlanError, plan, plan_associations, plan_default_change,
+                               plan_candidate_association, candidate_default_preflight)
 
 
 class MimeRestorePlanTests(unittest.TestCase):
+    def test_candidate_association_does_not_change_default(self):
+        before = (b'[Default Applications]\ninode/directory=other.desktop;\n'
+                  b'[Removed Associations]\ninode/directory=dpane.desktop;else.desktop;\n')
+        self.assertEqual(plan_candidate_association(before, 'dpane.desktop'),
+                         b'[Default Applications]\ninode/directory=other.desktop;\n'
+                         b'[Removed Associations]\ninode/directory=else.desktop;\n'
+                         b'[Added Associations]\ninode/directory=dpane.desktop;\n')
+
+    def test_candidate_association_validation_refuses_other_edits(self):
+        from unittest.mock import patch
+        import mime_recovery
+        before = b'[Default Applications]\ninode/directory=other.desktop;\n'
+        proposed = plan_candidate_association(before, 'dpane.desktop')
+        with patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'):
+            mime_recovery._verify_candidate_association_planned(before, proposed)
+            for bad in (before, proposed.replace(b'other.desktop', b'dpane.desktop'),
+                        proposed + b'text/plain=unrelated.desktop;\n'):
+                with self.subTest(bad=bad), self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery._verify_candidate_association_planned(before, bad)
+        with self.assertRaises(MimePlanError):
+            plan_candidate_association(b'[Other]\ntext/plain=unchanged', 'dpane.desktop')
+
+    def test_candidate_preflight_requires_known_highest_explicit_default(self):
+        config = b'[Default Applications]\ninode/directory=other.desktop;fallback.desktop;\n'
+        check = lambda data, effective, absent=True: candidate_default_preflight(
+            data, effective, 'dpane.desktop', higher_priority_absent=absent)
+        self.assertTrue(check(config, 'other.desktop'))
+        for data, effective, absent in ((None, 'other.desktop', True),
+                (config, 'other.desktop', False), (config, None, True),
+                (config, 'fallback.desktop', True),
+                (b'[Default Applications]\ninode/directory=dpane.desktop;\n', 'dpane.desktop', True),
+                (b'[Default Applications]\ninode/directory=other.desktop;other.desktop;\n', 'other.desktop', True)):
+            with self.subTest(data=data, effective=effective, absent=absent):
+                self.assertFalse(check(data, effective, absent))
+
+    def test_default_change_proposal_preserves_other_settings_and_fallbacks(self):
+        before = b'[Default Applications]\r\ninode/directory=old.desktop;other.desktop;\r\ntext/plain=edit.desktop;\r\n'
+        expected = (b'[Default Applications]\r\ninode/directory=dpane.desktop;old.desktop;other.desktop;\r\n'
+                    b'text/plain=edit.desktop;\r\n[Added Associations]\r\ninode/directory=dpane.desktop;\r\n')
+        self.assertEqual(plan_default_change(before, 'dpane.desktop'), expected)
+        self.assertEqual(plan_default_change(None, 'dpane.desktop'),
+                         b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+                         b'[Added Associations]\ninode/directory=dpane.desktop;\n')
+        for data in (b'[Default Applications]\ninode/directory=bad\n',
+                     b'[Default Applications]\ninode/directory=a;a;\n', b'\xff'):
+            with self.subTest(data=data), self.assertRaises(MimePlanError):
+                plan_default_change(data, 'dpane.desktop')
+
+    def test_default_change_proposal_satisfies_recovery_validation(self):
+        from unittest.mock import patch
+        import mime_recovery
+        cases = (None, b'[Default Applications]\ninode/directory=other.desktop;\n',
+                 b'[Added Associations]\ninode/directory=other.desktop;\n',
+                 b'[Removed Associations]\ninode/directory=dpane.desktop;other.desktop;\n')
+        for before in cases:
+            with self.subTest(before=before), patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'):
+                planned = plan_default_change(before, 'dpane.desktop')
+                mime_recovery._verify_planned(before, planned)
+
     def test_restores_only_target_and_preserves_later_unrelated_changes(self):
         before = b'[Default Applications]\ninode/directory=thunar.desktop;\ntext/plain=edit.desktop;\n'
         applied = b'[Default Applications]\ninode/directory=dpane.desktop;\ntext/plain=edit.desktop;\n'

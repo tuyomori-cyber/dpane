@@ -59,6 +59,41 @@ class OperationRecordTests(unittest.TestCase):
         with self.assertRaises(operation.OperationRecordError):
             operation.validate(value, parent=PARENT, forwarder_dir=FORWARDER)
 
+    def test_rebound_reference_requires_both_metadata_digests_and_phase(self):
+        value = record('mime-change')
+        value['mime_recovery'] = {'schema': 4, 'target_directory': '/home/test/.config',
+                                  'file_name': 'mimeapps.list', 'before_sha256': HASH,
+                                  'applied_sha256': 'b' * 64, 'metadata_sha256': 'c' * 64,
+                                  'next_metadata_sha256': 'd' * 64, 'phase': 'rebound'}
+        operation.validate(value, parent=PARENT, forwarder_dir=FORWARDER)
+        for field, bad in (('next_metadata_sha256', 'invalid'), ('phase', 'unknown')):
+            invalid = copy.deepcopy(value)
+            invalid['mime_recovery'][field] = bad
+            with self.subTest(field=field), self.assertRaises(operation.OperationRecordError):
+                operation.validate(invalid, parent=PARENT, forwarder_dir=FORWARDER)
+
+    def test_nested_default_reference_requires_all_digests(self):
+        value = record('mime-change')
+        value['mime_recovery'] = {'schema': 5, 'target_directory': '/home/test/.config',
+            'file_name': 'mimeapps.list', 'before_sha256': HASH, 'applied_sha256': 'b' * 64,
+            'metadata_sha256': 'c' * 64, 'default_prepare_sha256': 'd' * 64,
+            'default_applied_sha256': 'e' * 64, 'default_metadata_sha256': 'f' * 64,
+            'phase': 'default'}
+        operation.validate(value, parent=PARENT, forwarder_dir=FORWARDER)
+        for field in ('default_prepare_sha256', 'default_applied_sha256', 'default_metadata_sha256'):
+            invalid = copy.deepcopy(value)
+            invalid['mime_recovery'][field] = 'invalid'
+            with self.subTest(field=field), self.assertRaises(operation.OperationRecordError):
+                operation.validate(invalid, parent=PARENT, forwarder_dir=FORWARDER)
+        restored = copy.deepcopy(value)
+        restored['operation'] = 'mime-restore'
+        restored['mime_recovery'].update(schema=6, phase='settings-restored',
+                                          next_metadata_sha256='1' * 64)
+        operation.validate(restored, parent=PARENT, forwarder_dir=FORWARDER)
+        restored['mime_recovery']['phase'] = 'rebound'
+        with self.assertRaises(operation.OperationRecordError):
+            operation.validate(restored, parent=PARENT, forwarder_dir=FORWARDER)
+
     def test_prune_and_uninstall_require_their_exact_owned_lists(self):
         value = record('prune')
         value['prune'] = {'version': '0.9', 'files': inventory('old')}

@@ -11,6 +11,24 @@ def sample(version='1.0'):
 
 
 class ContractTests(unittest.TestCase):
+    def test_candidate_requirements_are_explicit_and_match_requested_version(self):
+        value = {'schema': 1, 'entry_format': 1, 'record_format': 1,
+                 'payload_abi': 1, 'admin_format': 1, 'version': '1.1'}
+        self.assertEqual(contract.validate_candidate_requirements(value, '1.1'), value)
+        for field in value:
+            missing = dict(value)
+            del missing[field]
+            with self.subTest(missing=field), self.assertRaises(contract.ContractError):
+                contract.validate_candidate_requirements(missing, '1.1')
+        for field in ('schema', 'entry_format', 'record_format', 'payload_abi', 'admin_format'):
+            for bad in (2, True, '1'):
+                invalid = dict(value, **{field: bad})
+                with self.subTest(field=field, bad=bad), self.assertRaises(contract.ContractError):
+                    contract.validate_candidate_requirements(invalid, '1.1')
+        for invalid in (dict(value, version='1.0'), dict(value, unknown=1)):
+            with self.assertRaises(contract.ContractError):
+                contract.validate_candidate_requirements(invalid, '1.1')
+
     def test_update_keeps_entry_and_rejects_unsupported_formats_before_use(self):
         before, after = sample(), sample('1.1')
         contract.validate_update(before, after)

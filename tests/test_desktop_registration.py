@@ -49,6 +49,19 @@ class DesktopRegistrationTests(unittest.TestCase):
             self.assertEqual(registration.uninstall(), path)
             self.assertFalse(path.exists())
 
+    def test_formal_candidate_renders_mime_and_uri_launcher_without_registering(self):
+        destination = self.base / 'candidate.desktop'
+        content = registration.formal_candidate(self.root / 'dpane', self.root / 'icon/window-128.png')
+        destination.write_bytes(content)
+        subprocess.run(['desktop-file-validate', str(destination)], check=True)
+        app = Gio.DesktopAppInfo.new_from_filename(str(destination))
+        self.assertIsNotNone(app)
+        self.assertIn('inode/directory', app.get_supported_types())
+        self.assertIn(b' %U\n', content)
+        self.assertFalse((self.base / 'data/applications').exists())
+        with self.assertRaises(ValueError):
+            registration.formal_candidate(Path('relative'), self.root / 'icon/window-128.png')
+
     def test_no_overwrite_or_unexpected_removal(self):
         with patch.object(registration, "entry", lambda: original_entry(self.root)):
             path = registration.install()

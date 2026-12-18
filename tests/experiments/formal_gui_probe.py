@@ -59,6 +59,7 @@ def main():
         entry = base / 'entry'
         builder = _builder()
         builder.build_payload(payload)
+        builder.write_candidate_requirements(payload, '1.0')
         builder.build_entry_candidate(entry, None, formal=True)
         _bind_temporary_account(entry, home)
         account = SimpleNamespace(pw_dir=str(home))
@@ -84,6 +85,8 @@ def main():
                     'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
                     'GetConnectionUnixProcessID', GLib.Variant('(s)', ('local.dirgroup.webui',)),
                     GLib.VariantType.new('(u)'), Gio.DBusCallFlags.NONE, 1000, None).unpack()[0]
+                (payload / 'candidate-requirements.json').unlink()
+                builder.write_candidate_requirements(payload, '1.1')
                 with patch.object(installation_paths.pwd, 'getpwuid', return_value=account):
                     try:
                         installer.update('1.1')
@@ -106,6 +109,69 @@ def main():
                 with patch.object(installation_paths.pwd, 'getpwuid', return_value=account):
                     installer.prune('1.0')
                 print('PASS: formal entry GUI lock handoff, update exclusion, update and prune')
+                candidate_home = base / 'candidate-home'
+                candidate_home.mkdir(mode=0o700)
+                candidate_entry = base / 'candidate-entry'
+                builder.build_entry_candidate(candidate_entry, None, formal=True)
+                _bind_temporary_account(candidate_entry, candidate_home)
+                candidate_config = base / 'candidate-config'
+                candidate_data = base / 'candidate-data'
+                candidate_runtime = base / 'candidate-runtime'
+                candidate_empty = base / 'candidate-empty'
+                for directory in (candidate_config, candidate_data, candidate_runtime, candidate_empty):
+                    directory.mkdir(mode=0o700)
+                apps = candidate_data / 'applications'
+                apps.mkdir(mode=0o700)
+                (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                    'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+                mime = candidate_config / 'mimeapps.list'
+                mime.write_text('[Default Applications]\ninode/directory=other.desktop;\n')
+                mime.chmod(0o600)
+                candidate_env = dict(env, HOME=str(candidate_home), XDG_CONFIG_HOME=str(candidate_config),
+                    XDG_DATA_HOME=str(candidate_data), XDG_RUNTIME_DIR=str(candidate_runtime),
+                    XDG_STATE_HOME=str(base / 'candidate-state'), XDG_CACHE_HOME=str(base / 'candidate-cache'),
+                    XDG_CONFIG_DIRS=str(candidate_empty), XDG_CURRENT_DESKTOP='XFCE')
+                candidate_installer = installation_install.FormalInstaller(payload, candidate_entry)
+                with patch.dict(os.environ, candidate_env, clear=True), \
+                        patch.object(installation_paths.pwd, 'getpwuid',
+                                     return_value=SimpleNamespace(pw_dir=str(candidate_home))):
+                    candidate_installer.install_with_candidate('1.1')
+                candidate_launch = subprocess.run([str(candidate_home / '.local/bin/dpane'), str(target)],
+                    env=candidate_env, capture_output=True, text=True, timeout=30)
+                if candidate_launch.returncode:
+                    raise RuntimeError(f'候補付き正式入口の起動失敗: {candidate_launch.returncode}: '
+                                       f'{candidate_launch.stderr}')
+                gui_pid = bus.call_sync(
+                    'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
+                    'GetConnectionUnixProcessID', GLib.Variant('(s)', ('local.dirgroup.webui',)),
+                    GLib.VariantType.new('(u)'), Gio.DBusCallFlags.NONE, 1000, None).unpack()[0]
+                (payload / 'candidate-requirements.json').unlink()
+                builder.write_candidate_requirements(payload, '1.2')
+                with patch.dict(os.environ, candidate_env, clear=True), \
+                        patch.object(installation_paths.pwd, 'getpwuid',
+                                     return_value=SimpleNamespace(pw_dir=str(candidate_home))):
+                    try:
+                        candidate_installer.update('1.2')
+                    except installation_install.InstallationError:
+                        pass
+                    else:
+                        raise RuntimeError('候補付きGUIの実行中に更新できました')
+                    os.kill(gui_pid, signal.SIGKILL)
+                    gui_pid = None
+                    deadline = time.monotonic() + 10
+                    while True:
+                        try:
+                            candidate_installer.update('1.2')
+                            break
+                        except installation_install.InstallationError:
+                            if time.monotonic() >= deadline:
+                                raise RuntimeError('候補付きGUI終了後の更新を完了できません')
+                            time.sleep(0.05)
+                    candidate_installer.prune('1.1')
+                    import candidate_default_probe
+                    if candidate_default_probe._query_effective() != 'other.desktop':
+                        raise RuntimeError('更新中に既定ファイラーが変化しました')
+                print('PASS: candidate installation, GUI lock, update and prune in a private session')
             finally:
                 if gui_pid is not None:
                     try:

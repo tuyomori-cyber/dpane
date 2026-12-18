@@ -1,5 +1,6 @@
 import ast
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
@@ -39,6 +40,10 @@ class ReleasePayloadTests(unittest.TestCase):
                 self.assertTrue(all(m.isfile() or m.isdir() for m in members))
                 self.assertEqual(len(members), len(names))
                 self.assertIn('dpane-candidate/runtime/dpane', names)
+                requirements = json.loads(archive.extractfile(
+                    'dpane-candidate/runtime/candidate-requirements.json').read())
+                self.assertEqual(requirements['version'], '1.0.0')
+                self.assertEqual(requirements['admin_format'], 1)
                 self.assertIn('dpane-candidate/admin/dpane-admin', names)
                 self.assertIn('dpane-candidate/entry/installation_launch.py', names)
                 self.assertIn('dpane-candidate/entry/installation_operation.py', names)
@@ -65,7 +70,7 @@ class ReleasePayloadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
             archive = base / 'dpane.tar.gz'
-            builder.build_archive_candidate(archive)
+            builder.build_archive_candidate(archive, version='1.0')
             with tarfile.open(archive, 'r:gz') as source:
                 source.extractall(base / 'unpacked', filter='data')
             for directory in [base / 'unpacked', *(path for path in (base / 'unpacked').rglob('*')
@@ -87,12 +92,117 @@ class ReleasePayloadTests(unittest.TestCase):
                      "os.stat = lambda *a, **kw: normalize(real_stat(*a, **kw))\n"
                      "os.fstat = lambda fd: normalize(real_fstat(fd))\n")
             admin.write_text(script.replace("if __name__ == '__main__':", setup + "\nif __name__ == '__main__':"))
+            config, data, empty = base / 'config', base / 'data', base / 'empty'
+            for directory in (config, data, empty):
+                directory.mkdir(mode=0o700)
+            apps = data / 'applications'
+            apps.mkdir(mode=0o700)
+            (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                               'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+            target = config / 'mimeapps.list'
+            target.write_text('[Default Applications]\ninode/directory=other.desktop;\n')
+            target.chmod(0o600)
+            env = dict(os.environ, HOME=str(home), PYTHONPATH='', XDG_CONFIG_HOME=str(config),
+                       XDG_DATA_HOME=str(data), XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty),
+                       XDG_CURRENT_DESKTOP='XFCE', GIO_USE_VFS='local',
+                       DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
             result = subprocess.run([str(admin), 'install', '--version', '1.0'], cwd=base,
-                                    env=dict(os.environ, HOME='/unused', PYTHONPATH=''),
+                                    env=env,
                                     capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue((home / '.local/lib/dpane/entry/dpane-entry').is_file())
             self.assertTrue((home / '.local/bin/dpane').is_file())
+            inspected = subprocess.run([str(admin), 'inspect'], cwd=base,
+                                       env=env,
+                                       capture_output=True, text=True, timeout=20)
+            self.assertEqual(inspected.returncode, 0, inspected.stderr)
+            management = json.loads(inspected.stdout)['management']
+            self.assertFalse(management['ownership_verified'])
+            self.assertEqual(management['targets']['entry']['status'], 'matches-record')
+            self.assertEqual(management['targets']['runtime']['status'], 'matches-record')
+            record = management['records']['operation.committed']['value']
+            self.assertEqual(record['contract']['version'], '1.0')
+            self.assertEqual(record['operation'], 'mime-change')
+            (home / '.local/lib/dpane/entry/dpane-entry').unlink()
+            independent = subprocess.run([str(admin), 'inspect'], cwd=base,
+                                         env=env,
+                                         capture_output=True, text=True, timeout=20)
+            self.assertEqual(independent.returncode, 0, independent.stderr)
+            management = json.loads(independent.stdout)['management']
+            self.assertEqual(management['records']['operation.committed']['status'], 'parsed')
+            self.assertEqual(management['targets']['entry']['status'], 'unknown-or-mismatch')
+            self.assertEqual(management['targets']['runtime']['status'], 'matches-record')
+            committed = home / '.local/state/dpane-installation-records/operation.committed'
+            committed.write_bytes(b'{broken')
+            damaged = subprocess.run([str(admin), 'inspect'], cwd=base,
+                                     env=env,
+                                     capture_output=True, text=True, timeout=20)
+            self.assertEqual(damaged.returncode, 0, damaged.stderr)
+            management = json.loads(damaged.stdout)['management']
+            self.assertEqual(management['records']['operation.committed']['status'], 'unknown')
+            self.assertEqual(committed.read_bytes(), b'{broken')
+
+    def test_archive_admin_resumes_candidate_install_after_missing_default(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            archive = base / 'dpane.tar.gz'
+            builder.build_archive_candidate(archive, version='1.0')
+            with tarfile.open(archive, 'r:gz') as source:
+                source.extractall(base / 'unpacked', filter='data')
+            for directory in [base / 'unpacked', *(path for path in (base / 'unpacked').rglob('*') if path.is_dir())]:
+                directory.chmod(0o700)
+            home, config, data, empty = (base / name for name in ('home', 'config', 'data', 'empty'))
+            for directory in (home, config, data, empty):
+                directory.mkdir(mode=0o700)
+            apps = data / 'applications'
+            apps.mkdir(mode=0o700)
+            admin = base / 'unpacked/dpane-candidate/admin/dpane-admin'
+            script = admin.read_text()
+            setup = ("import installation_paths, os\nfrom types import SimpleNamespace\n"
+                     f"installation_paths.pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(home)!r})\n"
+                     "real_stat, real_fstat = os.stat, os.fstat\n"
+                     "mapped_uid = real_stat('/').st_uid\n"
+                     "def normalize(info):\n"
+                     "    if mapped_uid not in (0, os.getuid()) and info.st_uid == mapped_uid:\n"
+                     "        values = list(info); values[4] = 0; return os.stat_result(values)\n"
+                     "    return info\n"
+                     "os.stat = lambda *a, **kw: normalize(real_stat(*a, **kw))\n"
+                     "os.fstat = lambda fd: normalize(real_fstat(fd))\n")
+            admin.write_text(script.replace("if __name__ == '__main__':", setup + "\nif __name__ == '__main__':"))
+            env = dict(os.environ, HOME=str(home), PYTHONPATH='', XDG_CONFIG_HOME=str(config),
+                       XDG_DATA_HOME=str(data), XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty),
+                       XDG_CURRENT_DESKTOP='XFCE', GIO_USE_VFS='local',
+                       DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+            failed = subprocess.run([str(admin), 'install', '--version', '1.0'], cwd=base, env=env,
+                                    capture_output=True, text=True, timeout=20)
+            self.assertEqual(failed.returncode, 3)
+            marker = home / '.local/state/dpane-installation-records/operation.candidate-pending'
+            self.assertTrue(marker.is_file())
+            inspected = subprocess.run([str(admin), 'inspect'], cwd=base, env=env,
+                                       capture_output=True, text=True, timeout=20)
+            self.assertEqual(inspected.returncode, 0, inspected.stderr)
+            management = json.loads(inspected.stdout)['management']
+            self.assertEqual(management['committed_state'], 'unfinished-or-recovery-evidence')
+            self.assertEqual(management['records']['operation.candidate-pending']['status'], 'parsed')
+            self.assertFalse(management['ownership_verified'])
+            valid_marker = marker.read_bytes()
+            marker.write_bytes(b'{broken')
+            corrupted = subprocess.run([str(admin), 'inspect'], cwd=base, env=env,
+                                       capture_output=True, text=True, timeout=20)
+            self.assertEqual(corrupted.returncode, 0, corrupted.stderr)
+            self.assertEqual(json.loads(corrupted.stdout)['management']['records']
+                             ['operation.candidate-pending']['status'], 'unknown')
+            marker.write_bytes(valid_marker)
+            (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                               'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+            target = config / 'mimeapps.list'
+            target.write_text('[Default Applications]\ninode/directory=other.desktop;\n')
+            target.chmod(0o600)
+            resumed = subprocess.run([str(admin), 'resume-candidate-install'], cwd=base, env=env,
+                                     capture_output=True, text=True, timeout=20)
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            self.assertFalse(marker.exists())
+            self.assertTrue((apps / 'io.github.tuyomori_cyber.Dpane.desktop').is_file())
 
     def test_entry_candidate_is_self_contained_and_fixes_destination(self):
         with tempfile.TemporaryDirectory() as temp:

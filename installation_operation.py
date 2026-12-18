@@ -63,25 +63,55 @@ def _mime(value, config_directory):
 
     Version 1 is a legacy syntax only. Version 2 binds the snapshots and
     metadata for an active restoration; version 3 retains the same binding
-    for a completed restoration and its ordered cleanup. Validation here is
-    syntactic; the recovery code checks the private files and their hashes.
+    for a completed restoration and ordered cleanup. Versions 4 and 5 bind
+    rebound and nested default states; version 6 marks a restored candidate,
+    and version 7 binds reusable rebound history. This is syntactic validation;
+    callers must check the referenced files and their hashes.
     """
     if value is None:
         return
     if (not isinstance(value, dict) or type(value.get('schema')) is not int
-            or value['schema'] not in (1, 2, 3)
+            or value['schema'] not in (1, 2, 3, 4, 5, 6, 7)
             or set(value) != ({'schema', 'target_directory', 'file_name', 'before_sha256', 'applied_sha256'}
-                              | ({'metadata_sha256'} if value['schema'] in (2, 3) else set())
-                              | ({'phase'} if value['schema'] == 3 else set()))
+                              | ({'metadata_sha256'} if value['schema'] in (2, 3, 4, 5, 6, 7) else set())
+                              | ({'phase'} if value['schema'] in (3, 4, 5, 6, 7) else set())
+                              | ({'next_metadata_sha256'} if value['schema'] in (4, 6, 7) else set())
+                              | ({'default_prepare_sha256', 'default_applied_sha256', 'default_metadata_sha256'}
+                                 if value['schema'] in (5, 6, 7) else set())
+                              | ({'source_sha256'} if value['schema'] == 7
+                                 or (value['schema'] == 6 and 'source_sha256' in value) else set()))
             or value['file_name'] != 'mimeapps.list'):
         raise OperationRecordError('MIME復旧記録が不正です')
     _absolute(value['target_directory'], 'MIME設定先')
     _sha256(value['before_sha256'], 'MIME変更前記録')
     _sha256(value['applied_sha256'], 'MIME変更後記録')
-    if value['schema'] in (2, 3):
+    if value['schema'] in (2, 3, 4, 5, 6, 7):
         _sha256(value['metadata_sha256'], 'MIME復旧メタデータ')
     if value['schema'] == 3 and value['phase'] != 'restored':
         raise OperationRecordError('MIME後処理状態が不正です')
+    if value['schema'] == 4:
+        _sha256(value['next_metadata_sha256'], 'MIME復元後メタデータ')
+        if value['phase'] != 'rebound':
+            raise OperationRecordError('MIME復元後の状態が不正です')
+    if value['schema'] == 5:
+        for field in ('default_prepare_sha256', 'default_applied_sha256', 'default_metadata_sha256'):
+            _sha256(value[field], '既定変更の復旧情報')
+        if value['phase'] != 'default':
+            raise OperationRecordError('既定変更の状態が不正です')
+    if value['schema'] == 6:
+        for field in ('next_metadata_sha256', 'default_prepare_sha256',
+                      'default_applied_sha256', 'default_metadata_sha256'):
+            _sha256(value[field], '候補復元の復旧情報')
+        if value['phase'] != 'settings-restored':
+            raise OperationRecordError('設定復元の状態が不正です')
+        if 'source_sha256' in value:
+            _sha256(value['source_sha256'], '候補復元元記録')
+    if value['schema'] == 7:
+        for field in ('next_metadata_sha256', 'default_prepare_sha256', 'default_applied_sha256',
+                      'default_metadata_sha256', 'source_sha256'):
+            _sha256(value[field], '再利用する候補復元記録')
+        if value['phase'] != 'rebound-bound':
+            raise OperationRecordError('候補復元後の状態が不正です')
 
 
 def validate(value, *, parent, forwarder_dir):

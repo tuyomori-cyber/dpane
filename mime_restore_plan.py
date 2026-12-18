@@ -118,6 +118,112 @@ def _locate_all(data):
     return lines, sections, targets
 
 
+def _plan_candidate_change(before, desktop_id, *, change_default):
+    """Build an association or explicit-default proposal without I/O."""
+    if (not isinstance(desktop_id, str) or not desktop_id.endswith('.desktop')
+            or any(c in desktop_id for c in ';\r\n\0/\\') or desktop_id.strip() != desktop_id):
+        raise MimePlanError('desktop IDが不正です')
+    if isinstance(before, bytes) and before and not before.endswith(b'\n'):
+        raise MimePlanError('終端のない設定行を安全に変更できません')
+    lines, sections, targets = _locate_all(before)
+    removed_index = targets.get('Removed Associations')
+    if removed_index is not None:
+        value = lines[removed_index].split('=', 1)[1].strip()
+        if value and not value.endswith(';'):
+            raise MimePlanError('除外アプリ一覧の形式が不正です')
+        removed = value.split(';')[:-1] if value else []
+        if any(not item or item.strip() != item for item in removed) or len(removed) != len(set(removed)):
+            raise MimePlanError('除外アプリ一覧を安全に解釈できません')
+        if desktop_id in removed:
+            ending = ('\r\n' if lines[removed_index].endswith('\r\n') else
+                      ('\n' if lines[removed_index].endswith('\n') else ''))
+            remaining = [item for item in removed if item != desktop_id]
+            lines[removed_index] = 'inode/directory=' + ''.join(item + ';' for item in remaining) + ending
+    newline = '\r\n' if before and b'\r\n' in before else '\n'
+    if change_default:
+        index = targets.get('Default Applications')
+        prior = []
+        if index is not None:
+            value = lines[index].split('=', 1)[1].strip()
+            if value and not value.endswith(';'):
+                raise MimePlanError('既定アプリ一覧の形式が不正です')
+            prior = value.split(';')[:-1] if value else []
+            if any(not item or item.strip() != item for item in prior) or len(prior) != len(set(prior)):
+                raise MimePlanError('既定アプリ一覧を安全に解釈できません')
+        proposed = 'inode/directory=' + ';'.join([desktop_id] + [x for x in prior if x != desktop_id]) + ';'
+        if index is not None:
+            ending = '\r\n' if lines[index].endswith('\r\n') else ('\n' if lines[index].endswith('\n') else '')
+            lines[index] = proposed + ending
+        elif 'Default Applications' in sections:
+            position = sections['Default Applications'] + 1
+            if not lines[position - 1].endswith('\n'):
+                lines[position - 1] += newline
+            lines.insert(position, proposed + newline)
+        else:
+            if lines and not lines[-1].endswith('\n'):
+                lines[-1] += newline
+            lines.extend(('[Default Applications]' + newline, proposed + newline))
+    lines, sections, targets = _locate_all(''.join(lines).encode('utf-8'))
+    index = targets.get('Added Associations')
+    if index is not None:
+        value = lines[index].split('=', 1)[1].strip()
+        if value and not value.endswith(';'):
+            raise MimePlanError('追加アプリ一覧の形式が不正です')
+        added = value.split(';')[:-1] if value else []
+        if any(not item or item.strip() != item for item in added) or len(added) != len(set(added)):
+            raise MimePlanError('追加アプリ一覧を安全に解釈できません')
+        ending = '\r\n' if lines[index].endswith('\r\n') else ('\n' if lines[index].endswith('\n') else '')
+        lines[index] = ('inode/directory=' + ''.join(item + ';' for item in
+                        [desktop_id] + [x for x in added if x != desktop_id]) + ending)
+    elif 'Added Associations' in sections:
+        position = sections['Added Associations'] + 1
+        if not lines[position - 1].endswith('\n'):
+            lines[position - 1] += newline
+        lines.insert(position, 'inode/directory=' + desktop_id + ';' + newline)
+    else:
+        if lines and not lines[-1].endswith('\n'):
+            lines[-1] += newline
+        lines.extend(('[Added Associations]' + newline, 'inode/directory=' + desktop_id + ';' + newline))
+    return ''.join(lines).encode('utf-8')
+
+
+def plan_default_change(before, desktop_id):
+    """Plan an explicit default change and its association."""
+    return _plan_candidate_change(before, desktop_id, change_default=True)
+
+
+def plan_candidate_association(before, desktop_id):
+    """Plan the candidate association without changing the default line."""
+    return _plan_candidate_change(before, desktop_id, change_default=False)
+
+
+def candidate_default_preflight(config, effective_id, candidate_id, *, higher_priority_absent):
+    """Narrow prerequisite, not authority to register a candidate.
+
+    The caller must independently establish the effective value, check every
+    higher-priority desktop-specific source, and keep the observations current
+    through registration. Unknown or ambiguous observations refuse.
+    """
+    if (higher_priority_absent is not True or not isinstance(effective_id, str)
+            or not isinstance(candidate_id, str) or not candidate_id.endswith('.desktop')
+            or any(c in candidate_id for c in ';\r\n\0/\\')):
+        return False
+    if (not effective_id.endswith('.desktop') or effective_id == candidate_id
+            or any(c in effective_id for c in ';\r\n\0/\\')):
+        return False
+    lines, _, targets = _locate_all(config)
+    index = targets.get('Default Applications')
+    if index is None:
+        return False
+    value = lines[index].split('=', 1)[1].strip()
+    if not value.endswith(';'):
+        return False
+    ids = value.split(';')[:-1]
+    if not ids or any(not item or item.strip() != item for item in ids) or len(ids) != len(set(ids)):
+        return False
+    return ids[0] == effective_id
+
+
 def plan_associations(before, applied, current):
     """Plan all three target keys together, preserving other keys and conflicts.
 

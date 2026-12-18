@@ -14,6 +14,8 @@ SCHEMA = 1
 ENTRY_FORMAT = 1
 RECORD_FORMAT = 1
 PAYLOAD_ABI = 1
+CANDIDATE_SCHEMA = 1
+ADMIN_FORMAT = 1
 _VERSION = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]*\Z')
 _SHA256 = re.compile(r'[0-9a-f]{64}\Z')
 
@@ -78,3 +80,25 @@ def validate_update(installed, candidate):
         raise ContractError('通常更新で入口を変更できません')
     if installed['version'] == candidate['version']:
         raise ContractError('同じ版への更新はできません')
+
+
+def validate_candidate_requirements(requirements, version):
+    """Validate requirements supplied by a candidate, never infer ownership.
+
+    The supported combination is explicit; accepting each number separately
+    must not silently admit an untested future combination.
+    """
+    fields = {'schema', 'entry_format', 'record_format', 'payload_abi',
+              'admin_format', 'version'}
+    if not isinstance(requirements, dict) or set(requirements) != fields:
+        raise ContractError('配布候補の要求情報が不正です')
+    expected = (CANDIDATE_SCHEMA, ENTRY_FORMAT, RECORD_FORMAT, PAYLOAD_ABI, ADMIN_FORMAT)
+    actual = tuple(requirements[key] for key in
+                   ('schema', 'entry_format', 'record_format', 'payload_abi', 'admin_format'))
+    if any(type(value) is not int for value in actual) or actual != expected:
+        raise ContractError('配布候補が要求する形式の組合せに対応していません')
+    candidate_version = requirements['version']
+    if (not isinstance(candidate_version, str) or not _VERSION.fullmatch(candidate_version)
+            or candidate_version.endswith('.staging') or candidate_version != version):
+        raise ContractError('配布候補の版が指定と一致しません')
+    return requirements

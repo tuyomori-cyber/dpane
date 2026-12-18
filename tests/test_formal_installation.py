@@ -1,3 +1,4 @@
+import hashlib
 import os
 from pathlib import Path
 import subprocess
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import installation_install
+import installation_launch
 import installation_registry
 import installation_paths
 import mime_recovery
@@ -25,6 +27,7 @@ class FormalInstallationTests(unittest.TestCase):
         self.entry = Path(self.tmp.name) / 'entry'
         self.payload.mkdir(mode=0o700)
         self.entry.mkdir(mode=0o700)
+        self._candidate('1.0')
         (self.payload / 'dpane').write_text('#!/usr/bin/python3\n')
         (self.entry / 'dpane-entry').write_text('#!/usr/bin/python3\n')
         for path in (self.payload / 'dpane', self.entry / 'dpane-entry'):
@@ -52,6 +55,121 @@ class FormalInstallationTests(unittest.TestCase):
         self.addCleanup(fstat.stop)
         self.addCleanup(stat_patch.stop)
 
+    def _candidate(self, version):
+        path = self.payload / 'candidate-requirements.json'
+        path.write_text(json.dumps({'schema': 1, 'entry_format': 1, 'record_format': 1,
+                                    'payload_abi': 1, 'admin_format': 1, 'version': version}))
+        path.chmod(0o600)
+
+    def _update_candidate(self, installer, version):
+        self._candidate(version)
+        return installer.update(version)
+
+    def test_candidate_requirements_read_rejects_bad_input_and_symlink(self):
+        name = self.payload / 'candidate-requirements.json'
+        value = {'schema': 1, 'entry_format': 1, 'record_format': 1,
+                 'payload_abi': 1, 'admin_format': 1, 'version': '1.0'}
+        name.write_text(json.dumps(value))
+        name.chmod(0o600)
+        self.assertEqual(json.loads(installation_install._read_candidate_requirements(
+            self.payload, '1.0')), value)
+        for content in ('{"schema":1,"schema":1}', '{', json.dumps(dict(value, admin_format=2))):
+            name.write_text(content)
+            with self.subTest(content=content), self.assertRaises((ValueError, OSError,
+                    installation_launch.LaunchError, installation_install.InstallationError)):
+                installation_install._read_candidate_requirements(self.payload, '1.0')
+        name.unlink()
+        name.symlink_to(self.payload / 'dpane')
+        with self.assertRaises(OSError):
+            installation_install._read_candidate_requirements(self.payload, '1.0')
+
+    def test_invalid_candidate_is_rejected_before_initial_install_mutation(self):
+        path = self.payload / 'candidate-requirements.json'
+        for data in (None, b'{', b'{"schema":1,"schema":1}',
+                     json.dumps({'schema': 2}).encode()):
+            if path.exists():
+                path.unlink()
+            if data is not None:
+                path.write_bytes(data)
+                path.chmod(0o600)
+            with self.subTest(data=data), self.assertRaises(installation_install.InstallationError):
+                installation_install.FormalInstaller(self.payload, self.entry).install('1.0')
+            self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_missing_candidate_launcher_is_rejected_before_install_mutation(self):
+        (self.entry / 'dpane-entry').unlink()
+        (self.entry / 'other').write_text('not a launcher')
+        with self.assertRaises(installation_install.InstallationError):
+            installation_install.FormalInstaller(self.payload, self.entry).install('1.0')
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_update_rejects_incompatible_candidate_entry_before_pending(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        self._candidate('1.1')
+        (self.entry / 'dpane-entry').write_text('different candidate entry')
+        with self.assertRaises(installation_install.InstallationError):
+            installer.update('1.1')
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed'})
+        self.assertEqual(os.readlink(self.home / '.local/lib/dpane/runtime/current'), 'versions/1.0')
+
+    def test_update_rejects_incompatible_requirements_without_touching_records(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        records = self.home / '.local/state/dpane-installation-records'
+        original = (records / installation_registry.COMMITTED).read_bytes()
+        requirements = self.payload / 'candidate-requirements.json'
+        for field in ('schema', 'entry_format', 'record_format', 'payload_abi', 'admin_format'):
+            self._candidate('1.1')
+            value = json.loads(requirements.read_text())
+            value[field] = 2
+            requirements.write_text(json.dumps(value))
+            with self.subTest(field=field), self.assertRaises(installation_install.InstallationError):
+                installer.update('1.1')
+            self.assertEqual((records / installation_registry.COMMITTED).read_bytes(), original)
+            self.assertFalse((records / installation_registry.PENDING).exists())
+
+    def test_update_rechecks_candidate_after_initial_snapshot(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        self._candidate('1.1')
+        original = installation_install._candidate_snapshot
+        count = 0
+        def changed(*args):
+            nonlocal count
+            count += 1
+            if count == 2:
+                self._candidate('2.0')
+            return original(*args)
+        with patch.object(installation_install, '_candidate_snapshot', side_effect=changed):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.update('1.1')
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {'operation.committed'})
+        self.assertEqual(os.readlink(self.home / '.local/lib/dpane/runtime/current'), 'versions/1.0')
+
+    def test_independent_inspection_reports_pending_and_mime_evidence(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        with installation_registry.acquire(mime_recovery=True) as handle:
+            committed = handle.read(installation_registry.COMMITTED)[0]
+            handle.create(installation_registry.PENDING, committed)
+            handle.create(installation_registry.MIME_BEFORE, b'partial')
+            handle.create(installation_registry.MIME_NEXT_METADATA, b'unverified')
+        admin_path = Path(__file__).parents[1] / 'packaging/release/admin.py'
+        spec = importlib.util.spec_from_file_location('independent_inspection_test', admin_path)
+        admin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(admin)
+        result = admin.inspect()
+        self.assertEqual(result['management']['committed_state'], 'unfinished-or-recovery-evidence')
+        self.assertIn(installation_registry.MIME_BEFORE, result['management']['mime_records'])
+        self.assertIn(installation_registry.MIME_NEXT_METADATA, result['management']['mime_records'])
+        self.assertFalse(result['authorizes_recovery'])
+        with installation_registry.acquire(mime_recovery=True) as handle:
+            self.assertEqual(handle.read(installation_registry.MIME_BEFORE)[0], b'partial')
+            self.assertEqual(handle.read(installation_registry.MIME_NEXT_METADATA)[0], b'unverified')
+
     def test_initial_install_records_and_validates_fixed_targets(self):
         installation_install.FormalInstaller(self.payload, self.entry).install('1.0')
         parent = self.home / '.local/lib/dpane'
@@ -63,6 +181,332 @@ class FormalInstallationTests(unittest.TestCase):
         with self.assertRaises(installation_install.InstallationError):
             installation_install.FormalInstaller(self.payload, self.entry).install('1.0')
 
+    def test_candidate_required_install_retains_incomplete_marker(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0', candidate_required=True)
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {installation_registry.COMMITTED,
+                                             installation_registry.CANDIDATE_PENDING})
+            committed = handle.read(installation_registry.COMMITTED)[0]
+            marker = json.loads(handle.read(installation_registry.CANDIDATE_PENDING)[0])
+            self.assertEqual(marker, {'schema': 1, 'install_sha256': hashlib.sha256(committed).hexdigest()})
+        with self.assertRaises(installation_install.InstallationError):
+            self._update_candidate(installer, '1.1')
+
+    def test_candidate_required_install_failure_keeps_pending_marker(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        with patch.object(installation_install, '_copy_tree', side_effect=OSError('injected')):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.install('1.0', candidate_required=True)
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {installation_registry.PENDING,
+                                             installation_registry.CANDIDATE_PENDING})
+            pending = handle.read(installation_registry.PENDING)[0]
+            self.assertEqual(json.loads(handle.read(installation_registry.CANDIDATE_PENDING)[0])['install_sha256'],
+                             hashlib.sha256(pending).hexdigest())
+
+    def test_formal_entry_rejects_incomplete_candidate(self):
+        builder_path = Path(__file__).parents[1] / 'packaging/release/build_payload.py'
+        spec = importlib.util.spec_from_file_location('candidate_entry_builder', builder_path)
+        builder = importlib.util.module_from_spec(spec); spec.loader.exec_module(builder)
+        formal_entry = Path(self.tmp.name) / 'formal-entry'
+        builder.build_entry_candidate(formal_entry, None, formal=True)
+        paths = formal_entry / 'installation_paths.py'
+        paths.write_text(paths.read_text() + (
+            '\nfrom types import SimpleNamespace\n'
+            f'pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(self.home)!r})\n'
+            '_real_stat, _real_fstat = os.stat, os.fstat\n'
+            '_mapped_uid = _real_stat("/").st_uid\n'
+            'def _normalize(info):\n'
+            '    if _mapped_uid not in (0, os.getuid()) and info.st_uid == _mapped_uid:\n'
+            '        values = list(info); values[4] = 0; return os.stat_result(values)\n'
+            '    return info\n'
+            'os.stat = lambda *a, **kw: _normalize(_real_stat(*a, **kw))\n'
+            'os.fstat = lambda fd: _normalize(_real_fstat(fd))\n'))
+        installation_install.FormalInstaller(self.payload, formal_entry).install('1.0', candidate_required=True)
+        result = subprocess.run([str(self.home / '.local/bin/dpane')], cwd=self.home,
+                                env=dict(os.environ, HOME='/unused', PYTHONPATH=''),
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 3)
+        self.assertIn('未完了', result.stderr)
+
+    def test_formal_entry_checks_candidate_and_nested_default(self):
+        import candidate_desktop
+        from mime_restore_plan import plan_candidate_association, plan_default_change
+        builder_path = Path(__file__).parents[1] / 'packaging/release/build_payload.py'
+        spec = importlib.util.spec_from_file_location('active_candidate_entry_builder', builder_path)
+        builder = importlib.util.module_from_spec(spec); spec.loader.exec_module(builder)
+        formal_entry = Path(self.tmp.name) / 'formal-entry'
+        builder.build_entry_candidate(formal_entry, None, formal=True)
+        paths = formal_entry / 'installation_paths.py'
+        paths.write_text(paths.read_text() + (
+            '\nfrom types import SimpleNamespace\n'
+            f'pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(self.home)!r})\n'
+            '_real_stat, _real_fstat = os.stat, os.fstat\n'
+            '_mapped_uid = _real_stat("/").st_uid\n'
+            'def _normalize(info):\n'
+            '    if _mapped_uid not in (0, os.getuid()) and info.st_uid == _mapped_uid:\n'
+            '        values = list(info); values[4] = 0; return os.stat_result(values)\n'
+            '    return info\n'
+            'os.stat = lambda *a, **kw: _normalize(_real_stat(*a, **kw))\n'
+            'os.fstat = lambda fd: _normalize(_real_fstat(fd))\n'))
+        entry_recovery = formal_entry / 'mime_recovery.py'
+        entry_recovery.write_text(entry_recovery.read_text().replace(
+            'io.github.tuyomori_cyber.Dpane.desktop', 'dpane.desktop'))
+        installer = installation_install.FormalInstaller(self.payload, formal_entry)
+        installer.install('1.0', candidate_required=True)
+        root = Path(self.tmp.name)
+        data = root / 'data'
+        data.mkdir(mode=0o700)
+        apps = data / 'applications'
+        apps.mkdir(mode=0o700)
+        (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                           'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+        config = root / 'config'
+        config.mkdir(mode=0o700)
+        before = b'[Default Applications]\ninode/directory=other.desktop;\n'
+        target = config / 'mimeapps.list'
+        target.write_bytes(before); target.chmod(0o600)
+        empty = root / 'empty'
+        empty.mkdir(mode=0o700)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus', PYTHONPATH='')
+        def launch():
+            return subprocess.run([str(self.home / '.local/bin/dpane')], cwd=self.home,
+                                  env=env, capture_output=True, text=True, timeout=10)
+        with patch.dict(os.environ, env, clear=True), patch.object(mime_recovery, 'APPLY_ENABLED', True), \
+                patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'):
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                candidate_desktop._prepare(handle); candidate_desktop._create(handle)
+            association = plan_candidate_association(before, 'dpane.desktop')
+            mime_recovery.begin(planned=association, candidate=True)
+            mime_recovery.apply_planned()
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                candidate_desktop._finalize_candidate_install(handle)
+            result = launch()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                mime_recovery._begin_nested_default(handle, plan_default_change(association, 'dpane.desktop'))
+                mime_recovery._apply_nested_default(handle)
+            result = launch()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(mime_recovery.restore(), 'restore-default')
+            self.assertEqual(target.read_bytes(), association)
+            self.assertTrue((apps / 'dpane.desktop').exists())
+            result = launch()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            mime_recovery.set_default_file_manager()
+            self.assertEqual(launch().returncode, 0)
+            mime_recovery.restore()
+            self._candidate('1.1')
+            installer.update('1.1')
+            result = launch()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            (apps / 'dpane.desktop').chmod(0o644)
+            self.assertEqual(launch().returncode, 3)
+            (apps / 'dpane.desktop').chmod(0o600)
+            mime_recovery.restore_candidate_registration()
+            self.assertEqual(target.read_bytes(), before)
+            self.assertFalse((apps / 'dpane.desktop').exists())
+
+    def test_install_with_candidate_completes_and_preserves_default(self):
+        import candidate_default_probe
+        root = Path(self.tmp.name)
+        data, config, empty = root / 'data', root / 'config', root / 'empty'
+        for path in (data, config, empty):
+            path.mkdir(mode=0o700)
+        apps = data / 'applications'
+        apps.mkdir(mode=0o700)
+        (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                           'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+        target = config / 'mimeapps.list'
+        target.write_bytes(b'[Default Applications]\ninode/directory=other.desktop;\n')
+        target.chmod(0o600)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+        with patch.dict(os.environ, env, clear=True), patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            installer.install_with_candidate('1.0')
+            self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+            self.assertIn('dpane.desktop', candidate_default_probe._query_associated())
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED})
+                mime_recovery.validate_for_launch(handle)
+            self._candidate('1.1')
+            association = target.read_bytes()
+            target.write_bytes(association + b'text/plain=other.desktop;\n')
+            with self.assertRaises(installation_install.InstallationError):
+                installer.update('1.1')
+            target.write_bytes(association)
+            real_update_commit = installation_registry.RegistryHandle.commit_staged
+            def fail_published_update(handle, pending, committed=None):
+                if json.loads(pending[0])['operation'] == 'update':
+                    raise OSError('injected published update failure')
+                return real_update_commit(handle, pending, committed)
+            with patch.object(installation_registry.RegistryHandle, 'commit_staged', new=fail_published_update):
+                with self.assertRaises(installation_install.InstallationError):
+                    installer.update('1.1')
+            target.write_bytes(association + b'text/plain=other.desktop;\n')
+            with self.assertRaises(installation_install.InstallationError):
+                installer.resume_published_update()
+            target.write_bytes(association)
+            installer.resume_published_update()
+            with patch.object(installer, '_remove_version', side_effect=OSError('injected prune interruption')):
+                with self.assertRaises(installation_install.InstallationError):
+                    installer.prune('1.0')
+            installer.resume_unstarted_prune()
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                mime_recovery.validate_for_launch(handle)
+            self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+            mime_recovery.set_default_file_manager()
+            self.assertEqual(candidate_default_probe._query_effective(), 'dpane.desktop')
+            self._candidate('1.2')
+            installer.update('1.2')
+            installer.prune('1.1')
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                mime_recovery.validate_for_launch(handle)
+            mime_recovery.restore()
+            self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+            self._candidate('1.3')
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                before_reject = handle.read(installation_registry.COMMITTED)
+            entry_file = self.entry / 'dpane-entry'
+            entry_source = entry_file.read_bytes()
+            entry_file.write_bytes(entry_source + b'# incompatible\n')
+            with self.assertRaises(installation_install.InstallationError):
+                installer.update('1.3')
+            entry_file.write_bytes(entry_source)
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED})
+                self.assertEqual(handle.read(installation_registry.COMMITTED), before_reject)
+            real_commit = installation_registry.RegistryHandle.commit_staged
+            def fail_binding(handle, pending, committed=None):
+                if json.loads(pending[0])['mime_recovery']['schema'] == 7:
+                    raise OSError('injected binding failure')
+                return real_commit(handle, pending, committed)
+            with patch.object(installation_registry.RegistryHandle, 'commit_staged', new=fail_binding):
+                with self.assertRaises(installation_install.InstallationError):
+                    installer.update('1.3')
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED, installation_registry.PENDING})
+            installer.update('1.3')
+            installer.prune('1.2')
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                mime_recovery.validate_for_launch(handle)
+            real_promote = installation_registry.RegistryHandle.promote_mime_metadata
+            def fail_before_promote(handle, old, new):
+                raise OSError('injected before metadata promotion')
+            def fail_after_promote(handle, old, new):
+                real_promote(handle, old, new)
+                raise OSError('injected after metadata promotion')
+            real_remove_nested = installation_registry.RegistryHandle.remove_nested_mime_record
+            def fail_after_cleanup(handle, name, expected):
+                real_remove_nested(handle, name, expected)
+                raise OSError('injected rebind cleanup failure')
+            with patch.object(installation_registry.RegistryHandle, 'promote_mime_metadata', new=fail_before_promote):
+                with self.assertRaises(OSError):
+                    mime_recovery.set_default_file_manager()
+            with patch.object(installation_registry.RegistryHandle, 'promote_mime_metadata', new=fail_after_promote):
+                with self.assertRaises(OSError):
+                    mime_recovery.set_default_file_manager()
+            with patch.object(installation_registry.RegistryHandle, 'remove_nested_mime_record', new=fail_after_cleanup):
+                with self.assertRaises(OSError):
+                    mime_recovery.set_default_file_manager()
+            mime_recovery.set_default_file_manager()
+            self.assertEqual(candidate_default_probe._query_effective(), 'dpane.desktop')
+            mime_recovery.restore()
+            self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+            self._candidate('1.4')
+            installer.update('1.4')
+            installer.prune('1.3')
+            source = self.home / '.local/state/dpane-installation-records' / installation_registry.MIME_DEFAULT_SOURCE
+            original_source = source.read_bytes()
+            source.write_bytes(b'corrupt')
+            with self.assertRaises(ValueError):
+                mime_recovery.restore_candidate_registration()
+            self.assertTrue(source.exists())
+            source.write_bytes(original_source)
+            original_unlink = os.unlink
+            def fail_candidate(path, *args, **kwargs):
+                if path == 'dpane.desktop':
+                    raise OSError('injected candidate removal failure')
+                return original_unlink(path, *args, **kwargs)
+            with patch.object(mime_recovery.os, 'unlink', side_effect=fail_candidate):
+                with self.assertRaises(OSError):
+                    mime_recovery.restore_candidate_registration()
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED, installation_registry.PENDING})
+            mime_recovery.restore_candidate_registration()
+            self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+
+    def test_install_with_candidate_failure_preserves_incomplete_marker(self):
+        root = Path(self.tmp.name)
+        data, config, empty = root / 'data', root / 'config', root / 'empty'
+        for path in (data, config, empty):
+            path.mkdir(mode=0o700)
+        (data / 'applications').mkdir(mode=0o700)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+        with patch.dict(os.environ, env, clear=True):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            with self.assertRaises(installation_install.InstallationError):
+                installer.install_with_candidate('1.0')
+            with installation_registry.acquire(shared=True, mime_recovery=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED,
+                                                 installation_registry.CANDIDATE_PENDING})
+            (data / 'applications' / 'other.desktop').write_text(
+                '[Desktop Entry]\nType=Application\nName=Other\nExec=/bin/true %U\nMimeType=inode/directory;\n')
+            target = config / 'mimeapps.list'
+            target.write_bytes(b'[Default Applications]\ninode/directory=other.desktop;\n')
+            target.chmod(0o600)
+            with patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'):
+                installer.resume_candidate_install()
+            with installation_registry.acquire(shared=True, mime_recovery=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED})
+
+    def test_candidate_creation_interruption_preserves_unverified_file(self):
+        root = Path(self.tmp.name)
+        data, config, empty = root / 'data', root / 'config', root / 'empty'
+        for path in (data, config, empty):
+            path.mkdir(mode=0o700)
+        apps = data / 'applications'
+        apps.mkdir(mode=0o700)
+        (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                           'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+        target = config / 'mimeapps.list'
+        target.write_bytes(b'[Default Applications]\ninode/directory=other.desktop;\n')
+        target.chmod(0o600)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+        real_create = installation_registry.RegistryHandle.create
+        def fail_metadata(handle, name, data):
+            if name == installation_registry.DESKTOP_METADATA:
+                raise OSError('injected candidate metadata failure')
+            return real_create(handle, name, data)
+        with patch.dict(os.environ, env, clear=True), patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            installer.install('1.0', candidate_required=True)
+            with patch.object(installation_registry.RegistryHandle, 'create', new=fail_metadata):
+                with self.assertRaises(installation_install.InstallationError):
+                    installer.resume_candidate_install()
+            candidate = apps / 'dpane.desktop'
+            original = candidate.read_bytes()
+            with self.assertRaises(installation_install.InstallationError):
+                installer.resume_candidate_install()
+            self.assertEqual(candidate.read_bytes(), original)
+            with installation_registry.acquire(shared=True, mime_recovery=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED,
+                                                 installation_registry.CANDIDATE_PENDING})
+                self.assertEqual(handle.mime_names(), {installation_registry.DESKTOP_PREPARE})
+
     def test_unverified_mime_record_blocks_update_and_is_preserved(self):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
@@ -71,7 +515,7 @@ class FormalInstallationTests(unittest.TestCase):
         snapshot.write_bytes(b'partial')
         snapshot.chmod(0o600)
         with self.assertRaises(installation_install.InstallationError):
-            installer.update('1.1')
+            self._update_candidate(installer, '1.1')
         self.assertEqual(snapshot.read_bytes(), b'partial')
         self.assertFalse((directory / 'operation.pending').exists())
 
@@ -138,8 +582,8 @@ class FormalInstallationTests(unittest.TestCase):
             'os.fstat = lambda fd: _normalize(_real_fstat(fd))\n'))
         validator = formal_entry / 'installation_operation.py'
         source = validator.read_text()
-        self.assertIn('not in (1, 2, 3)', source)
-        validator.write_text(source.replace('not in (1, 2, 3)', 'not in (1,)'))
+        self.assertIn('not in (1, 2, 3, 4, 5, 6, 7)', source)
+        validator.write_text(source.replace('not in (1, 2, 3, 4, 5, 6, 7)', 'not in (1,)'))
         config = Path(self.tmp.name) / 'xdg-config'
         config.mkdir(mode=0o700)
         target = config / 'mimeapps.list'
@@ -173,7 +617,7 @@ class FormalInstallationTests(unittest.TestCase):
         with patch.dict(os.environ, {'HOME': str(self.home / 'other-home'),
                                      'XDG_CONFIG_HOME': str(later),
                                      'XDG_STATE_HOME': str(self.home / 'other-state')}, clear=False):
-            installer.update('1.1')
+            self._update_candidate(installer, '1.1')
         with installation_registry.acquire(shared=True) as handle:
             updated = json.loads(handle.read('operation.committed')[0])
         self.assertEqual(updated['config_directory'], str(first / 'dpane'))
@@ -194,7 +638,7 @@ class FormalInstallationTests(unittest.TestCase):
         before = entry.read_bytes()
         (self.payload / 'dpane').write_text('#!/usr/bin/python3\n# v2\n')
         (self.payload / 'dpane').chmod(0o700)
-        installer.update('1.1')
+        self._update_candidate(installer, '1.1')
         parent = self.home / '.local/lib/dpane'
         self.assertEqual(os.readlink(parent / 'runtime/current'), 'versions/1.1')
         self.assertTrue((parent / 'runtime/versions/1.0/dpane').is_file())
@@ -208,7 +652,7 @@ class FormalInstallationTests(unittest.TestCase):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
         (self.payload / 'dpane').write_text('#!/usr/bin/python3\n# v2\n')
-        installer.update('1.1')
+        self._update_candidate(installer, '1.1')
         installer.prune('1.0')
         parent = self.home / '.local/lib/dpane'
         self.assertFalse((parent / 'runtime/versions/1.0').exists())
@@ -221,7 +665,7 @@ class FormalInstallationTests(unittest.TestCase):
         installer.install('1.0')
         with patch.object(installation_install, '_copy_tree', side_effect=OSError('stop')):
             with self.assertRaises(installation_install.InstallationError):
-                installer.update('1.1')
+                self._update_candidate(installer, '1.1')
         installer.cancel_unstarted_update()
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual(handle.names(), {'operation.committed'})
@@ -232,7 +676,7 @@ class FormalInstallationTests(unittest.TestCase):
         (self.payload / 'dpane').write_text('#!/usr/bin/python3\n# v2\n')
         with patch.object(installation_registry.RegistryHandle, 'commit_staged', side_effect=OSError('stop')):
             with self.assertRaises(installation_install.InstallationError):
-                installer.update('1.1')
+                self._update_candidate(installer, '1.1')
         self.assertEqual(os.readlink(self.home / '.local/lib/dpane/runtime/current'), 'versions/1.1')
         installer.resume_published_update()
         with installation_registry.acquire(shared=True) as handle:
@@ -242,24 +686,24 @@ class FormalInstallationTests(unittest.TestCase):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
         (self.payload / 'dpane').write_text('#!/usr/bin/python3\n# v2\n')
-        installer.update('1.1')
+        self._update_candidate(installer, '1.1')
         versions = self.home / '.local/lib/dpane/runtime/versions'
         (versions / '1.0').rename(versions / 'foreign')
         with self.assertRaises(installation_install.InstallationError):
-            installer.update('1.2')
+            self._update_candidate(installer, '1.2')
 
     def test_interrupted_prune_preserves_pending_and_blocks_next_update(self):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
         (self.payload / 'dpane').write_text('#!/usr/bin/python3\n# v2\n')
-        installer.update('1.1')
+        self._update_candidate(installer, '1.1')
         with patch.object(installer, '_remove_version', side_effect=OSError('stop')):
             with self.assertRaises(installation_install.InstallationError):
                 installer.prune('1.0')
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual(handle.names(), {'operation.committed', 'operation.pending'})
         with self.assertRaises(installation_install.InstallationError):
-            installer.update('1.2')
+            self._update_candidate(installer, '1.2')
         installer.resume_unstarted_prune()
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual(handle.names(), {'operation.committed'})
@@ -269,7 +713,7 @@ class FormalInstallationTests(unittest.TestCase):
         (self.payload / 'extra').write_text('retained file')
         (self.payload / 'extra').chmod(0o600)
         installer.install('1.0')
-        installer.update('1.1')
+        self._update_candidate(installer, '1.1')
         old = self.home / '.local/lib/dpane/runtime/versions/1.0'
         def interrupt(*args):
             (old / 'extra').unlink()
@@ -287,7 +731,7 @@ class FormalInstallationTests(unittest.TestCase):
     def test_prune_preserves_unknown_file_inserted_after_inventory(self):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
-        installer.update('1.1')
+        self._update_candidate(installer, '1.1')
         old = self.home / '.local/lib/dpane/runtime/versions/1.0'
         import installation_launch
         original_manifest = installation_launch._manifest
@@ -315,9 +759,10 @@ class FormalInstallationTests(unittest.TestCase):
                 home.mkdir(mode=0o700)
                 with patch.object(installation_paths.pwd, 'getpwuid',
                                   return_value=SimpleNamespace(pw_dir=str(home))):
+                    self._candidate('1.0')
                     installer = installation_install.FormalInstaller(self.payload, self.entry)
                     installer.install('1.0')
-                    installer.update('1.1')
+                    self._update_candidate(installer, '1.1')
                     old = home / '.local/lib/dpane/runtime/versions/1.0'
                     original = installation_launch._manifest
                     remove = installer._remove_version
@@ -355,7 +800,7 @@ class FormalInstallationTests(unittest.TestCase):
     def test_prune_preflight_unknown_and_record_mismatch_preserve_target(self):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
-        installer.update('1.1')
+        self._update_candidate(installer, '1.1')
         old = self.home / '.local/lib/dpane/runtime/versions/1.0'
         (old / 'foreign').write_text('foreign')
         with self.assertRaises(installation_install.InstallationError):
@@ -376,9 +821,10 @@ class FormalInstallationTests(unittest.TestCase):
                 home.mkdir(mode=0o700)
                 with patch.object(installation_paths.pwd, 'getpwuid',
                                   return_value=SimpleNamespace(pw_dir=str(home))):
+                    self._candidate('1.0')
                     installer = installation_install.FormalInstaller(self.payload, self.entry)
                     installer.install('1.0')
-                    installer.update('1.1')
+                    self._update_candidate(installer, '1.1')
                     if failure == 'sync':
                         original = installer._remove_version
                         def fail_sync(*args):
@@ -398,7 +844,7 @@ class FormalInstallationTests(unittest.TestCase):
     def test_prune_rejects_lock_competition_and_corrupt_record(self):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
-        installer.update('1.1')
+        self._update_candidate(installer, '1.1')
         old = self.home / '.local/lib/dpane/runtime/versions/1.0'
         with installation_registry.acquire(shared=True):
             with self.assertRaises(installation_install.InstallationError):
@@ -415,7 +861,7 @@ class FormalInstallationTests(unittest.TestCase):
         import installation_launch
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
-        installer.update('1.1')
+        self._update_candidate(installer, '1.1')
         versions = self.home / '.local/lib/dpane/runtime/versions'
         original_manifest = installation_launch._manifest
         remove = installer._remove_version
@@ -437,7 +883,7 @@ class FormalInstallationTests(unittest.TestCase):
     def test_prune_final_check_to_unlink_race_is_not_prevented(self):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
-        installer.update('1.1')
+        self._update_candidate(installer, '1.1')
         old = self.home / '.local/lib/dpane/runtime/versions/1.0'
         original_unlink = os.unlink
         remove = installer._remove_version
@@ -462,7 +908,7 @@ class FormalInstallationTests(unittest.TestCase):
         import json
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
-        installer.update('1.1')
+        self._update_candidate(installer, '1.1')
         registry = self.home / '.local/state/dpane-installation-records'
         old_record = (registry / 'operation.committed').read_bytes()
         old_version = self.home / '.local/lib/dpane/runtime/versions/1.0'
@@ -503,7 +949,7 @@ class FormalInstallationTests(unittest.TestCase):
         """
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
-        installer.update('1.1')
+        self._update_candidate(installer, '1.1')
         registry = self.home / '.local/state/dpane-installation-records'
         old_record = (registry / 'operation.committed').read_bytes()
         old_version = self.home / '.local/lib/dpane/runtime/versions/1.0'
@@ -525,13 +971,13 @@ class FormalInstallationTests(unittest.TestCase):
         with self.assertRaises(installation_install.InstallationError):
             installer.finalize_committed_cleanup()
         with self.assertRaises(installation_install.InstallationError):
-            installer.update('1.2')
+            self._update_candidate(installer, '1.2')
 
     def test_prune_process_exit_with_transition_preserves_stop_state(self):
         """An abrupt process exit before T is published leaves P/C/T intact."""
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
-        installer.update('1.1')
+        self._update_candidate(installer, '1.1')
         registry = self.home / '.local/state/dpane-installation-records'
         old_record = (registry / 'operation.committed').read_bytes()
         with warnings.catch_warnings():
@@ -559,7 +1005,7 @@ class FormalInstallationTests(unittest.TestCase):
         """After T->C, an abrupt exit leaves the recognisable P+C state."""
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
-        installer.update('1.1')
+        self._update_candidate(installer, '1.1')
         registry = self.home / '.local/state/dpane-installation-records'
         old_record = (registry / 'operation.committed').read_bytes()
         with warnings.catch_warnings():
@@ -580,7 +1026,7 @@ class FormalInstallationTests(unittest.TestCase):
         self.assertEqual((registry / 'operation.pending').read_bytes(),
                          (registry / 'operation.committed').read_bytes())
         with self.assertRaises(installation_install.InstallationError):
-            installer.update('1.2')
+            self._update_candidate(installer, '1.2')
         installer.finalize_committed_cleanup()
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual(handle.names(), {'operation.committed'})
@@ -589,7 +1035,7 @@ class FormalInstallationTests(unittest.TestCase):
         """An exit after unlink(P) does not turn C back into an incomplete operation."""
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
-        installer.update('1.1')
+        self._update_candidate(installer, '1.1')
         registry = self.home / '.local/state/dpane-installation-records'
         old_record = (registry / 'operation.committed').read_bytes()
         with warnings.catch_warnings():
@@ -609,7 +1055,7 @@ class FormalInstallationTests(unittest.TestCase):
         self.assertEqual(os.waitstatus_to_exitcode(status), 95)
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual(handle.names(), {'operation.committed'})
-        installer.update('1.2')
+        self._update_candidate(installer, '1.2')
 
     def test_formal_entry_accepts_only_identical_post_commit_pending(self):
         """A fixed entry may run during visible, already-published cleanup.
@@ -642,7 +1088,7 @@ class FormalInstallationTests(unittest.TestCase):
         installer.install('1.0')
         (self.payload / 'dpane').write_text('#!/usr/bin/python3\n# v2\n')
         (self.payload / 'dpane').chmod(0o700)
-        installer.update('1.1')
+        self._update_candidate(installer, '1.1')
         real_unlink = os.unlink
         def leave_cleanup_pending(name, *args, **kwargs):
             if name == installation_registry.PENDING:
@@ -670,7 +1116,7 @@ class FormalInstallationTests(unittest.TestCase):
         (nested / 'child').chmod(0o600)
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
-        installer.update('1.1')
+        self._update_candidate(installer, '1.1')
         old = self.home / '.local/lib/dpane/runtime/versions/1.0'
         original = os.unlink
         remove = installer._remove_version
@@ -695,7 +1141,7 @@ class FormalInstallationTests(unittest.TestCase):
         (sub / 'child').chmod(0o600)
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
-        installer.update('1.1')
+        self._update_candidate(installer, '1.1')
         with patch.object(installer, '_remove_version', side_effect=OSError('before removal')):
             with self.assertRaises(installation_install.InstallationError):
                 installer.prune('1.0')
@@ -719,7 +1165,7 @@ class FormalInstallationTests(unittest.TestCase):
         installer.install('1.0')
         with patch.object(installation_install, '_copy_tree', side_effect=OSError('stop')):
             with self.assertRaises(installation_install.InstallationError):
-                installer.update('1.1')
+                self._update_candidate(installer, '1.1')
         paths = self.home / '.local/lib/dpane/entry/installation_paths.py'
         source = paths.read_text()
         source += ("\nfrom types import SimpleNamespace\n"

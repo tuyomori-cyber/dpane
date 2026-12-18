@@ -6,8 +6,10 @@ An incomplete output is retained on failure and must not be installed.
 """
 import argparse
 from contextlib import ExitStack
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import tarfile
@@ -32,11 +34,14 @@ RUNTIME_FILES = (
 ENTRY_SUPPORT = ('installation_paths.py', 'installation_foundation.py',
                  'installation_registry.py', 'installation_launch.py',
                  'installation_contract.py', 'installation_entry.py', 'installation_joint.py',
-                 'installation_operation.py', 'mime_restore_plan.py', 'mime_recovery.py')
+                 'installation_operation.py', 'mime_restore_plan.py', 'mime_recovery.py',
+                 'installation_install.py', 'installation_settings.py', 'keybindings.py',
+                 'desktop_registration.py', 'candidate_default_probe.py', 'candidate_desktop.py')
 ADMIN_SUPPORT = ('installation_paths.py', 'installation_foundation.py', 'installation_registry.py',
                  'installation_launch.py', 'installation_contract.py', 'installation_entry.py',
                  'installation_joint.py', 'installation_operation.py', 'installation_install.py',
-                 'installation_settings.py', 'keybindings.py', 'mime_restore_plan.py', 'mime_recovery.py')
+                 'installation_settings.py', 'keybindings.py', 'mime_restore_plan.py', 'mime_recovery.py',
+                 'desktop_registration.py', 'candidate_default_probe.py', 'candidate_desktop.py')
 
 
 def build_admin_candidate(destination, *, source_root=ROOT):
@@ -143,11 +148,12 @@ def build_entry_candidate(destination, install_destination, *, source_root=ROOT,
             os.chmod(target, 0o700 if name == 'dpane-entry' else 0o600)
 
 
-def build_archive_candidate(output, *, source_root=ROOT):
+def build_archive_candidate(output, *, source_root=ROOT, version='1.0.0'):
     """Create a test archive; it is not yet an installable release artifact."""
     with tempfile.TemporaryDirectory(prefix='dpane-archive-') as temporary:
         root = Path(temporary)
         build_payload(root / 'runtime', source_root=source_root)
+        write_candidate_requirements(root / 'runtime', version)
         build_entry_candidate(root / 'entry', None, source_root=source_root, formal=True)
         build_admin_candidate(root / 'admin', source_root=source_root)
         # Exclusive creation preserves an existing archive. A failed build may
@@ -171,6 +177,21 @@ def build_archive_candidate(output, *, source_root=ROOT):
                     archive.addfile(info)
                 else:
                     raise ValueError('配布候補に不正な項目があります')
+
+
+def write_candidate_requirements(payload, version):
+    """Emit the tested candidate requirements into a freshly built payload."""
+    if (not isinstance(version, str)
+            or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', version)
+            or version.endswith('.staging')):
+        raise ValueError('配布候補の版が不正です')
+    requirements = {'schema': 1, 'entry_format': 1, 'record_format': 1,
+                    'payload_abi': 1, 'admin_format': 1, 'version': version}
+    target = Path(payload) / 'candidate-requirements.json'
+    with target.open('x', encoding='utf-8') as output:
+        json.dump(requirements, output, sort_keys=True, separators=(',', ':'))
+        output.write('\n')
+    os.chmod(target, 0o600)
 
 
 def build_payload(destination, *, source_root=ROOT, config_directory=None):
@@ -261,11 +282,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--archive-candidate', action='store_true',
                         help='未完成の試験用tar.gzを作成する（正式配布用ではありません）')
+    parser.add_argument('--version', default='1.0.0', help='試験用配布候補の本体版')
     parser.add_argument('destination', help='新規作成する配布候補ディレクトリまたはtar.gz')
     args = parser.parse_args()
     try:
         if args.archive_candidate:
-            build_archive_candidate(args.destination)
+            build_archive_candidate(args.destination, version=args.version)
         else:
             build_payload(args.destination)
     except (OSError, ValueError) as error:

@@ -20,7 +20,8 @@ COMMITTED = 'operation.committed'
 # pre-publication failure (P + old C + T) from a completed publication whose
 # best-effort pending cleanup failed (P + new C).
 TRANSITION = 'operation.transition'
-OPERATION_RECORDS = frozenset({PENDING, COMMITTED, TRANSITION})
+CANDIDATE_PENDING = 'operation.candidate-pending'
+OPERATION_RECORDS = frozenset({PENDING, COMMITTED, TRANSITION, CANDIDATE_PENDING})
 # Immutable MIME snapshots are deliberately kept beside, but separate from,
 # the operation journal.  ``names()`` continues to expose only operation
 # records so old installation state transitions do not accidentally adopt
@@ -30,7 +31,22 @@ MIME_APPLIED = 'mime-applied.snapshot'
 MIME_PREPARE = 'mime-prepare.json'
 MIME_METADATA = 'mime-recovery.json'
 MIME_RECORDS = frozenset({MIME_BEFORE, MIME_APPLIED, MIME_PREPARE, MIME_METADATA})
-RECORD_FILES = OPERATION_RECORDS | MIME_RECORDS
+# Reserved for a future layered identity transition. Its mere presence is
+# incomplete evidence and must block all ordinary operations and launch.
+MIME_NEXT_METADATA = 'mime-next-metadata.json'
+MIME_DEFAULT_PREPARE = 'mime-default-prepare.json'
+MIME_DEFAULT_APPLIED = 'mime-default-applied.snapshot'
+MIME_DEFAULT_METADATA = 'mime-default-metadata.json'
+MIME_DEFAULT_SOURCE = 'mime-default-source.json'
+MIME_REBIND = 'mime-rebind-source.json'
+MIME_OLD_METADATA = 'mime-old-metadata.json'
+DESKTOP_PREPARE = 'desktop-prepare.json'
+DESKTOP_METADATA = 'desktop-metadata.json'
+ALL_MIME_RECORDS = MIME_RECORDS | {MIME_NEXT_METADATA, MIME_DEFAULT_PREPARE,
+                                   MIME_DEFAULT_APPLIED, MIME_DEFAULT_METADATA, MIME_DEFAULT_SOURCE,
+                                   MIME_REBIND, MIME_OLD_METADATA,
+                                   DESKTOP_PREPARE, DESKTOP_METADATA}
+RECORD_FILES = OPERATION_RECORDS | ALL_MIME_RECORDS
 MAX_RECORD_BYTES = 1024 * 1024
 
 
@@ -115,13 +131,14 @@ class RegistryHandle:
                     or _snapshot(self.parent, self.registry, self.lock_fd) != self.record
                     or not {RECORD} <= foundation._entries(self.registry) <= ({RECORD} | RECORD_FILES)):
                 raise RegistryError('管理領域の記録または内容が不正です')
-            if not self.mime_recovery and foundation._entries(self.registry) & MIME_RECORDS:
+            if not self.mime_recovery and foundation._entries(self.registry) & ALL_MIME_RECORDS:
                 raise RegistryError('未検証のMIME復旧記録があるため操作を停止します')
             if not self.mime_recovery and not self.linked_recovery and COMMITTED in foundation._entries(self.registry):
                 reference = _operation_mime_reference(self.registry)
                 if (reference is not None and (not isinstance(reference, dict)
                         or type(reference.get('schema')) is not int
-                        or reference.get('schema') != 3 or reference.get('phase') != 'restored')):
+                        or (reference.get('schema'), reference.get('phase')) not in
+                           ((3, 'restored'), (6, 'settings-restored')))):
                     raise RegistryError('参照されたMIME復旧記録を検証できないため操作を停止します')
             operation_names = foundation._entries(self.registry) & OPERATION_RECORDS
             linked = []
@@ -188,7 +205,7 @@ class RegistryHandle:
         to inspect or repair its own durable evidence.
         """
         self.validate()
-        return foundation._entries(self.registry) & MIME_RECORDS
+        return foundation._entries(self.registry) & ALL_MIME_RECORDS
 
     def create(self, name, data):
         """Exclusively create and sync a record; preserve partial failures."""
@@ -334,6 +351,44 @@ class RegistryHandle:
         except (OSError, foundation.FoundationError) as error:
             raise RegistryError(f'MIME記録を削除できません: {error}') from error
 
+    def remove_desktop_record(self, name, expected):
+        """Remove one already authenticated candidate record during cleanup."""
+        self._require_exclusive()
+        if name not in {DESKTOP_PREPARE, DESKTOP_METADATA} or self.read(name) != expected:
+            raise RegistryError('削除対象の候補記録が一致しません')
+        try:
+            os.unlink(name, dir_fd=self.registry)
+            os.fsync(self.registry)
+            self.validate()
+        except (OSError, foundation.FoundationError) as error:
+            raise RegistryError(f'候補記録を削除できません: {error}') from error
+
+    def remove_nested_mime_record(self, name, expected):
+        """Remove one authenticated nested MIME record during cleanup."""
+        self._require_exclusive()
+        allowed = {MIME_NEXT_METADATA, MIME_DEFAULT_PREPARE, MIME_DEFAULT_APPLIED, MIME_DEFAULT_METADATA,
+                   MIME_DEFAULT_SOURCE, MIME_REBIND, MIME_OLD_METADATA}
+        if name not in allowed or self.read(name) != expected:
+            raise RegistryError('削除対象の追加MIME記録が一致しません')
+        try:
+            os.unlink(name, dir_fd=self.registry)
+            os.fsync(self.registry)
+            self.validate()
+        except (OSError, foundation.FoundationError) as error:
+            raise RegistryError(f'追加MIME記録を削除できません: {error}') from error
+
+    def promote_mime_metadata(self, old, new):
+        """Atomically publish an already synced replacement metadata record."""
+        self._require_exclusive()
+        if self.read(MIME_METADATA) != old or self.read(MIME_NEXT_METADATA) != new:
+            raise RegistryError('置換するMIME記録が一致しません')
+        try:
+            os.replace(MIME_NEXT_METADATA, MIME_METADATA, src_dir_fd=self.registry, dst_dir_fd=self.registry)
+            os.fsync(self.registry)
+            self.validate()
+        except (OSError, foundation.FoundationError) as error:
+            raise RegistryError(f'MIME記録を更新できません: {error}') from error
+
     def close(self):
         for name in ('registry', 'parent', 'lock_fd'):
             fd = getattr(self, name)
@@ -473,7 +528,7 @@ def inspect():
         names = foundation._entries(area)
         result = {'status': 'present-unverified', 'entries': sorted(names), 'issues': []}
         result['issues'].extend('unexpected:' + name for name in sorted(names - ({RECORD} | RECORD_FILES)))
-        result['issues'].extend('unverified-mime:' + name for name in sorted(names & MIME_RECORDS))
+        result['issues'].extend('unverified-mime:' + name for name in sorted(names & ALL_MIME_RECORDS))
         try:
             record, _ = foundation._read(area, RECORD)
             anchor = foundation._open_anchor(parent)
