@@ -421,6 +421,40 @@ class MimeRecoveryTests(unittest.TestCase):
             with self.assertRaises(installation_registry.RegistryError):
                 installation_registry.acquire()
 
+    def test_lower_config_default_preflight_rejects_ambiguous_sources(self):
+        import candidate_default_probe
+        lower = Path(self.tmp.name) / 'lower'
+        lower.mkdir(mode=0o700)
+        system = lower / 'mimeapps.list'
+        system.write_bytes(b'[Default Applications]\ninode/directory=other.desktop;\n')
+        system.chmod(0o600)
+        env = {'XDG_CONFIG_DIRS': str(lower), 'XDG_CURRENT_DESKTOP': 'XFCE'}
+        with patch.dict(os.environ, env, clear=False):
+            self.assertTrue(candidate_default_probe.candidate_preflight(None, 'other.desktop', 'dpane.desktop'))
+            self.assertTrue(candidate_default_probe.candidate_preflight(
+                b'[Default Applications]\ntext/plain=editor.desktop;\n', 'other.desktop', 'dpane.desktop'))
+            self.assertFalse(candidate_default_probe.candidate_preflight(None, 'different.desktop', 'dpane.desktop'))
+            self.assertFalse(candidate_default_probe.candidate_preflight(
+                b'[Default Applications]\ninode/directory=different.desktop;\n', 'other.desktop', 'dpane.desktop'))
+            self.assertFalse(candidate_default_probe.candidate_preflight(
+                b'[Removed Associations]\ninode/directory=other.desktop;\n', 'other.desktop', 'dpane.desktop'))
+            system.write_bytes(b'[Default Applications]\ninode/directory=different.desktop;\n')
+            self.assertFalse(candidate_default_probe.candidate_preflight(None, 'other.desktop', 'dpane.desktop'))
+            system.write_bytes(b'[Default Applications]\ninode/directory=other.desktop;\n')
+            with patch.dict(os.environ, {'XDG_CURRENT_DESKTOP': 'OTHER'}, clear=False):
+                self.assertFalse(candidate_default_probe.candidate_preflight(None, 'other.desktop', 'dpane.desktop'))
+            specific = lower / 'xfce-mimeapps.list'
+            specific.write_bytes(b'[Default Applications]\ninode/directory=other.desktop;\n')
+            with self.assertRaises(candidate_default_probe.CandidateProbeError):
+                candidate_default_probe.candidate_preflight(None, 'other.desktop', 'dpane.desktop')
+            specific.unlink()
+            system.chmod(0o666)
+            self.assertFalse(candidate_default_probe.candidate_preflight(None, 'other.desktop', 'dpane.desktop'))
+            system.unlink()
+            system.symlink_to(self.config / 'missing')
+            with self.assertRaises(OSError):
+                candidate_default_probe.candidate_preflight(None, 'other.desktop', 'dpane.desktop')
+
     def test_candidate_preparation_keeps_initial_install_marker(self):
         data = Path(self.tmp.name) / 'data'
         data.mkdir(mode=0o700)
@@ -603,6 +637,14 @@ class MimeRecoveryTests(unittest.TestCase):
                 os._exit(73)
             _, status = os.waitpid(child, 0)
             self.assertEqual(os.waitstatus_to_exitcode(status), 73)
+            external = planned + b'text/plain=external.desktop;\n'
+            target.write_bytes(external)
+            with self.assertRaises(ValueError):
+                mime_recovery.set_default_file_manager()
+            self.assertEqual(target.read_bytes(), external)
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                self.assertEqual(handle.read(installation_registry.MIME_BEFORE)[0], before)
+            target.write_bytes(planned)
             with patch.object(candidate_desktop.candidate_default_probe, '_query_effective',
                               return_value='external.desktop'):
                 with self.assertRaises(ValueError):
@@ -610,6 +652,32 @@ class MimeRecoveryTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), planned)
             with installation_registry.acquire(mime_recovery=True) as handle:
                 self.assertEqual(handle.read(installation_registry.MIME_BEFORE)[0], before)
+            child = os.fork()
+            if child == 0:
+                create = installation_registry.RegistryHandle.create
+                def exit_after_metadata(handle, name, data):
+                    create(handle, name, data)
+                    if name == installation_registry.MIME_DEFAULT_METADATA:
+                        os._exit(75)
+                with patch.object(installation_registry.RegistryHandle, 'create', new=exit_after_metadata):
+                    mime_recovery.set_default_file_manager()
+                os._exit(76)
+            _, status = os.waitpid(child, 0)
+            self.assertEqual(os.waitstatus_to_exitcode(status), 75)
+            self.assertEqual(target.read_bytes(), nested)
+            external = nested + b'text/plain=external.desktop;\n'
+            target.write_bytes(external)
+            with self.assertRaises(ValueError):
+                mime_recovery.set_default_file_manager()
+            self.assertEqual(target.read_bytes(), external)
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                self.assertEqual(handle.read(installation_registry.MIME_BEFORE)[0], before)
+            target.write_bytes(nested)
+            with patch.object(candidate_desktop.candidate_default_probe, '_query_effective',
+                              return_value='external.desktop'):
+                with self.assertRaises(ValueError):
+                    mime_recovery.set_default_file_manager()
+            self.assertEqual(target.read_bytes(), nested)
             mime_recovery.set_default_file_manager()
             with installation_registry.acquire(mime_recovery=True) as handle:
                 mime_recovery.validate_for_launch(handle)
@@ -919,6 +987,44 @@ class MimeRecoveryTests(unittest.TestCase):
             self.assertTrue((apps / mime_recovery.DESKTOP_ID).exists())
             mime_recovery.restore_candidate_registration()
             self.assertEqual(target.read_bytes(), before)
+            self.assertFalse((apps / mime_recovery.DESKTOP_ID).exists())
+
+    def test_absent_candidate_restore_preserves_file_created_before_cleanup(self):
+        from mime_restore_plan import plan_candidate_association
+        root = Path(self.tmp.name)
+        data, system = root / 'data-absent', root / 'system-absent'
+        data.mkdir(mode=0o700)
+        system.mkdir(mode=0o700)
+        apps = data / 'applications'
+        apps.mkdir(mode=0o700)
+        (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                           'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+        system_file = system / 'mimeapps.list'
+        system_file.write_bytes(b'[Default Applications]\ninode/directory=other.desktop;\n')
+        system_file.chmod(0o600)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(self.config), XDG_CONFIG_DIRS=str(system),
+                   XDG_DATA_HOME=str(data), XDG_DATA_DIRS=str(system), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+        target = self.config / 'mimeapps.list'
+        with patch.dict(os.environ, env, clear=True):
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                candidate_desktop._prepare(handle)
+                candidate_desktop._create(handle)
+            mime_recovery.begin(planned=plan_candidate_association(None, 'dpane.desktop'), candidate=True)
+            mime_recovery.apply_planned()
+            with patch.object(mime_recovery, '_finalize_candidate_cleanup', side_effect=OSError('interrupted')):
+                with self.assertRaises(OSError):
+                    mime_recovery.restore_candidate_registration()
+            self.assertFalse(target.exists())
+            target.write_bytes(b'[Default Applications]\ntext/plain=external.desktop;\n')
+            target.chmod(0o600)
+            with self.assertRaises(mime_recovery.MimeRecoveryError):
+                mime_recovery.finalize_cleanup()
+            self.assertEqual(target.read_bytes(), b'[Default Applications]\ntext/plain=external.desktop;\n')
+            target.unlink()
+            mime_recovery.finalize_cleanup()
+            self.assertFalse(target.exists())
             self.assertFalse((apps / mime_recovery.DESKTOP_ID).exists())
 
     def test_candidate_removal_failure_retains_pending_and_records(self):
@@ -1992,6 +2098,19 @@ class MimeRecoveryTests(unittest.TestCase):
             resumed = subprocess.run([str(admin / 'dpane-admin'), 'resume-published-update'],
                                      env=env, capture_output=True, text=True, timeout=20)
             self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                mime_recovery._begin_nested_default(handle, plan_default_change(association, mime_recovery.DESKTOP_ID))
+            original_recovery = recovery.read_text()
+            recovery.write_text(original_recovery + (
+                '\n_original_create = registry.RegistryHandle.create\n'
+                'def _exit_after_default_metadata(handle, name, data):\n'
+                '    _original_create(handle, name, data)\n'
+                '    if name == registry.MIME_DEFAULT_METADATA: os._exit(89)\n'
+                'registry.RegistryHandle.create = _exit_after_default_metadata\n'))
+            interrupted = subprocess.run([str(admin / 'dpane-admin'), 'set-default-file-manager'],
+                                         env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(interrupted.returncode, 89, interrupted.stderr)
+            recovery.write_text(original_recovery)
             changed = subprocess.run([str(admin / 'dpane-admin'), 'set-default-file-manager'],
                                      env=env, capture_output=True, text=True, timeout=20)
             self.assertEqual(changed.returncode, 0, changed.stderr)

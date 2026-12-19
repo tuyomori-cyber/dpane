@@ -446,9 +446,8 @@ def _validate_candidate(handle, *, prepared=False, after_config=None, after_iden
                     raise CandidateDesktopError('候補・設定・実効既定が一致しません')
                 names = environment['XDG_CURRENT_DESKTOP'].split(':')
                 candidate_default_probe._desktop_sources_absent(config, names)
-                if verify_gio and not new_default and not candidate_default_probe.candidate_default_preflight(
-                        content, observation['effective_id'], mime_recovery.DESKTOP_ID,
-                        higher_priority_absent=True):
+                if verify_gio and not new_default and not candidate_default_probe.candidate_preflight(
+                        content, observation['effective_id'], mime_recovery.DESKTOP_ID):
                     raise CandidateDesktopError('既定維持の必要条件が一致しません')
                 if verify_gio and after and mime_recovery.DESKTOP_ID not in candidate_default_probe._query_associated():
                     raise CandidateDesktopError('追加した候補をGIOで確認できません')

@@ -204,6 +204,150 @@ class ReleasePayloadTests(unittest.TestCase):
             self.assertFalse(marker.exists())
             self.assertTrue((apps / 'io.github.tuyomori_cyber.Dpane.desktop').is_file())
 
+    def test_archive_admin_recovers_representative_process_exits(self):
+        for first_fault, initial_config in (('entry', 'set'), ('commit-install', 'absent'),
+                                            ('entry', 'no-directory')):
+            with self.subTest(first_fault=first_fault, initial_config=initial_config), tempfile.TemporaryDirectory() as temp:
+                base = Path(temp)
+                archive = base / 'dpane.tar.gz'
+                builder.build_archive_candidate(archive, version='1.0')
+                with tarfile.open(archive, 'r:gz') as source:
+                    source.extractall(base / 'unpacked', filter='data')
+                bundle = base / 'unpacked/dpane-candidate'
+                for directory in [base / 'unpacked', *(p for p in (base / 'unpacked').rglob('*') if p.is_dir())]:
+                    directory.chmod(0o700)
+                home, config, data, empty = (base / name for name in ('home', 'config', 'data', 'empty'))
+                for directory in (home, config, data, empty):
+                    directory.mkdir(mode=0o700)
+                apps = data / 'applications'
+                apps.mkdir(mode=0o700)
+                (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                                   'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+                target = config / 'mimeapps.list'
+                (empty / 'mimeapps.list').write_bytes(b'[Default Applications]\ninode/directory=other.desktop;\n')
+                (empty / 'mimeapps.list').chmod(0o600)
+                before = {'set': b'[Default Applications]\ninode/directory=other.desktop;\n',
+                          'absent': None,
+                          'no-directory': b'[Default Applications]\ntext/plain=editor.desktop;\n'}[initial_config]
+                if before is not None:
+                    target.write_bytes(before)
+                    target.chmod(0o600)
+                admin = bundle / 'admin/dpane-admin'
+                script = admin.read_text()
+                setup = ("import installation_paths, installation_registry, installation_install, json, os\n"
+                         "from types import SimpleNamespace\n"
+                         f"installation_paths.pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(home)!r})\n"
+                         "real_stat, real_fstat = os.stat, os.fstat\n"
+                         "mapped_uid = real_stat('/').st_uid\n"
+                         "def normalize(info):\n"
+                         "    if mapped_uid not in (0, os.getuid()) and info.st_uid == mapped_uid:\n"
+                         "        values = list(info); values[4] = 0; return os.stat_result(values)\n"
+                         "    return info\n"
+                         "os.stat = lambda *a, **kw: normalize(real_stat(*a, **kw))\n"
+                         "os.fstat = lambda fd: normalize(real_fstat(fd))\n"
+                         "fault = os.environ.get('DPANE_TEST_FAULT')\n"
+                         "real_create = installation_registry.RegistryHandle.create\n"
+                         "def create(handle, name, data):\n"
+                         "    real_create(handle, name, data)\n"
+                         "    selected = {'entry': installation_registry.ENTRY_PLACED, "
+                         "'stage': installation_registry.UPDATE_STAGED, "
+                         "'default-before': installation_registry.MIME_DEFAULT_PREPARE, "
+                         "'default-after': installation_registry.MIME_DEFAULT_METADATA}\n"
+                         "    if selected.get(fault) == name: os._exit(73)\n"
+                         "installation_registry.RegistryHandle.create = create\n"
+                         "real_commit = installation_registry.RegistryHandle.commit_staged\n"
+                         "def commit(handle, pending, committed=None):\n"
+                         "    if fault == 'commit-' + json.loads(pending[0])['operation']: os._exit(73)\n"
+                         "    return real_commit(handle, pending, committed)\n"
+                         "installation_registry.RegistryHandle.commit_staged = commit\n"
+                         "real_remove = installation_install.FormalInstaller._remove_entry_tree\n"
+                         "def remove(*args, **kwargs):\n"
+                         "    if fault == 'uninstall': os._exit(73)\n"
+                         "    return real_remove(*args, **kwargs)\n"
+                         "installation_install.FormalInstaller._remove_entry_tree = remove\n")
+                admin.write_text(script.replace("if __name__ == '__main__':", setup + "\nif __name__ == '__main__':"))
+                env = dict(os.environ, HOME=str(home), PYTHONPATH='', XDG_CONFIG_HOME=str(config),
+                           XDG_DATA_HOME=str(data), XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty),
+                           XDG_CURRENT_DESKTOP='XFCE', GIO_USE_VFS='local',
+                           DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+                def run(args, *, fault=None, expected=0):
+                    result = subprocess.run([str(admin), *args], cwd=base,
+                        env=dict(env, DPANE_TEST_FAULT=fault or ''), capture_output=True, text=True, timeout=40)
+                    self.assertEqual(result.returncode, expected, result.stderr)
+                    return result
+                def effective_default():
+                    result = subprocess.run(['/usr/bin/python3', '-c',
+                        'from gi.repository import Gio; '
+                        'app = Gio.AppInfo.get_default_for_type("inode/directory", False); '
+                        'print(app.get_id() if app else "")'], env=env, cwd=base,
+                        capture_output=True, text=True, timeout=20)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    return result.stdout.strip()
+                self.assertEqual(effective_default(), 'other.desktop')
+                run(['install', '--version', '1.0'], fault=first_fault, expected=73)
+                if first_fault == 'entry':
+                    inspected = json.loads(run(['inspect']).stdout)['management']
+                    self.assertEqual(inspected['records']['operation.entry-placed']['status'], 'parsed')
+                    self.assertFalse(inspected['ownership_verified'])
+                run(['resume-install'])
+                self.assertEqual(effective_default(), 'other.desktop')
+                settings = config / 'dpane'
+                settings.mkdir(mode=0o700)
+                bookmarks = settings / 'bookmarks.json'
+                bookmarks.write_text('{"version":1,"bookmarks":[]}')
+                bookmarks.chmod(0o600)
+                view_settings = settings / 'settings.json'
+                view_settings.write_text('{"startupPaneCount":3}')
+                view_settings.chmod(0o600)
+                run(['set-default-file-manager'], fault='default-before', expected=73)
+                run(['set-default-file-manager'], fault='default-after', expected=73)
+                run(['set-default-file-manager'])
+                self.assertEqual(effective_default(), 'io.github.tuyomori_cyber.Dpane.desktop')
+                record_path = home / '.local/state/dpane-installation-records/operation.committed'
+                old_record = json.loads(record_path.read_text())
+                requirements = bundle / 'runtime/candidate-requirements.json'
+                value = json.loads(requirements.read_text())
+                value['version'] = '1.1'
+                requirements.write_text(json.dumps(value))
+                run(['update', '--version', '1.1'], fault='stage', expected=73)
+                inspected = json.loads(run(['inspect']).stdout)['management']
+                self.assertEqual(inspected['records']['operation.update-staged']['status'], 'parsed')
+                self.assertFalse(inspected['ownership_verified'])
+                run(['cancel-unstarted-update'])
+                run(['update', '--version', '1.1'], fault='commit-update', expected=73)
+                run(['resume-published-update'])
+                self.assertEqual(bookmarks.read_text(), '{"version":1,"bookmarks":[]}')
+                self.assertEqual(view_settings.read_text(), '{"startupPaneCount":3}')
+                updated_record = json.loads(record_path.read_text())
+                self.assertEqual(updated_record['config_directory'], str(settings))
+                self.assertEqual(updated_record['mime_recovery'], old_record['mime_recovery'])
+                forwarder = home / '.local/bin/dpane'
+                forwarder_bytes = forwarder.read_bytes()
+                run(['uninstall'], fault='uninstall', expected=73)
+                inspected = json.loads(run(['inspect']).stdout)['management']
+                self.assertEqual(inspected['records']['operation.uninstall-forwarder']['status'], 'parsed')
+                forwarder.write_bytes(forwarder_bytes)
+                forwarder.chmod(0o700)
+                run(['resume-unstarted-uninstall'], expected=3)
+                self.assertEqual(forwarder.read_bytes(), forwarder_bytes)
+                forwarder.unlink()
+                run(['resume-unstarted-uninstall'])
+                if before is None:
+                    self.assertFalse(target.exists())
+                else:
+                    self.assertEqual(target.read_bytes(), before)
+                self.assertEqual(effective_default(), 'other.desktop')
+                self.assertEqual(bookmarks.read_text(), '{"version":1,"bookmarks":[]}')
+                self.assertFalse((home / '.local/lib/dpane/runtime').exists())
+                run(['reinstall', '--version', '1.1'])
+                self.assertEqual(bookmarks.read_text(), '{"version":1,"bookmarks":[]}')
+                self.assertEqual(view_settings.read_text(), '{"startupPaneCount":3}')
+                run(['uninstall'])
+                if before is None:
+                    self.assertFalse(target.exists())
+                else:
+                    self.assertEqual(target.read_bytes(), before)
+
     def test_entry_candidate_is_self_contained_and_fixes_destination(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)

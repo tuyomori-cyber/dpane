@@ -21,7 +21,11 @@ COMMITTED = 'operation.committed'
 # best-effort pending cleanup failed (P + new C).
 TRANSITION = 'operation.transition'
 CANDIDATE_PENDING = 'operation.candidate-pending'
-OPERATION_RECORDS = frozenset({PENDING, COMMITTED, TRANSITION, CANDIDATE_PENDING})
+ENTRY_PLACED = 'operation.entry-placed'
+UPDATE_STAGED = 'operation.update-staged'
+UNINSTALL_FORWARDER = 'operation.uninstall-forwarder'
+OPERATION_RECORDS = frozenset({PENDING, COMMITTED, TRANSITION, CANDIDATE_PENDING, ENTRY_PLACED,
+                               UPDATE_STAGED, UNINSTALL_FORWARDER})
 # Immutable MIME snapshots are deliberately kept beside, but separate from,
 # the operation journal.  ``names()`` continues to expose only operation
 # records so old installation state transitions do not accidentally adopt

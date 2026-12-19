@@ -48,6 +48,53 @@ def _bind_temporary_account(entry, home):
     paths.write_text(source)
 
 
+def _check_initial_panes(home):
+    """Check three real WebKit panes and navigation in a private AT-SPI session."""
+    import gi
+    gi.require_version('Atspi', '2.0')
+    from gi.repository import Atspi
+
+    def walk(node):
+        yield node
+        for index in range(node.get_child_count()):
+            yield from walk(node.get_child_at_index(index))
+
+    def panes():
+        for node in walk(Atspi.get_desktop(0)):
+            if node.get_name() == 'ファイルペイン':
+                return [node.get_child_at_index(index) for index in range(node.get_child_count())]
+        return []
+
+    def paths(sections):
+        result = []
+        for section in sections:
+            entries = [node for node in walk(section) if node.get_role_name() == 'entry']
+            if len(entries) != 1:
+                return []
+            result.append(Atspi.Text.get_text(entries[0], 0, -1))
+        return result
+
+    expected = [str(home), str(home / 'Downloads'), str(home / 'Documents')]
+    deadline = time.monotonic() + 15
+    while True:
+        sections = panes()
+        if len(sections) == 3 and paths(sections) == expected:
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f'初期3ペインを確認できません: {paths(sections)}')
+        time.sleep(0.1)
+    up = next(node for node in walk(sections[0])
+              if node.get_role_name() == 'push button' and node.get_name() == '↑')
+    if not Atspi.Action.do_action(up, 0):
+        raise RuntimeError('1ペイン目の親移動を実行できません')
+    expected[0] = str(home.parent)
+    deadline = time.monotonic() + 10
+    while paths(panes()) != expected:
+        if time.monotonic() >= deadline:
+            raise RuntimeError('ペインの独立した移動を確認できません')
+        time.sleep(0.1)
+
+
 def main():
     from gi.repository import Gio, GLib
 
@@ -76,6 +123,7 @@ def main():
             target.mkdir()
             bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
             gui_pid = None
+            direct_gui = None
             try:
                 launched = subprocess.run([str(home / '.local/bin/dpane'), str(target)], env=env,
                                          capture_output=True, text=True, timeout=30)
@@ -124,7 +172,7 @@ def main():
                 apps.mkdir(mode=0o700)
                 (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
                     'Exec=/bin/true %U\nMimeType=inode/directory;\n')
-                mime = candidate_config / 'mimeapps.list'
+                mime = candidate_empty / 'mimeapps.list'
                 mime.write_text('[Default Applications]\ninode/directory=other.desktop;\n')
                 mime.chmod(0o600)
                 candidate_env = dict(env, HOME=str(candidate_home), XDG_CONFIG_HOME=str(candidate_config),
@@ -136,6 +184,33 @@ def main():
                         patch.object(installation_paths.pwd, 'getpwuid',
                                      return_value=SimpleNamespace(pw_dir=str(candidate_home))):
                     candidate_installer.install_with_candidate('1.1')
+                    import candidate_default_probe
+                    if candidate_default_probe._query_effective() != 'other.desktop':
+                        raise RuntimeError('初回配置で既定ファイラーが変化しました')
+                (candidate_home / 'Downloads').mkdir(mode=0o700)
+                (candidate_home / 'Documents').mkdir(mode=0o700)
+                settings = candidate_config / 'dpane'
+                settings.mkdir(mode=0o700)
+                view_settings = settings / 'settings.json'
+                bookmarks = settings / 'bookmarks.json'
+                view_settings.write_text('{"startupPaneCount":3}')
+                bookmarks.write_text('{"version":1,"bookmarks":[]}')
+                view_settings.chmod(0o600)
+                bookmarks.chmod(0o600)
+                direct_gui = subprocess.Popen([str(candidate_home / '.local/bin/dpane')],
+                    env=candidate_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                _check_initial_panes(candidate_home)
+                direct_gui.kill()
+                direct_gui.wait(timeout=10)
+                direct_gui = None
+                deadline = time.monotonic() + 10
+                while bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus',
+                                    'org.freedesktop.DBus', 'NameHasOwner',
+                                    GLib.Variant('(s)', ('local.dirgroup.webui',)),
+                                    GLib.VariantType.new('(b)'), Gio.DBusCallFlags.NONE, 1000, None).unpack()[0]:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError('初回GUI終了後にバス名が解放されません')
+                    time.sleep(0.05)
                 candidate_launch = subprocess.run([str(candidate_home / '.local/bin/dpane'), str(target)],
                     env=candidate_env, capture_output=True, text=True, timeout=30)
                 if candidate_launch.returncode:
@@ -173,19 +248,40 @@ def main():
                             if time.monotonic() >= deadline:
                                 raise RuntimeError('候補付きGUI終了後の更新を完了できません')
                             time.sleep(0.05)
-                    candidate_installer.prune('1.1')
+                    direct_gui = subprocess.Popen([str(candidate_home / '.local/bin/dpane')],
+                        env=candidate_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    _check_initial_panes(candidate_home)
+                    if (view_settings.read_text() != '{"startupPaneCount":3}'
+                            or bookmarks.read_text() != '{"version":1,"bookmarks":[]}'):
+                        raise RuntimeError('更新後のGUIで設定が維持されません')
+                    direct_gui.kill()
+                    direct_gui.wait(timeout=10)
+                    direct_gui = None
+                    deadline = time.monotonic() + 10
+                    while True:
+                        try:
+                            candidate_installer.prune('1.1')
+                            break
+                        except installation_install.InstallationError:
+                            if time.monotonic() >= deadline:
+                                raise RuntimeError('更新後GUI終了後の旧版削除を完了できません')
+                            time.sleep(0.05)
                     import candidate_default_probe
                     if candidate_default_probe._query_effective() != 'other.desktop':
                         raise RuntimeError('更新中に既定ファイラーが変化しました')
                     if candidate_installer.uninstall() != 'candidate-restored':
                         raise RuntimeError('候補の取消し結果が不正です')
+                    if (candidate_config / 'mimeapps.list').exists():
+                        raise RuntimeError('元は不在だったユーザーMIME設定が残っています')
                     if (candidate_home / '.local/lib/dpane/runtime').exists() or (apps / 'dpane.desktop').exists():
                         raise RuntimeError('候補または本体が残っています')
                     candidate_installer.reinstall('1.2')
-                candidate_launch = subprocess.run([str(candidate_home / '.local/bin/dpane'), str(target)],
-                    env=candidate_env, capture_output=True, text=True, timeout=30)
-                if candidate_launch.returncode:
-                    raise RuntimeError(f'再インストール後の正式入口起動失敗: {candidate_launch.stderr}')
+                if (view_settings.read_text() != '{"startupPaneCount":3}'
+                        or bookmarks.read_text() != '{"version":1,"bookmarks":[]}'):
+                    raise RuntimeError('更新・再インストールで設定が変更されました')
+                direct_gui = subprocess.Popen([str(candidate_home / '.local/bin/dpane')],
+                    env=candidate_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                _check_initial_panes(candidate_home)
                 gui_pid = bus.call_sync(
                     'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
                     'GetConnectionUnixProcessID', GLib.Variant('(s)', ('local.dirgroup.webui',)),
@@ -200,12 +296,17 @@ def main():
                     else:
                         raise RuntimeError('再インストール後のGUI稼働中に削除できました')
                 print('PASS: candidate install, GUI lock, update, uninstall and reinstall in a private session')
+                print('PASS: three independent initial panes in a private session')
             finally:
                 if gui_pid is not None:
                     try:
                         os.kill(gui_pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
+                if direct_gui is not None:
+                    if direct_gui.poll() is None:
+                        direct_gui.kill()
+                    direct_gui.wait(timeout=10)
 
 
 if __name__ == '__main__':

@@ -6,15 +6,73 @@ revalidated under a complete registration/recovery protocol.
 import json
 import os
 import re
+import stat
 import subprocess
 
 import installation_paths
 import mime_recovery
-from mime_restore_plan import MimePlanError, candidate_default_preflight
+from mime_restore_plan import MimePlanError, _locate_all, candidate_default_preflight
 
 
 class CandidateProbeError(ValueError):
     pass
+
+
+def candidate_preflight(config, effective_id, candidate_id):
+    """Accept a verified user default or an explicit lower XDG config default.
+
+    Lower sources are read only. Unknown desktop-specific or unsafe sources
+    fail closed; the actual GIO default is still checked at each boundary.
+    """
+    if candidate_default_preflight(config, effective_id, candidate_id, higher_priority_absent=True):
+        return True
+    _, _, user_targets = _locate_all(config)
+    if 'Default Applications' in user_targets or 'Removed Associations' in user_targets:
+        return False
+    environment = mime_recovery._environment()
+    desktops = (environment['XDG_CURRENT_DESKTOP'] or '').split(':')
+    if desktops != ['XFCE']:
+        return False
+    directories = environment['XDG_CONFIG_DIRS'] or '/etc/xdg'
+    for path in directories.split(':'):
+        if not os.path.isabs(path) or '\0' in path or any(part == '..' for part in path.split('/')):
+            return False
+        try:
+            directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            continue
+        try:
+            parent = os.fstat(directory)
+            if (parent.st_uid not in (0, os.getuid()) or stat.S_IMODE(parent.st_mode) & 0o022):
+                return False
+            _desktop_sources_absent(directory, desktops)
+            try:
+                fd = os.open('mimeapps.list', os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
+                             dir_fd=directory)
+            except FileNotFoundError:
+                continue
+            try:
+                before = os.fstat(fd)
+                if (not stat.S_ISREG(before.st_mode) or before.st_uid not in (0, os.getuid())
+                        or before.st_nlink != 1 or stat.S_IMODE(before.st_mode) & 0o022
+                        or before.st_size > mime_recovery.MAX_BYTES):
+                    return False
+                data = os.read(fd, mime_recovery.MAX_BYTES + 1)
+                after = os.fstat(fd)
+                named = os.stat('mimeapps.list', dir_fd=directory, follow_symlinks=False)
+                stamp = lambda info: (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+                                      info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                if (len(data) > mime_recovery.MAX_BYTES or len(data) != before.st_size
+                        or stamp(before) != stamp(after) or stamp(after) != stamp(named)):
+                    return False
+            finally:
+                os.close(fd)
+            _, _, targets = _locate_all(data)
+            if 'Default Applications' in targets:
+                return candidate_default_preflight(data, effective_id, candidate_id, higher_priority_absent=True)
+        finally:
+            os.close(directory)
+    return False
 
 
 def _desktop_sources_absent(directory, desktops):
@@ -109,7 +167,7 @@ def observe(candidate_id):
                 or (config is not None and mime_recovery._file_identity(directory) != identity)
                 or _query_effective() != effective):
             raise CandidateProbeError('既定値または設定が検査中に変わりました')
-        if not candidate_default_preflight(config, effective, candidate_id, higher_priority_absent=True):
+        if not candidate_preflight(config, effective, candidate_id):
             raise CandidateProbeError('既定維持の必要条件を確認できません')
         return {'environment': environment, 'target_directory': target,
                 'parent_identity': [parent.st_dev, parent.st_ino], 'file_identity': identity,

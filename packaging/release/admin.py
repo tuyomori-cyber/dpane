@@ -44,6 +44,26 @@ def _management(handle):
             result['committed_state'] = 'unfinished-or-recovery-evidence'
         for name in sorted(names):
             try:
+                if name in (registry.ENTRY_PLACED, registry.UPDATE_STAGED, registry.UNINSTALL_FORWARDER):
+                    raw = handle.read(name)[0]
+                    marker = json.loads(raw.decode('utf-8'))
+                    identity_key = {registry.ENTRY_PLACED: 'entry_identity',
+                                    registry.UPDATE_STAGED: 'stage_identity',
+                                    registry.UNINSTALL_FORWARDER: 'forwarder_stamp'}[name]
+                    if (not isinstance(marker, dict) or set(marker) !=
+                            {'schema', 'pending_sha256', 'parent_identity', identity_key}
+                            or type(marker['schema']) is not int or marker['schema'] != 1
+                            or raw != (json.dumps(marker, sort_keys=True, separators=(',', ':')) + '\n').encode()):
+                        raise ValueError('配置途中の記録が不正です')
+                    _sha256(marker['pending_sha256'], '配置途中の操作記録')
+                    for key in ('parent_identity', identity_key):
+                        value = marker[key]
+                        expected_length = 8 if key == 'forwarder_stamp' else 2
+                        if (not isinstance(value, list) or len(value) != expected_length
+                                or any(type(part) is not int or part < 0 for part in value)):
+                            raise ValueError('配置途中の実体識別が不正です')
+                    result['records'][name] = {'status': 'parsed', 'value': marker}
+                    continue
                 if name == registry.CANDIDATE_PENDING:
                     raw = handle.read(name)[0]
                     marker = json.loads(raw.decode('utf-8'))
@@ -117,9 +137,10 @@ def main():
         'restore-default-file-manager はその変更を取り消して候補を残します。'
         'restore-candidate-registration は候補を削除して登録前の設定を復元します。'
         'reinstall は削除済み記録と設定先を引き継いで再配置します。'
-        'resume-install は未着手または完全配置の中断を再開します。'
+        'resume-install は未着手、記録済み入口のみ、または完全配置の中断を再開します。'
+        'cancel-unstarted-update は未着手または記録済みの完全な未公開ステージを取り消します。'
         'uninstall は候補を取り消して配置物を削除します。'
-        'resume-unstarted-uninstall は全対象が完全に残る場合だけ削除を再開します。'))
+        'resume-unstarted-uninstall は転送ファイルが削除済みでも、他の対象が完全な場合は削除を再開します。'))
     parser.add_argument('command', choices=('inspect', 'recover-first-commit', 'install', 'reinstall', 'resume-install', 'resume-candidate-install', 'update',
                                              'prune', 'uninstall', 'resume-unstarted-uninstall', 'cancel-unstarted-update',
                                              'resume-published-update', 'resume-unstarted-prune',
