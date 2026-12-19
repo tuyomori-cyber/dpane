@@ -2212,6 +2212,12 @@ def set_default_file_manager():
                     or registry.MIME_REBIND in handle.mime_names()):
                 _rearm_candidate(handle)
         expected = registry.MIME_RECORDS | {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
+        prepared = expected | {registry.MIME_DEFAULT_APPLIED, registry.MIME_DEFAULT_PREPARE}
+        if handle.names() == {registry.COMMITTED} and handle.mime_names() == prepared:
+            # Reuse the saved plan and the original snapshot; the apply path
+            # checks the target, identity, candidate and every record again.
+            _apply_nested_default(handle)
+            return
         if handle.names() != {registry.COMMITTED} or handle.mime_names() != expected:
             raise MimeRecoveryError('既定変更を開始できる候補登録ではありません')
         _raw, _record_value = _record(handle)

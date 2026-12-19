@@ -595,10 +595,23 @@ class MimeRecoveryTests(unittest.TestCase):
                 mime_recovery.validate_for_launch(handle)
                 self.assertEqual(handle.mime_names(), installation_registry.MIME_RECORDS |
                                  {installation_registry.DESKTOP_PREPARE, installation_registry.DESKTOP_METADATA})
-                nested = plan_default_change(planned, mime_recovery.DESKTOP_ID)
-                mime_recovery._begin_nested_default(handle, nested)
-                self.assertEqual(handle.read(installation_registry.MIME_DEFAULT_APPLIED)[0], nested)
-                mime_recovery._apply_nested_default(handle)
+            nested = plan_default_change(planned, mime_recovery.DESKTOP_ID)
+            child = os.fork()
+            if child == 0:
+                with installation_registry.acquire(mime_recovery=True) as child_handle:
+                    mime_recovery._begin_nested_default(child_handle, nested)
+                os._exit(73)
+            _, status = os.waitpid(child, 0)
+            self.assertEqual(os.waitstatus_to_exitcode(status), 73)
+            with patch.object(candidate_desktop.candidate_default_probe, '_query_effective',
+                              return_value='external.desktop'):
+                with self.assertRaises(ValueError):
+                    mime_recovery.set_default_file_manager()
+            self.assertEqual(target.read_bytes(), planned)
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                self.assertEqual(handle.read(installation_registry.MIME_BEFORE)[0], before)
+            mime_recovery.set_default_file_manager()
+            with installation_registry.acquire(mime_recovery=True) as handle:
                 mime_recovery.validate_for_launch(handle)
                 self.assertEqual(candidate_desktop.candidate_default_probe._query_effective(),
                                  mime_recovery.DESKTOP_ID)
