@@ -737,6 +737,177 @@ class MimeRecoveryTests(unittest.TestCase):
             os.close(first)
             os.close(directory)
 
+    def _rebound_collision_interrupted_after_unlink(self, *, process_exit, after_recreate=False):
+        from mime_restore_plan import plan_candidate_association, plan_default_change
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        target.write_bytes(before)
+        target.chmod(0o600)
+        associated = plan_candidate_association(before, 'dpane.desktop')
+        planned = plan_default_change(associated, 'dpane.desktop')
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin(planned=associated)
+            mime_recovery.apply_planned()
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                mime_recovery._begin_nested_default(handle, planned)
+                mime_recovery._apply_nested_default(handle)
+                names = handle.names()
+                mime_names = handle.mime_names()
+                records = {name: handle.read(name) for name in names | mime_names}
+                original_helper = mime_recovery._avoid_reused_rebound_inode
+                original_fsync = os.fsync
+                original_open = os.open
+                def force_collision(config, temporary, fd, old_identity, verify):
+                    first = os.fstat(fd)
+                    if after_recreate:
+                        def stop_after_recreate(name, *args, **kwargs):
+                            result = original_open(name, *args, **kwargs)
+                            if name == temporary:
+                                os._exit(81)
+                            return result
+                        with patch.object(mime_recovery.os, 'open', side_effect=stop_after_recreate):
+                            return original_helper(config, temporary, fd,
+                                                   [first.st_dev, first.st_ino, old_identity[2]], verify)
+                    def stop_after_unlink(sync_fd):
+                        if sync_fd == config and not (self.config / temporary).exists():
+                            if process_exit:
+                                os._exit(79)
+                            raise OSError('injected fsync failure')
+                        return original_fsync(sync_fd)
+                    with patch.object(mime_recovery.os, 'fsync', side_effect=stop_after_unlink):
+                        return original_helper(config, temporary, fd,
+                                               [first.st_dev, first.st_ino, old_identity[2]], verify)
+                if process_exit:
+                    child = os.fork()
+                    if child == 0:
+                        with patch.object(mime_recovery, '_avoid_reused_rebound_inode', side_effect=force_collision):
+                            mime_recovery._stage_nested_rebound(handle)
+                        os._exit(80)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 81 if after_recreate else 79)
+                else:
+                    with patch.object(mime_recovery, '_avoid_reused_rebound_inode', side_effect=force_collision):
+                        with self.assertRaises(OSError):
+                            mime_recovery._stage_nested_rebound(handle)
+                self.assertEqual(handle.names(), names)
+                self.assertEqual(handle.mime_names(), mime_names)
+                for name, expected in records.items():
+                    self.assertEqual(handle.read(name), expected)
+                self.assertEqual(target.read_bytes(), planned)
+                temporary = self.config / '.dpane-mime-rebound'
+                if after_recreate:
+                    self.assertTrue(temporary.exists())
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._stage_nested_rebound(handle)
+                    self.assertEqual(target.read_bytes(), planned)
+                    for name, expected in records.items():
+                        self.assertEqual(handle.read(name), expected)
+                else:
+                    self.assertFalse(temporary.exists())
+                    mime_recovery._stage_nested_rebound(handle)
+                    mime_recovery._restore_nested_default(handle)
+                    self.assertEqual(target.read_bytes(), associated)
+
+    def test_rebound_collision_fsync_failure_can_retry(self):
+        self._rebound_collision_interrupted_after_unlink(process_exit=False)
+
+    def test_rebound_collision_process_exit_can_retry(self):
+        self._rebound_collision_interrupted_after_unlink(process_exit=True)
+
+    def test_rebound_collision_exit_after_recreate_preserves_evidence(self):
+        self._rebound_collision_interrupted_after_unlink(process_exit=True, after_recreate=True)
+
+    def test_previous_rebound_identity_rejection_preserves_state_and_blocks_retry(self):
+        from mime_restore_plan import plan_candidate_association, plan_default_change
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        target.write_bytes(before)
+        target.chmod(0o600)
+        associated = plan_candidate_association(before, 'dpane.desktop')
+        planned = plan_default_change(associated, 'dpane.desktop')
+        original = mime_recovery._rebind_applied_identity
+        def force_old_inode(prepared, applied, metadata, identity):
+            return original(prepared, applied, metadata, metadata['applied_identity'])
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin(planned=associated)
+            mime_recovery.apply_planned()
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                mime_recovery._begin_nested_default(handle, plan_default_change(associated, 'dpane.desktop'))
+                mime_recovery._apply_nested_default(handle)
+                names = handle.names()
+                mime_names = handle.mime_names()
+                records = {name: handle.read(name) for name in names | mime_names}
+                with patch.object(mime_recovery, '_rebind_applied_identity', side_effect=force_old_inode):
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._stage_nested_rebound(handle)
+                self.assertEqual(target.read_bytes(), planned)
+                self.assertEqual((self.config / '.dpane-mime-rebound').read_bytes(), associated)
+                self.assertEqual(handle.names(), names)
+                self.assertEqual(handle.mime_names(), mime_names)
+                for name, expected in records.items():
+                    self.assertEqual(handle.read(name), expected)
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery._stage_nested_rebound(handle)
+
+    def test_candidate_restore_retries_after_collision_sync_failure(self):
+        from mime_restore_plan import plan_candidate_association
+        data = Path(self.tmp.name) / 'data'
+        data.mkdir(mode=0o700)
+        apps = data / 'applications'
+        apps.mkdir(mode=0o700)
+        (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                           'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+        empty = Path(self.tmp.name) / 'empty'
+        empty.mkdir(mode=0o700)
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=other.desktop;\n'
+        target.write_bytes(before)
+        target.chmod(0o600)
+        env = {'XDG_CONFIG_HOME': str(self.config), 'XDG_DATA_HOME': str(data),
+               'XDG_CONFIG_DIRS': str(empty), 'XDG_DATA_DIRS': str(empty),
+               'XDG_CURRENT_DESKTOP': 'XFCE', 'HOME': str(self.home), 'GIO_USE_VFS': 'local',
+               'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/nonexistent/dpane-test-bus'}
+        with patch.dict(os.environ, env, clear=False):
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                candidate_desktop._prepare(handle)
+                candidate_desktop._create(handle)
+            association = plan_candidate_association(before, mime_recovery.DESKTOP_ID)
+            mime_recovery.begin(planned=association, candidate=True)
+            mime_recovery.apply_planned()
+            mime_recovery.set_default_file_manager()
+            changed = target.read_bytes()
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                names = handle.names()
+                mime_names = handle.mime_names()
+                records = {name: handle.read(name) for name in names | mime_names}
+            original_helper = mime_recovery._avoid_reused_rebound_inode
+            original_fsync = os.fsync
+            def force_collision(config, temporary, fd, old_identity, verify):
+                first = os.fstat(fd)
+                def fail_after_unlink(sync_fd):
+                    if sync_fd == config and not (self.config / temporary).exists():
+                        raise OSError('injected fsync failure')
+                    return original_fsync(sync_fd)
+                with patch.object(mime_recovery.os, 'fsync', side_effect=fail_after_unlink):
+                    return original_helper(config, temporary, fd,
+                                           [first.st_dev, first.st_ino, old_identity[2]], verify)
+            with patch.object(mime_recovery, '_avoid_reused_rebound_inode', side_effect=force_collision):
+                with self.assertRaises(OSError):
+                    mime_recovery.restore()
+            self.assertEqual(target.read_bytes(), changed)
+            self.assertTrue((apps / mime_recovery.DESKTOP_ID).exists())
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                self.assertEqual(handle.names(), names)
+                self.assertEqual(handle.mime_names(), mime_names)
+                for name, expected in records.items():
+                    self.assertEqual(handle.read(name), expected)
+            mime_recovery.restore()
+            self.assertEqual(target.read_bytes(), association)
+            self.assertTrue((apps / mime_recovery.DESKTOP_ID).exists())
+            mime_recovery.restore_candidate_registration()
+            self.assertEqual(target.read_bytes(), before)
+            self.assertFalse((apps / mime_recovery.DESKTOP_ID).exists())
+
     def test_candidate_removal_failure_retains_pending_and_records(self):
         from mime_restore_plan import plan_candidate_association, plan_default_change
         data = Path(self.tmp.name) / 'data'
