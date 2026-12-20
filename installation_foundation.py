@@ -302,7 +302,12 @@ def inspect():
     """Read a snapshot without creating, deleting, locking or repairing files."""
     parent = anchor = None
     try:
-        parent = _parent()
+        try:
+            parent = _parent()
+        except FileNotFoundError as error:
+            if error.filename in ('.local', 'state'):
+                return {'status': 'parent-absent', 'missing': error.filename}
+            raise
         try:
             anchor = _open_anchor(parent)
         except FileNotFoundError:

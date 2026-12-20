@@ -592,7 +592,12 @@ def inspect():
     """
     parent = area = anchor = lock_fd = None
     try:
-        parent = foundation._parent()
+        try:
+            parent = foundation._parent()
+        except FileNotFoundError as error:
+            if error.filename in ('.local', 'state'):
+                return {'status': 'parent-absent', 'missing': error.filename}
+            raise
         try:
             area = os.open(REGISTRY, foundation.FLAGS, dir_fd=parent)
         except FileNotFoundError:

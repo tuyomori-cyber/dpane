@@ -376,6 +376,47 @@ class FormalInstallationTests(unittest.TestCase):
             self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
             self.assertEqual(target.stat().st_mode & 0o777, 0o664)
 
+    def test_isolated_temporary_explicit_default_and_candidate_lifecycle(self):
+        """Rehearse MIME states; the test writes are not an operational procedure."""
+        import candidate_default_probe
+        root = Path(self.tmp.name)
+        data, config, empty = root / 'data', root / 'config', root / 'empty'
+        for path in (data, config, empty):
+            path.mkdir(mode=0o700)
+        apps = data / 'applications'
+        apps.mkdir(mode=0o700)
+        (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                           'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+        subprocess.run(['update-desktop-database', str(apps)], check=True)
+        target = config / 'mimeapps.list'
+        original = b'[Default Applications]\ntext/plain=editor.desktop;\n'
+        target.write_bytes(original)
+        target.chmod(0o600)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+        with patch.dict(os.environ, env, clear=True), patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'):
+            self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+            self.assertFalse(candidate_default_probe.candidate_preflight(original, 'other.desktop', 'dpane.desktop'))
+            temporary = original.replace(b'[Default Applications]\n',
+                                         b'[Default Applications]\ninode/directory=other.desktop;\n', 1)
+            target.write_bytes(temporary)
+            self.assertTrue(candidate_default_probe.candidate_preflight(temporary, 'other.desktop', 'dpane.desktop'))
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            installer.install_with_candidate('1.0')
+            self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+            mime_recovery.set_default_file_manager()
+            self.assertEqual(candidate_default_probe._query_effective(), 'dpane.desktop')
+            mime_recovery.restore()
+            self.assertEqual(installer.uninstall(), 'candidate-restored')
+            self.assertEqual(target.read_bytes(), temporary)
+            self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+            target.write_bytes(original)
+            self.assertEqual(target.read_bytes(), original)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+
     def test_uninstall_resume_requires_intact_recorded_targets(self):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')

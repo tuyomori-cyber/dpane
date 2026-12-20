@@ -302,5 +302,27 @@ f.initialize()
         os.close(lock)
 
 
+class MissingParentInspectionTests(unittest.TestCase):
+    def test_missing_parents_are_read_only_and_distinguished_from_unsafe_parent(self):
+        import installation_registry as registry
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            with patch.object(installation_paths.pwd, 'getpwuid',
+                              return_value=SimpleNamespace(pw_dir=str(home))):
+                for inspect in (foundation.inspect, registry.inspect):
+                    self.assertEqual(inspect(), {'status': 'parent-absent', 'missing': '.local'})
+                self.assertEqual(list(home.iterdir()), [])
+                local = home / '.local'
+                local.mkdir(mode=0o700)
+                for inspect in (foundation.inspect, registry.inspect):
+                    self.assertEqual(inspect(), {'status': 'parent-absent', 'missing': 'state'})
+                self.assertEqual(list(local.iterdir()), [])
+                local.chmod(0o777)
+                with self.assertRaises(foundation.FoundationError):
+                    foundation.inspect()
+                with self.assertRaises(registry.RegistryError):
+                    registry.inspect()
+
+
 if __name__ == '__main__':
     unittest.main()
