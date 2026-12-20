@@ -1,4 +1,5 @@
 """Isolated formal MIME recovery lifecycle; never invokes GIO or user XDG."""
+import errno
 import hashlib
 import json
 import importlib.util
@@ -1449,6 +1450,31 @@ class MimeRecoveryTests(unittest.TestCase):
                 self.assertEqual(handle.names(), {installation_registry.COMMITTED})
                 self.assertIn(installation_registry.MIME_NEXT_METADATA, handle.mime_names())
             self.assertEqual(target.read_bytes(), changed)
+
+    def test_nested_restore_read_failure_preserves_records_and_can_resume(self):
+        from mime_restore_plan import plan_candidate_association, plan_default_change
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        target.write_bytes(before)
+        target.chmod(0o600)
+        associated = plan_candidate_association(before, 'dpane.desktop')
+        planned = plan_default_change(associated, 'dpane.desktop')
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin(planned=associated)
+            mime_recovery.apply_planned()
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                mime_recovery._begin_nested_default(handle, planned)
+                mime_recovery._apply_nested_default(handle)
+                mime_recovery._stage_nested_rebound(handle)
+                records = {name: handle.read(name) for name in handle.names() | handle.mime_names()}
+                with patch.object(mime_recovery, '_read', side_effect=OSError(errno.EIO, 'injected read failure')):
+                    with self.assertRaisesRegex(OSError, 'injected read failure'):
+                        mime_recovery._restore_nested_default(handle)
+                self.assertEqual({name: handle.read(name) for name in handle.names() | handle.mime_names()}, records)
+                self.assertEqual(target.read_bytes(), planned)
+                self.assertEqual((self.config / '.dpane-mime-rebound').read_bytes(), associated)
+                mime_recovery._restore_nested_default(handle)
+                self.assertEqual(target.read_bytes(), associated)
 
     def test_nested_settings_restore_preserves_original_absence(self):
         from mime_restore_plan import plan_candidate_association, plan_default_change

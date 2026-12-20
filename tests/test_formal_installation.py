@@ -515,6 +515,11 @@ class FormalInstallationTests(unittest.TestCase):
     def test_uninstall_sync_failure_preserves_pending_and_survivors(self):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
+        settings = self.home / '.config/dpane'
+        settings.mkdir(parents=True, exist_ok=True)
+        (settings / 'keep').write_text('user data')
+        neighbor = self.home / '.local/bin/other-app'
+        neighbor.write_text('other app')
         original = installer._remove_uninstall_targets
         real_fsync = os.fsync
         bin_info = (self.home / '.local/bin').stat()
@@ -534,7 +539,22 @@ class FormalInstallationTests(unittest.TestCase):
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual(handle.names(), {'operation.committed', 'operation.pending',
                                               installation_registry.UNINSTALL_FORWARDER})
+            records = {name: handle.read(name) for name in handle.names()}
+        # A still-unavailable sync must not advance the recovery or lose its evidence.
+        with patch.object(installation_install.os, 'fsync', side_effect=sync):
+            with self.assertRaisesRegex(installation_install.InstallationError, 'injected sync failure'):
+                installer.resume_unstarted_uninstall()
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual({name: handle.read(name) for name in handle.names()}, records)
+        self.assertEqual((settings / 'keep').read_text(), 'user data')
+        self.assertEqual(neighbor.read_text(), 'other app')
         installer.resume_unstarted_uninstall()
+        self.assertFalse((self.home / '.local/lib/dpane/entry').exists())
+        self.assertEqual((settings / 'keep').read_text(), 'user data')
+        self.assertEqual(neighbor.read_text(), 'other app')
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {installation_registry.COMMITTED})
+            self.assertEqual(json.loads(handle.read(installation_registry.COMMITTED)[0])['operation'], 'uninstall')
 
     def test_uninstall_commit_failure_preserves_pending_and_rejects_resume(self):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
@@ -803,6 +823,34 @@ class FormalInstallationTests(unittest.TestCase):
         with installation_registry.acquire(mime_recovery=True) as handle:
             self.assertEqual(handle.read(installation_registry.MIME_BEFORE)[0], b'partial')
             self.assertEqual(handle.read(installation_registry.MIME_NEXT_METADATA)[0], b'unverified')
+
+    def test_independent_inspection_identifies_missing_or_unsafe_parent(self):
+        admin_path = Path(__file__).parents[1] / 'packaging/release/admin.py'
+        spec = importlib.util.spec_from_file_location('independent_inspection_parent_test', admin_path)
+        admin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(admin)
+        local = self.home / '.local'
+        result = admin.inspect()
+        self.assertFalse(result['authorizes_recovery'])
+        for name in ('foundation', 'registry'):
+            self.assertEqual(result[name]['status'], 'parent-absent')
+            self.assertEqual(result[name]['missing_path'], str(local))
+            self.assertIn('初期状態', result[name]['guidance'])
+            self.assertTrue(result[name]['target'].startswith(str(local / 'state') + '/'))
+        self.assertFalse(local.exists())
+        local.mkdir(mode=0o700)
+        result = admin.inspect()
+        for name in ('foundation', 'registry'):
+            self.assertEqual(result[name]['missing_path'], str(local / 'state'))
+        self.assertEqual(list(local.iterdir()), [])
+        local.chmod(0o777)
+        result = admin.inspect()
+        for name in ('foundation', 'registry'):
+            self.assertEqual(result[name]['status'], 'unavailable')
+            self.assertIn('権限', result[name]['error'])
+            self.assertIn(str(local), result[name]['error'])
+            self.assertNotIn('guidance', result[name])
+        self.assertEqual(list(local.iterdir()), [])
 
     def test_initial_install_records_and_validates_fixed_targets(self):
         installation_install.FormalInstaller(self.payload, self.entry).install('1.0')
@@ -1619,14 +1667,28 @@ class FormalInstallationTests(unittest.TestCase):
     def test_published_update_can_be_explicitly_committed_after_interruption(self):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
+        settings = self.home / '.config/dpane'
+        settings.mkdir(parents=True, exist_ok=True)
+        (settings / 'keep').write_text('user data')
         (self.payload / 'dpane').write_text('#!/usr/bin/python3\n# v2\n')
         with patch.object(installation_registry.RegistryHandle, 'commit_staged', side_effect=OSError('stop')):
             with self.assertRaises(installation_install.InstallationError):
                 self._update_candidate(installer, '1.1')
         self.assertEqual(os.readlink(self.home / '.local/lib/dpane/runtime/current'), 'versions/1.1')
+        with installation_registry.acquire(shared=True) as handle:
+            records = {name: handle.read(name) for name in handle.names()}
+        with patch.object(installation_launch, 'validate_install_candidate',
+                          side_effect=OSError(errno.EIO, 'injected read failure')):
+            with self.assertRaisesRegex(installation_install.InstallationError, 'injected read failure'):
+                installer.resume_published_update()
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual({name: handle.read(name) for name in handle.names()}, records)
+        self.assertEqual((settings / 'keep').read_text(), 'user data')
         installer.resume_published_update()
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual(handle.names(), {'operation.committed'})
+            self.assertEqual(json.loads(handle.read('operation.committed')[0])['contract']['version'], '1.1')
+        self.assertEqual((settings / 'keep').read_text(), 'user data')
 
     def test_published_update_process_exit_resumes_with_independent_admin(self):
         config_env = patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.home / '.config')})

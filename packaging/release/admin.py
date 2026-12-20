@@ -151,11 +151,27 @@ def _inspect_targets(layout, record):
 
 
 def _snapshots(result):
+    try:
+        management = paths.management_directory()
+        targets = {'foundation': management,
+                   'registry': management.parent / registry.REGISTRY}
+    except paths.InstallationPathError:
+        # The original inspection errors remain the authoritative indication
+        # that the account's management location could not be determined.
+        targets = {}
     for name, operation in (('foundation', foundation.inspect), ('registry', registry.inspect)):
         try:
             result[name] = operation()
         except (registry.RegistryError, foundation.FoundationError, OSError) as error:
             result[name] = {'status': 'unavailable', 'error': str(error)}
+        if name in targets:
+            result[name]['target'] = str(targets[name])
+        if result[name]['status'] == 'parent-absent' and name in targets:
+            parent = targets[name].parent
+            missing = result[name]['missing']
+            result[name]['missing_path'] = str(parent.parent if missing == '.local' else parent)
+            result[name]['guidance'] = ('親の不在は初期状態として許容されます。'
+                                        '実際の導入可否は安全検査と操作時に確認します。')
     return result
 
 

@@ -47,13 +47,21 @@ def _parent():
     path = installation_paths.management_directory()
     fd = None
     try:
-        fd = os.open(path.parents[2], FLAGS)
-        _directory(fd)
+        current = path.parents[2]
+        fd = os.open(current, FLAGS)
+        try:
+            _directory(fd)
+        except FoundationError as error:
+            raise FoundationError(f'{current}: {error}') from error
         for name in ('.local', 'state'):
             child = os.open(name, FLAGS, dir_fd=fd)
             os.close(fd)
             fd = child
-            _directory(fd, shared=True)
+            current = current / name
+            try:
+                _directory(fd, shared=True)
+            except FoundationError as error:
+                raise FoundationError(f'{current}: {error}') from error
         result, fd = fd, None
         return result
     finally:
