@@ -113,6 +113,7 @@ class ReleasePayloadTests(unittest.TestCase):
             self.assertEqual((base / 'unpacked/dpane-candidate').stat().st_mode & 0o777, 0o775)
             self.assertTrue((home / '.local/lib/dpane/entry/dpane-entry').is_file())
             self.assertTrue((home / '.local/bin/dpane').is_file())
+            (home / '.local/bin').chmod(0o775)
             inspected = subprocess.run([str(admin), 'inspect'], cwd=base,
                                        env=env,
                                        capture_output=True, text=True, timeout=20)
@@ -121,6 +122,28 @@ class ReleasePayloadTests(unittest.TestCase):
             self.assertFalse(management['ownership_verified'])
             self.assertEqual(management['targets']['entry']['status'], 'matches-record')
             self.assertEqual(management['targets']['runtime']['status'], 'matches-record')
+            self.assertEqual(management['targets']['forwarder']['status'], 'matches-record')
+            forwarder = home / '.local/bin/dpane'
+            original_forwarder = forwarder.read_bytes()
+            forwarder.write_bytes(b'changed')
+            altered = subprocess.run([str(admin), 'inspect'], cwd=base, env=env,
+                                     capture_output=True, text=True, timeout=20)
+            self.assertEqual(json.loads(altered.stdout)['management']['targets']['forwarder']['status'],
+                             'unknown-or-mismatch')
+            self.assertEqual(forwarder.read_bytes(), b'changed')
+            forwarder.write_bytes(original_forwarder)
+            forwarder.chmod(0o644)
+            altered_mode = subprocess.run([str(admin), 'inspect'], cwd=base, env=env,
+                                          capture_output=True, text=True, timeout=20)
+            self.assertEqual(json.loads(altered_mode.stdout)['management']['targets']['forwarder']['status'],
+                             'unknown-or-mismatch')
+            forwarder.chmod(0o700)
+            (home / '.local/bin').chmod(0o777)
+            unsafe_parent = subprocess.run([str(admin), 'inspect'], cwd=base, env=env,
+                                           capture_output=True, text=True, timeout=20)
+            self.assertEqual(json.loads(unsafe_parent.stdout)['management']['targets']['forwarder']['status'],
+                             'unknown-or-mismatch')
+            (home / '.local/bin').chmod(0o775)
             record = management['records']['operation.committed']['value']
             self.assertEqual(record['contract']['version'], '1.0')
             self.assertEqual(record['operation'], 'install')

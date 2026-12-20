@@ -126,7 +126,7 @@ def _inspect_targets(layout, record):
     from installation_install import FormalInstaller, InstallationError
     installer = FormalInstaller(layout.parent, layout.parent)
     def check_forwarder():
-        fd = paths.open_existing_directory(layout.forwarder_dir)
+        fd = paths.open_release_directory(layout.forwarder_dir)
         try:
             installer._validate_forwarder(fd, record['forwarder'])
         finally:
