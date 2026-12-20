@@ -92,7 +92,7 @@ def _marker(directory):
     return _json(data)
 
 
-def _manifest(directory):
+def _manifest(directory, *, source=False):
     result = {}
     def scan(fd, prefix=''):
         names = sorted(os.listdir(fd))
@@ -100,10 +100,24 @@ def _manifest(directory):
             relative = prefix + name
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if stat.S_ISDIR(info.st_mode):
-                child = _directory(fd, name)
+                if source:
+                    child = os.open(name, DIR_FLAGS, dir_fd=fd)
+                    try:
+                        current = os.fstat(child)
+                        mode = stat.S_IMODE(current.st_mode)
+                        if (current.st_uid != os.getuid() or mode & 0o002
+                                or not _same(current, info)):
+                            raise LaunchError('配布元ディレクトリの所有者または権限が不正です')
+                        if mode & 0o020:
+                            installation_paths._check_shared_group(child, current)
+                    except BaseException:
+                        os.close(child)
+                        raise
+                else:
+                    child = _directory(fd, name)
                 try:
                     current = os.fstat(child)
-                    result[relative + '/'] = {'type': 'directory', 'mode': stat.S_IMODE(current.st_mode)}
+                    result[relative + '/'] = {'type': 'directory', 'mode': 0o700 if source else stat.S_IMODE(current.st_mode)}
                     scan(child, relative + '/')
                     if not _same(current, os.stat(name, dir_fd=fd, follow_symlinks=False)):
                         raise LaunchError('検査中にディレクトリが置換されました')

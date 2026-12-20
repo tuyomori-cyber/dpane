@@ -48,6 +48,19 @@ def _bind_temporary_account(entry, home):
     paths.write_text(source)
 
 
+def _prepare_group_writable_parents(home):
+    """Optionally exercise existing shared parents without changing real HOME."""
+    if os.environ.get('DPANE_TEST_GROUP_WRITABLE') != '1':
+        return
+    local = home / '.local'
+    local.mkdir(mode=0o700)
+    local.chmod(0o775)
+    for name in ('lib', 'bin', 'state'):
+        directory = local / name
+        directory.mkdir(mode=0o700)
+        directory.chmod(0o775)
+
+
 def _check_initial_panes(home):
     """Check three real WebKit panes and navigation in a private AT-SPI session."""
     import gi
@@ -102,6 +115,7 @@ def main():
         base = Path(temporary)
         home = base / 'home'
         home.mkdir(mode=0o700)
+        _prepare_group_writable_parents(home)
         payload = base / 'payload'
         entry = base / 'entry'
         builder = _builder()
@@ -112,23 +126,42 @@ def main():
         account = SimpleNamespace(pw_dir=str(home))
         with patch.object(installation_paths.pwd, 'getpwuid', return_value=account):
             installer = installation_install.FormalInstaller(payload, entry)
-            installer.install('1.0')
             env = dict(os.environ, HOME=str(home), PYTHONPATH='', PYTHONDONTWRITEBYTECODE='1')
             for name in ('CONFIG', 'STATE', 'DATA', 'CACHE'):
                 env[f'XDG_{name}_HOME'] = str(base / name.lower())
             runtime = base / 'runtime'
             runtime.mkdir(mode=0o700)
             env['XDG_RUNTIME_DIR'] = str(runtime)
+            if os.environ.get('DPANE_TEST_BASIC_MENU') == '1':
+                with patch.dict(os.environ, env, clear=True):
+                    installer.install_basic('1.0')
+            else:
+                installer.install('1.0')
             target = base / 'folder'
             target.mkdir()
             bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
             gui_pid = None
             direct_gui = None
             try:
-                launched = subprocess.run([str(home / '.local/bin/dpane'), str(target)], env=env,
-                                         capture_output=True, text=True, timeout=30)
+                if os.environ.get('DPANE_TEST_BASIC_MENU') == '1':
+                    menu_launch = ('import sys; from gi.repository import Gio; '
+                                   'app=Gio.DesktopAppInfo.new("io.github.tuyomori_cyber.Dpane.Menu.desktop"); '
+                                   'sys.exit(0 if app and app.launch_uris([sys.argv[1]], None) else 1)')
+                    launched = subprocess.run(['/usr/bin/python3', '-I', '-c', menu_launch, target.as_uri()],
+                                              env=env, capture_output=True, text=True, timeout=30)
+                else:
+                    launched = subprocess.run([str(home / '.local/bin/dpane'), str(target)], env=env,
+                                              capture_output=True, text=True, timeout=30)
                 if launched.returncode:
                     raise RuntimeError(f'正式入口のCLI起動失敗: {launched.returncode}: {launched.stderr}')
+                deadline = time.monotonic() + 15
+                while not bus.call_sync('org.freedesktop.DBus', '/org/freedesktop/DBus',
+                                        'org.freedesktop.DBus', 'NameHasOwner',
+                                        GLib.Variant('(s)', ('local.dirgroup.webui',)),
+                                        GLib.VariantType.new('(b)'), Gio.DBusCallFlags.NONE, 1000, None).unpack()[0]:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError('メニュー起動後にGUIのバス名を確認できません')
+                    time.sleep(0.05)
                 gui_pid = bus.call_sync(
                     'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus',
                     'GetConnectionUnixProcessID', GLib.Variant('(s)', ('local.dirgroup.webui',)),
@@ -159,6 +192,7 @@ def main():
                 print('PASS: formal entry GUI lock handoff, update exclusion, update and prune')
                 candidate_home = base / 'candidate-home'
                 candidate_home.mkdir(mode=0o700)
+                _prepare_group_writable_parents(candidate_home)
                 candidate_entry = base / 'candidate-entry'
                 builder.build_entry_candidate(candidate_entry, None, formal=True)
                 _bind_temporary_account(candidate_entry, candidate_home)
@@ -170,6 +204,8 @@ def main():
                     directory.mkdir(mode=0o700)
                 apps = candidate_data / 'applications'
                 apps.mkdir(mode=0o700)
+                if os.environ.get('DPANE_TEST_GROUP_WRITABLE') == '1':
+                    apps.chmod(0o775)
                 (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
                     'Exec=/bin/true %U\nMimeType=inode/directory;\n')
                 mime = candidate_empty / 'mimeapps.list'
@@ -183,7 +219,11 @@ def main():
                 with patch.dict(os.environ, candidate_env, clear=True), \
                         patch.object(installation_paths.pwd, 'getpwuid',
                                      return_value=SimpleNamespace(pw_dir=str(candidate_home))):
-                    candidate_installer.install_with_candidate('1.1')
+                    if os.environ.get('DPANE_TEST_BASIC_MENU') == '1':
+                        candidate_installer.install_basic('1.1')
+                        candidate_installer.register_candidate()
+                    else:
+                        candidate_installer.install_with_candidate('1.1')
                     import candidate_default_probe
                     if candidate_default_probe._query_effective() != 'other.desktop':
                         raise RuntimeError('初回配置で既定ファイラーが変化しました')
@@ -275,7 +315,7 @@ def main():
                         raise RuntimeError('元は不在だったユーザーMIME設定が残っています')
                     if (candidate_home / '.local/lib/dpane/runtime').exists() or (apps / 'dpane.desktop').exists():
                         raise RuntimeError('候補または本体が残っています')
-                    candidate_installer.reinstall('1.2')
+                    candidate_installer.reinstall('1.2', basic_required=(os.environ.get('DPANE_TEST_BASIC_MENU') == '1'))
                 if (view_settings.read_text() != '{"startupPaneCount":3}'
                         or bookmarks.read_text() != '{"version":1,"bookmarks":[]}'):
                     raise RuntimeError('更新・再インストールで設定が変更されました')

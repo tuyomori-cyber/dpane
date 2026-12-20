@@ -49,10 +49,15 @@ def _read(fd, name='mimeapps.list'):
     except FileNotFoundError:
         return None
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) & 0o022 or info.st_nlink != 1):
+            or stat.S_IMODE(info.st_mode) & 0o002 or info.st_nlink != 1):
         raise MimeRecoveryError('設定ファイルの種別、所有者または権限が不正です')
     source = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
     try:
+        if stat.S_IMODE(info.st_mode) & 0o020:
+            try:
+                installation_paths._check_shared_group(source, info)
+            except installation_paths.InstallationPathError as error:
+                raise MimeRecoveryError(f'設定ファイルのアクセス条件を確認できません: {error}') from error
         if info.st_gid != os.getegid() or os.listxattr(source):
             raise MimeRecoveryError('設定ファイルのグループまたは拡張属性を安全に復元できません')
         data = os.read(source, MAX_BYTES + 1)
@@ -81,7 +86,7 @@ def _target_directory():
 
 def _open_target(path):
     try:
-        fd = installation_paths.open_existing_directory(path)
+        fd = installation_paths.open_xdg_directory(path)
     except installation_paths.InstallationPathError as error:
         raise MimeRecoveryError(f'GIO設定先を開けません: {error}') from error
     try:
@@ -140,7 +145,7 @@ def _prepared(handle):
                                             if value['schema'] == 3 else set()))
             or type(value['before_absent']) is not bool
             or (value['before_mode'] is not None and (type(value['before_mode']) is not int
-                or not 0 <= value['before_mode'] <= 0o777 or value['before_mode'] & 0o022))
+                or not 0 <= value['before_mode'] <= 0o777 or value['before_mode'] & 0o002))
             or (value['before_absent'] != (value['before_mode'] is None))
             or (value['before_absent'] != (value['before_identity'] is None))
             or (value['before_identity'] is not None and (not isinstance(value['before_identity'], list)
@@ -262,13 +267,13 @@ def _stage_rebound_metadata(handle):
     config = _open_target(prepared['target_directory'])
     try:
         _check_parent(config, prepared)
-        installation_paths.verify_directory_path(prepared['target_directory'], config)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
         if any(name.startswith('.dpane-mime-') for name in os.listdir(config)):
             raise MimeRecoveryError('不明なMIME一時ファイルがあります')
         old_identity = metadata.get('applied_identity') if isinstance(metadata, dict) else None
         if (not isinstance(old_identity, list) or len(old_identity) != 3
                 or any(type(part) is not int or part < 0 for part in old_identity)
-                or old_identity[2] > 0o777 or old_identity[2] & 0o022):
+                or old_identity[2] > 0o777 or old_identity[2] & 0o002):
             raise MimeRecoveryError('基礎のMIME復旧記録が不正です')
         if metadata != dict(prepared, applied_sha256=hashlib.sha256(applied[0]).hexdigest(),
                             applied_identity=old_identity, planned=True):
@@ -306,7 +311,7 @@ def _stage_rebound_metadata(handle):
             raise MimeRecoveryError('記録または一時ファイルが検査中に変更されました')
         _check_environment(prepared)
         _check_parent(config, prepared)
-        installation_paths.verify_directory_path(prepared['target_directory'], config)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
         handle.create(registry.MIME_NEXT_METADATA, _json(updated))
         return handle.read(registry.MIME_NEXT_METADATA)
     finally:
@@ -353,11 +358,11 @@ def _begin_nested_default(handle, planned):
     try:
         _reject_temporaries(config)
         _check_parent(config, prepared)
-        installation_paths.verify_directory_path(prepared['target_directory'], config)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
         def verify_base(expected_names):
             _check_environment(prepared)
             _check_parent(config, prepared)
-            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
             if (handle.names() != {registry.COMMITTED} or handle.mime_names() != expected_names
                     or handle.read(registry.COMMITTED) != committed
                     or handle.read(registry.MIME_PREPARE) != prepare
@@ -450,7 +455,7 @@ def _apply_nested_default(handle):
         def verify_base():
             _check_environment(prepared)
             _check_parent(config, prepared)
-            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
             if (_load_nested_default(handle) != initial or _read(config) != applied[0]
                     or _file_identity(config) != identity):
                 raise MimeRecoveryError('既定変更前の設定または記録が変更されました')
@@ -480,7 +485,7 @@ def _apply_nested_default(handle):
         os.fsync(config)
         if _read(config) != planned[0] or _file_identity(config) != staged_identity:
             raise MimeRecoveryError('既定変更後の設定が予定と一致しません')
-        installation_paths.verify_directory_path(prepared['target_directory'], config)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
         if candidate:
             from candidate_desktop import _validate_candidate
             _validate_candidate(handle, after_config=planned[0], after_identity=staged_identity,
@@ -515,7 +520,7 @@ def _commit_nested_default(handle, initial, config, staged_identity, nested_meta
         raise MimeRecoveryError('既定変更後の設定または記録が一致しません')
     _check_environment(prepared)
     _check_parent(config, prepared)
-    installation_paths.verify_directory_path(prepared['target_directory'], config)
+    installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
     reference = _reference(json.loads(metadata_raw[0]))
     reference.update(schema=5, phase='default',
                      default_prepare_sha256=hashlib.sha256(nested_prepare[0]).hexdigest(),
@@ -547,7 +552,7 @@ def _commit_nested_default(handle, initial, config, staged_identity, nested_meta
         raise MimeRecoveryError('既定変更の確定前に設定または記録が変わりました')
     _check_environment(prepared)
     _check_parent(config, prepared)
-    installation_paths.verify_directory_path(prepared['target_directory'], config)
+    installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
     pending = handle.read(registry.PENDING)
     if pending[0] != pending_bytes:
         raise MimeRecoveryError('既定変更の操作記録が変更されました')
@@ -684,7 +689,7 @@ def _stage_nested_rebound(handle):
         def verify_default():
             _check_environment(prepared)
             _check_parent(config, prepared)
-            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
             if (_load_committed_nested_default(handle) != initial
                     or _read(config) != planned[0] or _file_identity(config) != default_identity):
                 raise MimeRecoveryError('既定変更後の設定または記録が変更されました')
@@ -760,7 +765,7 @@ def _restore_nested_default(handle):
                 or handle.read(registry.DESKTOP_METADATA) != desktop_metadata_raw):
             raise MimeRecoveryError('候補の管理記録が変更されました')
         desktop_meta = json.loads(desktop_metadata_raw[0])
-        apps = installation_paths.open_existing_directory(observation['desktop_directory'])
+        apps = installation_paths.open_xdg_directory(observation['desktop_directory'])
         try:
             found, digest, _ = installation_launch._file(apps, DESKTOP_ID)
             desktop_plan = json.loads(prepare_raw[0])
@@ -771,7 +776,7 @@ def _restore_nested_default(handle):
                         candidate_desktop.candidate_default_probe._query_effective() != effective
                         or DESKTOP_ID not in candidate_desktop.candidate_default_probe._query_associated()))):
                 raise MimeRecoveryError('候補または実効既定が変更されました')
-            installation_paths.verify_directory_path(observation['desktop_directory'], apps)
+            installation_paths.verify_xdg_directory_path(observation['desktop_directory'], apps)
         finally:
             os.close(apps)
     _check_environment(prepared)
@@ -781,7 +786,7 @@ def _restore_nested_default(handle):
         def verify_target():
             _check_environment(prepared)
             _check_parent(config, prepared)
-            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
             if any(name.startswith('.dpane-mime-') and name != temporary for name in os.listdir(config)):
                 raise MimeRecoveryError('不明なMIME一時ファイルがあります')
             current = os.stat(temporary, dir_fd=config, follow_symlinks=False)
@@ -829,7 +834,7 @@ def _restore_nested_default(handle):
             verify_candidate(None)
         _check_environment(prepared)
         _check_parent(config, prepared)
-        installation_paths.verify_directory_path(prepared['target_directory'], config)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
         if (handle.names() != {registry.COMMITTED, registry.PENDING} or handle.mime_names() != expected_names
                 or handle.read(registry.COMMITTED) != committed or handle.read(registry.PENDING) != pending
                 or handle.read(registry.MIME_PREPARE) != prepare or handle.read(registry.MIME_BEFORE) != before
@@ -1189,7 +1194,7 @@ def _restore_rebound_settings(handle):
         def verify_target():
             _check_environment(prepared)
             _check_parent(config, prepared)
-            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
             if _read(config) != applied[0] or _file_identity(config) != identity:
                 raise MimeRecoveryError('候補復元前の設定が変更されました')
         verify_target()
@@ -1232,11 +1237,11 @@ def _restore_rebound_settings(handle):
                     or [found.st_dev, found.st_ino, stat.S_IMODE(found.st_mode)] != meta['identity']
                     or digest != plan['candidate_sha256']):
                 raise MimeRecoveryError('候補の実体が変更されました')
-            installation_paths.verify_directory_path(observation['desktop_directory'], apps)
+            installation_paths.verify_xdg_directory_path(observation['desktop_directory'], apps)
         verify_records()
         verify_target()
         if candidate_records is not None:
-            apps = installation_paths.open_existing_directory(candidate_records[2]['desktop_directory'])
+            apps = installation_paths.open_xdg_directory(candidate_records[2]['desktop_directory'])
             try:
                 candidate_file(apps)
             finally:
@@ -1275,10 +1280,10 @@ def _restore_rebound_settings(handle):
             raise MimeRecoveryError('候補復元後の設定が一致しません')
         _check_environment(prepared)
         _check_parent(config, prepared)
-        installation_paths.verify_directory_path(prepared['target_directory'], config)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
         verify_records()
         if candidate_records is not None:
-            apps = installation_paths.open_existing_directory(candidate_records[2]['desktop_directory'])
+            apps = installation_paths.open_xdg_directory(candidate_records[2]['desktop_directory'])
             try:
                 candidate_file(apps)
                 verify_records()
@@ -1286,12 +1291,12 @@ def _restore_rebound_settings(handle):
                 os.fsync(apps)
                 if DESKTOP_ID in os.listdir(apps):
                     raise MimeRecoveryError('候補の撤去を確認できません')
-                installation_paths.verify_directory_path(candidate_records[2]['desktop_directory'], apps)
+                installation_paths.verify_xdg_directory_path(candidate_records[2]['desktop_directory'], apps)
             finally:
                 os.close(apps)
             _check_environment(prepared)
             _check_parent(config, prepared)
-            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
             if (_read(config) != original
                     or (original is not None and _file_identity(config) != staged_identity)):
                 raise MimeRecoveryError('候補撤去中に設定が変更されました')
@@ -1327,7 +1332,7 @@ def _restore_candidate_association(handle):
     apps = None
     temporary = '.dpane-mime-candidate-restore'
     try:
-        apps = installation_paths.open_existing_directory(desktop[2]['desktop_directory'])
+        apps = installation_paths.open_xdg_directory(desktop[2]['desktop_directory'])
         def verify_records(pending=None):
             names = {registry.COMMITTED} if pending is None else {registry.COMMITTED, registry.PENDING}
             if (handle.names() != names or handle.mime_names() != expected_names
@@ -1342,11 +1347,11 @@ def _restore_candidate_association(handle):
                     or [found.st_dev, found.st_ino, stat.S_IMODE(found.st_mode)] != candidate_meta['identity']
                     or digest != candidate_plan['candidate_sha256']):
                 raise MimeRecoveryError('候補の実体が変更されました')
-            installation_paths.verify_directory_path(desktop[2]['desktop_directory'], apps)
+            installation_paths.verify_xdg_directory_path(desktop[2]['desktop_directory'], apps)
         def verify_target():
             _check_environment(prepared)
             _check_parent(config, prepared)
-            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
             if _read(config) != applied[0] or _file_identity(config) != identity:
                 raise MimeRecoveryError('候補の関連付けが変更されました')
         _reject_temporaries(config)
@@ -1397,8 +1402,8 @@ def _restore_candidate_association(handle):
         os.fsync(apps)
         _check_environment(prepared)
         _check_parent(config, prepared)
-        installation_paths.verify_directory_path(prepared['target_directory'], config)
-        installation_paths.verify_directory_path(desktop[2]['desktop_directory'], apps)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+        installation_paths.verify_xdg_directory_path(desktop[2]['desktop_directory'], apps)
         if (DESKTOP_ID in os.listdir(apps) or _read(config) != original
                 or (original is not None and _file_identity(config) != staged_identity)):
             raise MimeRecoveryError('候補撤去後の状態が変更されました')
@@ -1429,7 +1434,7 @@ def _resume_candidate_removal(handle):
     apps = None
     try:
         _check_parent(config, prepared)
-        installation_paths.verify_directory_path(prepared['target_directory'], config)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
         _reject_temporaries(config)
         original = before[0]
         identity = _file_identity(config)
@@ -1452,12 +1457,12 @@ def _resume_candidate_removal(handle):
         names = handle.mime_names()
         records = {name: handle.read(name) for name in names}
         observation = plan['observation']
-        apps = installation_paths.open_existing_directory(observation['desktop_directory'])
+        apps = installation_paths.open_xdg_directory(observation['desktop_directory'])
         def verify():
             _check_environment(prepared)
             _check_parent(config, prepared)
-            installation_paths.verify_directory_path(prepared['target_directory'], config)
-            installation_paths.verify_directory_path(observation['desktop_directory'], apps)
+            installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+            installation_paths.verify_xdg_directory_path(observation['desktop_directory'], apps)
             _reject_temporaries(config)
             if (_read(config) != original or _file_identity(config) != identity
                     or handle.names() != {registry.COMMITTED, registry.PENDING}
@@ -1483,8 +1488,8 @@ def _resume_candidate_removal(handle):
             raise MimeRecoveryError('候補撤去後の状態が変更されました')
         _check_environment(prepared)
         _check_parent(config, prepared)
-        installation_paths.verify_directory_path(prepared['target_directory'], config)
-        installation_paths.verify_directory_path(observation['desktop_directory'], apps)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+        installation_paths.verify_xdg_directory_path(observation['desktop_directory'], apps)
         handle.commit_staged(pending, committed)
     finally:
         if apps is not None:
@@ -1551,9 +1556,21 @@ def _verify_candidate_association_planned(before, planned):
         raise MimeRecoveryError('関連付けの適用予定が一致しません')
 
 
-def begin(*, planned=None, candidate=False, _candidate_registration=False):
+def _validate_candidate_operation(handle, separate):
+    if separate:
+        if (handle.names() != {registry.COMMITTED}
+                or handle.menu_names() != {registry.MENU_PREPARE, registry.MENU_METADATA}):
+            raise MimeRecoveryError('基本導入のメニュー記録がありません')
+        import menu_registration
+        menu_registration.verify(handle)
+    elif registry.CANDIDATE_PENDING not in handle.names():
+        raise MimeRecoveryError('候補登録の未完了記録がありません')
+
+
+def begin(*, planned=None, candidate=False, _candidate_registration=False, _separate_candidate=False):
     """Persist the target and pre-change bytes before the user invokes GIO."""
-    if type(_candidate_registration) is not bool or (_candidate_registration and not candidate):
+    if (type(_candidate_registration) is not bool or type(_separate_candidate) is not bool
+            or (_candidate_registration and not candidate) or (_separate_candidate and not _candidate_registration)):
         raise MimeRecoveryError('候補登録の操作条件が不正です')
     _require_apply_enabled(candidate_registration=_candidate_registration)
     if planned is None and not ALLOW_LEGACY_FOR_TEST:
@@ -1564,8 +1581,8 @@ def begin(*, planned=None, candidate=False, _candidate_registration=False):
         raise MimeRecoveryError('候補関連付けの準備条件が不正です')
     with registry.acquire(mime_recovery=True) as actual_handle:
         handle = actual_handle
-        if _candidate_registration and registry.CANDIDATE_PENDING not in handle.names():
-            raise MimeRecoveryError('候補登録の未完了記録がありません')
+        if _candidate_registration:
+            _validate_candidate_operation(handle, _separate_candidate)
         desktop_prepare = desktop_metadata = None
         if candidate:
             from candidate_desktop import _candidate_install_view, _validate_candidate
@@ -1598,7 +1615,7 @@ def begin(*, planned=None, candidate=False, _candidate_registration=False):
             if before_identity is not None and before_identity[2] != before_mode:
                 raise MimeRecoveryError('変更前の権限が検査中に変更されました')
             parent = os.fstat(config)
-            installation_paths.verify_directory_path(target, config)
+            installation_paths.verify_xdg_directory_path(target, config)
             stored = ABSENT if before is None else before
             handle.create(registry.MIME_BEFORE, stored)
             prepared = {'schema': 3 if candidate else 2, 'target_directory': target,
@@ -1614,7 +1631,7 @@ def begin(*, planned=None, candidate=False, _candidate_registration=False):
             if (_read(config) != before
                     or (before is not None and _file_identity(config) != before_identity)):
                 raise MimeRecoveryError('記録中にGIO設定先が変更されました')
-            installation_paths.verify_directory_path(target, config)
+            installation_paths.verify_xdg_directory_path(target, config)
             if planned is not None:
                 if planned == before:
                     raise MimeRecoveryError('適用予定が変更前と同じです')
@@ -1622,7 +1639,7 @@ def begin(*, planned=None, candidate=False, _candidate_registration=False):
                 if (_read(config) != before
                         or (before is not None and _file_identity(config) != before_identity)):
                     raise MimeRecoveryError('適用予定の記録中に設定先が変更されました')
-                installation_paths.verify_directory_path(target, config)
+                installation_paths.verify_xdg_directory_path(target, config)
                 if candidate and (handle.read(registry.DESKTOP_PREPARE) != desktop_prepare
                                   or handle.read(registry.DESKTOP_METADATA) != desktop_metadata):
                     raise MimeRecoveryError('候補の記録が変更されました')
@@ -1630,15 +1647,16 @@ def begin(*, planned=None, candidate=False, _candidate_registration=False):
             os.close(config)
 
 
-def apply_planned(*, _candidate_registration=False):
+def apply_planned(*, _candidate_registration=False, _separate_candidate=False):
     """Isolated candidate: apply previously recorded bytes, never invoke GIO."""
-    if type(_candidate_registration) is not bool:
+    if (type(_candidate_registration) is not bool or type(_separate_candidate) is not bool
+            or (_separate_candidate and not _candidate_registration)):
         raise MimeRecoveryError('候補登録の操作条件が不正です')
     _require_apply_enabled(candidate_registration=_candidate_registration)
     with registry.acquire(mime_recovery=True) as actual_handle:
         handle = actual_handle
-        if _candidate_registration and registry.CANDIDATE_PENDING not in handle.names():
-            raise MimeRecoveryError('候補登録の未完了記録がありません')
+        if _candidate_registration:
+            _validate_candidate_operation(handle, _separate_candidate)
         basic_names = {registry.MIME_BEFORE, registry.MIME_PREPARE, registry.MIME_APPLIED}
         candidate_names = basic_names | {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
         names = handle.mime_names()
@@ -1667,7 +1685,7 @@ def apply_planned(*, _candidate_registration=False):
             _reject_temporaries(config)
             def verify_before():
                 _check_parent(config, prepared)
-                installation_paths.verify_directory_path(prepared['target_directory'], config)
+                installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
                 if (_read(config) != before
                         or (before is not None and _file_identity(config) != prepared['before_identity'])
                         or handle.read(registry.COMMITTED) != committed
@@ -1704,7 +1722,7 @@ def apply_planned(*, _candidate_registration=False):
             os.fsync(config)
             if _read(config) != planned[0]:
                 raise MimeRecoveryError('適用後の対象が予定と一致しません')
-            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
             applied_identity = _file_identity(config)
             if applied_identity[:2] != [temp_info.st_dev, temp_info.st_ino]:
                 raise MimeRecoveryError('適用後の対象が置換されました')
@@ -1736,7 +1754,7 @@ def _publish_applied(handle, config, committed, old, prepared, applied, applied_
             or handle.read(registry.MIME_METADATA)[0] != _json(metadata)
             or _read(config) != applied or _file_identity(config) != applied_identity):
         raise MimeRecoveryError('記録中にGIO設定先が変更されました')
-    installation_paths.verify_directory_path(prepared['target_directory'], config)
+    installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
     handle.commit_staged(handle.read(registry.PENDING), committed)
 
 
@@ -1761,7 +1779,7 @@ def capture_applied(*, planned=False):
             _reject_temporaries(config)
             _check_parent(config, prepared)
             before, applied = (None if prepared['before_absent'] else snapshot[0]), _read(config)
-            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
             if planned and applied != handle.read(registry.MIME_APPLIED)[0]:
                 raise MimeRecoveryError('対象全体が事前の適用予定と一致しません')
             if applied is None or plan_associations(before, applied, applied).status != 'restore-target':
@@ -1823,7 +1841,7 @@ def _finalize_candidate_cleanup(handle):
             or (metadata['before_absent'] and (metadata.get('before_mode') is not None
                                                or metadata.get('before_identity') is not None))
             or (not metadata['before_absent'] and
-                (type(metadata.get('before_mode')) is not int or metadata['before_mode'] & ~0o755
+                (type(metadata.get('before_mode')) is not int or metadata['before_mode'] & ~0o775
                  or not isinstance(metadata.get('before_identity'), list) or len(metadata['before_identity']) != 3
                  or any(type(x) is not int or x < 0 for x in metadata['before_identity'])
                  or metadata['before_identity'][2] != metadata['before_mode']))
@@ -1862,13 +1880,13 @@ def _finalize_candidate_cleanup(handle):
     config = _open_target(metadata['target_directory'])
     apps = None
     try:
-        apps = installation_paths.open_existing_directory(metadata['desktop_directory'])
+        apps = installation_paths.open_xdg_directory(metadata['desktop_directory'])
         def check():
             _check_environment(metadata)
             _reject_temporaries(config)
             _check_parent(config, metadata)
-            installation_paths.verify_directory_path(metadata['target_directory'], config)
-            installation_paths.verify_directory_path(metadata['desktop_directory'], apps)
+            installation_paths.verify_xdg_directory_path(metadata['target_directory'], config)
+            installation_paths.verify_xdg_directory_path(metadata['desktop_directory'], apps)
             current = _read(config)
             restored_matches = (current is None if metadata['before_absent'] else
                                 current is not None and hashlib.sha256(current).hexdigest() == ref['before_sha256']
@@ -1974,7 +1992,7 @@ def _finalize_cleanup(handle):
         _reject_temporaries(config)
         def check_target():
             _check_parent(config, metadata)
-            installation_paths.verify_directory_path(metadata['target_directory'], config)
+            installation_paths.verify_xdg_directory_path(metadata['target_directory'], config)
             current = _read(config)
             if metadata['before_absent']:
                 if current is not None or metadata['before_mode'] is not None:
@@ -2083,14 +2101,14 @@ def cancel_unstarted_restore():
         try:
             _reject_temporaries(config)
             _check_parent(config, prepared)
-            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
             if _read(config) != applied[0] or _file_identity(config) != identity:
                 raise MimeRecoveryError('復元開始前の対象を確認できません')
             os.fsync(config)
             if (handle.read(registry.COMMITTED) != committed or handle.read(registry.PENDING) != pending
                     or _read(config) != applied[0] or _file_identity(config) != identity):
                 raise MimeRecoveryError('取消し中に対象または記録が変更されました')
-            installation_paths.verify_directory_path(prepared['target_directory'], config)
+            installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
             handle.remove(registry.PENDING, pending)
         finally:
             os.close(config)
@@ -2151,11 +2169,11 @@ def validate_for_launch(handle, *, _independent=False):
                                                    independent=_independent)
         except candidate_desktop.CandidateDesktopError as error:
             raise MimeRecoveryError(f'候補を検証できません: {error}') from error
-    config = installation_paths.open_existing_directory(prepared['target_directory'])
+    config = installation_paths.open_xdg_directory(prepared['target_directory'])
     try:
         _reject_temporaries(config)
         _check_parent(config, prepared)
-        installation_paths.verify_directory_path(prepared['target_directory'], config)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
     finally:
         os.close(config)
 
@@ -2192,7 +2210,7 @@ def restore():
             _reject_temporaries(config)
             _check_parent(config, prepared)
             before, current = (None if metadata['before_absent'] else snapshot[0]), _read(config)
-            installation_paths.verify_directory_path(metadata['target_directory'], config)
+            installation_paths.verify_xdg_directory_path(metadata['target_directory'], config)
             if current != applied[0] or _file_identity(config) != identity:
                 raise MimeRecoveryError('対象設定が変更されたため復元を停止しました')
             value = dict(old, operation='mime-restore', mime_recovery=_reference(metadata, restored=True), prune=None, uninstall=None,
@@ -2203,7 +2221,7 @@ def restore():
             if before is None:
                 if _read(config) != current or _file_identity(config) != identity:
                     raise MimeRecoveryError('設定が変更されたため復元を停止しました')
-                installation_paths.verify_directory_path(metadata['target_directory'], config)
+                installation_paths.verify_xdg_directory_path(metadata['target_directory'], config)
                 os.unlink('mimeapps.list', dir_fd=config)
                 os.fsync(config)
             elif before != current:
@@ -2226,7 +2244,7 @@ def restore():
                 os.fsync(config)
                 if _read(config) != current or _file_identity(config) != identity:
                     raise MimeRecoveryError('設定が変更されたため復元を停止しました')
-                installation_paths.verify_directory_path(metadata['target_directory'], config)
+                installation_paths.verify_xdg_directory_path(metadata['target_directory'], config)
                 named_temporary = os.stat(temporary, dir_fd=config, follow_symlinks=False)
                 if ((temporary_info.st_dev, temporary_info.st_ino) != (named_temporary.st_dev, named_temporary.st_ino)
                         or stat.S_IMODE(named_temporary.st_mode) != mode
@@ -2236,7 +2254,7 @@ def restore():
                 os.fsync(config)
             if _read(config) != before:
                 raise MimeRecoveryError('復元後にGIO設定先が変更されました')
-            installation_paths.verify_directory_path(metadata['target_directory'], config)
+            installation_paths.verify_xdg_directory_path(metadata['target_directory'], config)
             handle.commit_staged(handle.read(registry.PENDING), committed)
             _finalize_cleanup(handle)
             return 'restore-target'
@@ -2250,6 +2268,13 @@ def set_default_file_manager():
     """Explicitly set the registered candidate as the directory default."""
     _require_enabled()
     with registry.acquire(mime_recovery=True) as handle:
+        if handle.menu_names():
+            import menu_registration
+            try:
+                menu_registration.verify(handle)
+            except (OSError, ValueError, installation_paths.InstallationPathError,
+                    installation_launch.LaunchError, registry.RegistryError) as error:
+                raise MimeRecoveryError(f'メニューを確認できません: {error}') from error
         if registry.COMMITTED in handle.names():
             layout = installation_paths.release_layout()
             record = installation_operation.parse(handle.read(registry.COMMITTED)[0], parent=layout.parent,

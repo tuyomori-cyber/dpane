@@ -158,6 +158,127 @@ class SecureDirectoryTests(unittest.TestCase):
             finally:
                 os.close(fd)
 
+    def test_shared_parent_requires_explicit_opt_in_and_private_group(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            shared = Path(temp) / 'shared'
+            shared.mkdir(mode=0o700)
+            shared.chmod(0o775)
+            with self.assertRaises(paths.InstallationPathError):
+                paths.open_existing_directory(shared)
+            fd = paths.open_existing_directory(shared, shared_paths=(str(shared),))
+            os.close(fd)
+            other = SimpleNamespace(pw_gid=shared.stat().st_gid, pw_uid=os.getuid() + 1)
+            with patch.object(paths.pwd, 'getpwall', return_value=[other]):
+                with self.assertRaises(paths.InstallationPathError):
+                    paths.open_existing_directory(shared, shared_paths=(str(shared),))
+            with patch.object(paths.grp, 'getgrgid', return_value=SimpleNamespace(gr_mem=['other'])), \
+                    patch.object(paths.pwd, 'getpwnam', return_value=other):
+                with self.assertRaises(paths.InstallationPathError):
+                    paths.open_existing_directory(shared, shared_paths=(str(shared),))
+            shared.chmod(0o777)
+            with self.assertRaises(paths.InstallationPathError):
+                paths.open_existing_directory(shared, shared_paths=(str(shared),))
+
+    def test_shared_parent_rejects_extended_acl_and_symlink(self):
+        import errno
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            shared = Path(temp) / 'shared'
+            shared.mkdir(mode=0o700)
+            shared.chmod(0o775)
+            subprocess.run(['setfacl', '-m', f'u:{os.getuid()}:rwx', str(shared)], check=True)
+            with self.assertRaises(paths.InstallationPathError):
+                paths.open_existing_directory(shared, shared_paths=(str(shared),))
+            subprocess.run(['setfacl', '-b', str(shared)], check=True)
+            with patch.object(paths.os, 'getxattr', side_effect=OSError(errno.EOPNOTSUPP, 'unsupported')):
+                with self.assertRaises(paths.InstallationPathError):
+                    paths.open_existing_directory(shared, shared_paths=(str(shared),))
+            link = Path(temp) / 'link'
+            link.symlink_to(shared, target_is_directory=True)
+            with self.assertRaises(paths.InstallationPathError):
+                paths.open_existing_directory(link, shared_paths=(str(link),))
+
+    def test_shared_child_creation_is_explicit_and_keeps_private_mode(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            shared = Path(temp) / 'shared'
+            shared.mkdir(mode=0o700)
+            shared.chmod(0o775)
+            fd = paths.open_existing_directory(shared, shared_paths=(str(shared),))
+            self.addCleanup(os.close, fd)
+            with self.assertRaises(paths.InstallationPathError):
+                paths.create_child_directory(fd, 'private')
+            child, created = paths.create_child_directory(fd, 'private', shared_parent=True)
+            try:
+                self.assertTrue(created)
+                self.assertEqual(os.fstat(child).st_mode & 0o777, 0o700)
+            finally:
+                os.close(child)
+            (shared / 'existing').mkdir(mode=0o700)
+            (shared / 'existing').chmod(0o775)
+            with self.assertRaises(paths.InstallationPathError):
+                paths.create_child_directory(fd, 'existing', allow_existing=True, shared_parent=True)
+            child, created = paths.create_child_directory(fd, 'existing', allow_existing=True,
+                                                           shared_parent=True, shared_child=True)
+            os.close(child)
+            self.assertFalse(created)
+
+    def test_prepare_shared_path_preserves_existing_mode_and_neighbors(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            local = base / '.local'
+            local.mkdir(mode=0o700)
+            local.chmod(0o775)
+            lib = local / 'lib'
+            lib.mkdir(mode=0o700)
+            lib.chmod(0o775)
+            neighbor = lib / 'other-app'
+            neighbor.write_text('keep')
+            shared = (str(local), str(lib))
+            fd = paths.prepare_shared_directories(base, ('.local', 'lib', 'dpane'),
+                                                  shared_paths=shared)
+            try:
+                self.assertEqual(os.fstat(fd).st_mode & 0o777, 0o700)
+            finally:
+                os.close(fd)
+            self.assertEqual(lib.stat().st_mode & 0o777, 0o775)
+            self.assertEqual(neighbor.read_text(), 'keep')
+
+    def test_shared_creation_preserves_child_with_inherited_extended_acl(self):
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            shared = Path(temp) / 'shared'
+            shared.mkdir(mode=0o700)
+            shared.chmod(0o775)
+            subprocess.run(['setfacl', '-m', f'd:u:{os.getuid()}:rwx', str(shared)], check=True)
+            fd = paths.open_existing_directory(shared, shared_paths=(str(shared),))
+            try:
+                with self.assertRaises(paths.InstallationPathError):
+                    paths.create_child_directory(fd, 'private', shared_parent=True)
+            finally:
+                os.close(fd)
+            self.assertTrue((shared / 'private').is_dir())
+
+    def test_shared_parent_permission_change_during_check_stops(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            shared = Path(temp) / 'shared'
+            shared.mkdir(mode=0o700)
+            shared.chmod(0o775)
+            real_accounts = paths.pwd.getpwall
+            def change_during_lookup():
+                accounts = real_accounts()
+                shared.chmod(0o777)
+                return accounts
+            with patch.object(paths.pwd, 'getpwall', side_effect=change_during_lookup):
+                with self.assertRaises(paths.InstallationPathError):
+                    paths.open_existing_directory(shared, shared_paths=(str(shared),))
+            self.assertEqual(shared.stat().st_mode & 0o777, 0o777)
+
     def test_rejects_relative_parent_traversal_link_and_unsafe_permissions(self):
         import tempfile
         with tempfile.TemporaryDirectory() as temp:

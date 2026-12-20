@@ -143,10 +143,10 @@ def _validated_committed(handle, *, active=False, independent=False):
         record['contract']['version'], record['runtime_files'])
     installer = installation_install.FormalInstaller(layout.parent, layout.parent)
     installer._validate_retained(layout, record)
-    forwarder = installation_paths.open_existing_directory(layout.forwarder_dir)
+    forwarder = installation_paths.open_release_directory(layout.forwarder_dir)
     try:
         installer._validate_forwarder(forwarder, record['forwarder'])
-        installation_paths.verify_directory_path(layout.forwarder_dir, forwarder)
+        installation_paths.verify_release_directory_path(layout.forwarder_dir, forwarder)
     finally:
         os.close(forwarder)
     return committed, layout, record
@@ -255,9 +255,9 @@ def _create(handle):
                     'candidate_mode': 0o600, 'observation': _observed_record(observed)}
         if value != expected or raw[0] != _json(expected):
             raise CandidateDesktopError('候補の準備記録が一致しません')
-        config = installation_paths.open_existing_directory(observed['target_directory'])
+        config = installation_paths.open_xdg_directory(observed['target_directory'])
         try:
-            apps = installation_paths.open_existing_directory(observed['desktop_directory'])
+            apps = installation_paths.open_xdg_directory(observed['desktop_directory'])
         except BaseException:
             os.close(config)
             raise
@@ -273,8 +273,8 @@ def _create(handle):
                     raise CandidateDesktopError('既定値または設定が変更されました')
                 names = observed['environment']['XDG_CURRENT_DESKTOP'].split(':')
                 candidate_default_probe._desktop_sources_absent(config, names)
-                installation_paths.verify_directory_path(observed['target_directory'], config)
-                installation_paths.verify_directory_path(observed['desktop_directory'], apps)
+                installation_paths.verify_xdg_directory_path(observed['target_directory'], config)
+                installation_paths.verify_xdg_directory_path(observed['desktop_directory'], apps)
             verify_config()
             if (handle.names() != {registry.COMMITTED}
                     or handle.mime_names() != {registry.DESKTOP_PREPARE}
@@ -426,9 +426,9 @@ def _validate_candidate(handle, *, prepared=False, after_config=None, after_iden
                 or any(part in ('.', '..') for part in data_home.split('/'))
                 or os.path.join(data_home, 'applications') != observation['desktop_directory']):
             raise CandidateDesktopError('候補の配置先が一致しません')
-        config = installation_paths.open_existing_directory(observation['target_directory'])
+        config = installation_paths.open_xdg_directory(observation['target_directory'])
         try:
-            apps = installation_paths.open_existing_directory(observation['desktop_directory'])
+            apps = installation_paths.open_xdg_directory(observation['desktop_directory'])
             try:
                 content = mime_recovery._read(config)
                 config_hash = None if content is None else hashlib.sha256(content).hexdigest()
@@ -451,8 +451,8 @@ def _validate_candidate(handle, *, prepared=False, after_config=None, after_iden
                     raise CandidateDesktopError('既定維持の必要条件が一致しません')
                 if verify_gio and after and mime_recovery.DESKTOP_ID not in candidate_default_probe._query_associated():
                     raise CandidateDesktopError('追加した候補をGIOで確認できません')
-                installation_paths.verify_directory_path(observation['target_directory'], config)
-                installation_paths.verify_directory_path(observation['desktop_directory'], apps)
+                installation_paths.verify_xdg_directory_path(observation['target_directory'], config)
+                installation_paths.verify_xdg_directory_path(observation['desktop_directory'], apps)
                 again, again_digest, _ = installation_launch._file(apps, mime_recovery.DESKTOP_ID)
                 if (handle.names() != {registry.COMMITTED}
                         or handle.mime_names() != expected_names

@@ -36,12 +36,14 @@ ENTRY_SUPPORT = ('installation_paths.py', 'installation_foundation.py',
                  'installation_contract.py', 'installation_entry.py', 'installation_joint.py',
                  'installation_operation.py', 'mime_restore_plan.py', 'mime_recovery.py',
                  'installation_install.py', 'installation_settings.py', 'keybindings.py',
-                 'desktop_registration.py', 'candidate_default_probe.py', 'candidate_desktop.py')
+                 'desktop_registration.py', 'candidate_default_probe.py', 'candidate_desktop.py',
+                 'menu_registration.py')
 ADMIN_SUPPORT = ('installation_paths.py', 'installation_foundation.py', 'installation_registry.py',
                  'installation_launch.py', 'installation_contract.py', 'installation_entry.py',
                  'installation_joint.py', 'installation_operation.py', 'installation_install.py',
                  'installation_settings.py', 'keybindings.py', 'mime_restore_plan.py', 'mime_recovery.py',
-                 'desktop_registration.py', 'candidate_default_probe.py', 'candidate_desktop.py')
+                 'desktop_registration.py', 'candidate_default_probe.py', 'candidate_desktop.py',
+                 'menu_registration.py')
 
 
 def build_admin_candidate(destination, *, source_root=ROOT):

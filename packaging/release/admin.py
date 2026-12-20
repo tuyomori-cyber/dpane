@@ -16,7 +16,7 @@ import installation_registry as registry
 def inspect():
     """Attempt a locked snapshot, then report a non-authoritative fallback."""
     try:
-        handle = registry.acquire(shared=True, mime_recovery=True)
+        handle = registry.acquire(shared=True, mime_recovery=True, menu_recovery=True)
     except (registry.RegistryError, foundation.FoundationError, OSError) as error:
         result = {'lock': 'unavailable', 'lock_error': str(error), 'authorizes_recovery': False}
         return _snapshots(result)
@@ -33,12 +33,28 @@ def _management(handle):
         layout = paths.release_layout()
         names = handle.names()
         mime_names = handle.mime_names()
+        menu_names = handle.menu_names()
         result = {'status': 'available', 'operation_records': sorted(names),
-                  'mime_records': sorted(mime_names), 'records': {},
+                  'mime_records': sorted(mime_names), 'menu_records': sorted(menu_names), 'records': {},
                   'ownership_verified': False}
+        menu_status = 'absent'
+        if menu_names == {registry.MENU_PREPARE, registry.MENU_METADATA}:
+            import installation_launch
+            try:
+                import menu_registration
+                menu_registration.verify(handle)
+                menu_status = 'matches-record'
+            except (OSError, ValueError, paths.InstallationPathError, registry.RegistryError,
+                    installation_launch.LaunchError) as error:
+                menu_status = 'unknown-or-mismatch'
+                result['menu_error'] = str(error)
+        elif menu_names:
+            menu_status = 'unfinished-or-unknown'
+        result['menu_status'] = menu_status
         if registry.COMMITTED not in names:
             result['committed_state'] = 'unknown-or-absent'
-        elif names == {registry.COMMITTED} and not mime_names:
+        elif (names == {registry.COMMITTED} and not mime_names
+              and menu_status in ('absent', 'matches-record')):
             result['committed_state'] = 'committed-record-present'
         else:
             result['committed_state'] = 'unfinished-or-recovery-evidence'
@@ -64,7 +80,7 @@ def _management(handle):
                             raise ValueError('配置途中の実体識別が不正です')
                     result['records'][name] = {'status': 'parsed', 'value': marker}
                     continue
-                if name == registry.CANDIDATE_PENDING:
+                if name in (registry.CANDIDATE_PENDING, registry.BASIC_PENDING):
                     raw = handle.read(name)[0]
                     marker = json.loads(raw.decode('utf-8'))
                     if (not isinstance(marker, dict) or type(marker.get('schema')) is not int
@@ -76,6 +92,18 @@ def _management(handle):
                     _sha256(marker['install_sha256'], '候補未完了の配置記録')
                     if marker['schema'] == 2:
                         _sha256(marker['previous_sha256'], '再配置前の確定記録')
+                    result['records'][name] = {'status': 'parsed', 'value': marker}
+                    continue
+                if name == registry.CANDIDATE_CANCEL:
+                    raw = handle.read(name)[0]
+                    marker = json.loads(raw.decode('utf-8'))
+                    if (not isinstance(marker, dict) or set(marker) !=
+                            {'schema', 'committed_sha256', 'marker', 'environment',
+                             'desktop_directory', 'desktop_boundary', 'desktop_missing', 'desktop_parent_identity'}
+                            or type(marker['schema']) is not int or marker['schema'] != 1
+                            or raw != (json.dumps(marker, sort_keys=True, separators=(',', ':')) + '\n').encode()):
+                        raise ValueError('候補取消し記録が不正です')
+                    _sha256(marker['committed_sha256'], '候補取消し前の確定記録')
                     result['records'][name] = {'status': 'parsed', 'value': marker}
                     continue
                 record = parse(handle.read(name)[0], parent=layout.parent,
@@ -134,6 +162,7 @@ def _snapshots(result):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         'set-default-file-manager はディレクトリの既定ファイラーを Dpane に変更します。'
+        'register-candidate は既定を維持できる場合にディレクトリ候補を登録します。'
         'restore-default-file-manager はその変更を取り消して候補を残します。'
         'restore-candidate-registration は候補を削除して登録前の設定を復元します。'
         'reinstall は削除済み記録と設定先を引き継いで再配置します。'
@@ -141,7 +170,7 @@ def main():
         'cancel-unstarted-update は未着手または記録済みの完全な未公開ステージを取り消します。'
         'uninstall は候補を取り消して配置物を削除します。'
         'resume-unstarted-uninstall は転送ファイルが削除済みでも、他の対象が完全な場合は削除を再開します。'))
-    parser.add_argument('command', choices=('inspect', 'recover-first-commit', 'install', 'reinstall', 'resume-install', 'resume-candidate-install', 'update',
+    parser.add_argument('command', choices=('inspect', 'recover-first-commit', 'install', 'reinstall', 'resume-install', 'resume-candidate-install', 'resume-basic-menu', 'register-candidate', 'update',
                                              'prune', 'uninstall', 'resume-unstarted-uninstall', 'cancel-unstarted-update',
                                              'resume-published-update', 'resume-unstarted-prune',
                                              'finalize-committed-cleanup', 'migrate-settings',
@@ -215,7 +244,7 @@ def main():
             print(f'Dpane: MIME復旧操作を停止しました: {error}', file=sys.stderr)
             return 3
         return 0
-    if args.command in ('install', 'reinstall', 'resume-install', 'resume-candidate-install', 'update', 'prune', 'uninstall', 'resume-unstarted-uninstall', 'cancel-unstarted-update',
+    if args.command in ('install', 'reinstall', 'resume-install', 'resume-candidate-install', 'resume-basic-menu', 'register-candidate', 'update', 'prune', 'uninstall', 'resume-unstarted-uninstall', 'cancel-unstarted-update',
                         'resume-published-update', 'resume-unstarted-prune',
                         'finalize-committed-cleanup'):
         if args.command in ('install', 'reinstall', 'update', 'prune') and not args.version:
@@ -227,13 +256,17 @@ def main():
         installer = FormalInstaller(archive_root / 'runtime', archive_root / 'entry')
         try:
             if args.command == 'install':
-                installer.install_with_candidate(args.version)
+                installer.install_basic(args.version)
             elif args.command == 'reinstall':
-                installer.reinstall(args.version)
+                installer.reinstall(args.version, basic_required=True)
             elif args.command == 'resume-install':
                 installer.resume_install()
             elif args.command == 'resume-candidate-install':
                 installer.resume_candidate_install()
+            elif args.command == 'resume-basic-menu':
+                installer.resume_basic_menu()
+            elif args.command == 'register-candidate':
+                installer.register_candidate()
             elif args.command == 'update':
                 installer.update(args.version)
             elif args.command == 'prune':

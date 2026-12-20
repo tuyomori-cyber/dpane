@@ -75,6 +75,49 @@ class RegistryTests(unittest.TestCase):
         fd = foundation.acquire()
         os.close(fd)
 
+    def test_parent_replacement_stops_held_registry_and_preserves_both(self):
+        with registry.initialize() as handle:
+            handle.create('operation.pending', b'preserve')
+            old = self.state.with_name('state-saved')
+            self.state.rename(old)
+            self.state.mkdir(mode=0o700)
+            marker = self.state / 'other-app'
+            marker.write_text('keep')
+            with self.assertRaises(registry.RegistryError):
+                handle.validate()
+            self.assertEqual(marker.read_text(), 'keep')
+            self.assertEqual((old / registry.REGISTRY / 'operation.pending').read_bytes(), b'preserve')
+
+    def test_incomplete_menu_journal_blocks_normal_operations(self):
+        import hashlib
+        import menu_registration
+        with registry.initialize():
+            pass
+        apps = self.home / 'data/applications'
+        apps.mkdir(mode=0o700)
+        entry = apps / menu_registration.DESKTOP_ID
+        entry.write_bytes(menu_registration._content())
+        entry.chmod(0o600)
+        parent_info, entry_info = apps.stat(), entry.stat()
+        value = {'schema': 1, 'desktop_id': menu_registration.DESKTOP_ID,
+                 'directory': str(apps), 'parent_identity': [parent_info.st_dev, parent_info.st_ino],
+                 'content_sha256': hashlib.sha256(menu_registration._content()).hexdigest()}
+        prepare = (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode()
+        with registry.acquire(menu_recovery=True) as handle:
+            handle.create(registry.MENU_PREPARE, prepare)
+        with self.assertRaises(registry.RegistryError):
+            registry.acquire()
+        metadata = (json.dumps({'schema': 1, 'prepare_sha256': hashlib.sha256(prepare).hexdigest(),
+                                'identity': [entry_info.st_dev, entry_info.st_ino, 0o600]},
+                               sort_keys=True, separators=(',', ':')) + '\n').encode()
+        with registry.acquire(menu_recovery=True) as handle:
+            handle.create(registry.MENU_METADATA, metadata)
+        with registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.menu_names(), {registry.MENU_PREPARE, registry.MENU_METADATA})
+        (self.area / registry.MENU_METADATA).write_bytes(b'{}\n')
+        with self.assertRaises(registry.RegistryError):
+            registry.acquire()
+
     def test_inspect_does_not_lock_create_or_modify_records(self):
         self.assertEqual(registry.inspect(), {'status': 'absent'})
         with registry.initialize() as handle:

@@ -5,6 +5,7 @@ the foundation lock are coordinated. An incomplete registry is never adopted
 or removed automatically.
 """
 import json
+import hashlib
 import os
 import stat
 
@@ -21,10 +22,16 @@ COMMITTED = 'operation.committed'
 # best-effort pending cleanup failed (P + new C).
 TRANSITION = 'operation.transition'
 CANDIDATE_PENDING = 'operation.candidate-pending'
+BASIC_PENDING = 'operation.basic-pending'
+CANDIDATE_CANCEL = 'operation.candidate-cancel'
 ENTRY_PLACED = 'operation.entry-placed'
 UPDATE_STAGED = 'operation.update-staged'
 UNINSTALL_FORWARDER = 'operation.uninstall-forwarder'
-OPERATION_RECORDS = frozenset({PENDING, COMMITTED, TRANSITION, CANDIDATE_PENDING, ENTRY_PLACED,
+MENU_PREPARE = 'menu-prepare.json'
+MENU_METADATA = 'menu-metadata.json'
+MENU_REMOVE = 'menu-remove.json'
+MENU_RECORDS = frozenset({MENU_PREPARE, MENU_METADATA, MENU_REMOVE})
+OPERATION_RECORDS = frozenset({PENDING, COMMITTED, TRANSITION, CANDIDATE_PENDING, BASIC_PENDING, CANDIDATE_CANCEL, ENTRY_PLACED,
                                UPDATE_STAGED, UNINSTALL_FORWARDER})
 # Immutable MIME snapshots are deliberately kept beside, but separate from,
 # the operation journal.  ``names()`` continues to expose only operation
@@ -50,7 +57,7 @@ ALL_MIME_RECORDS = MIME_RECORDS | {MIME_NEXT_METADATA, MIME_DEFAULT_PREPARE,
                                    MIME_DEFAULT_APPLIED, MIME_DEFAULT_METADATA, MIME_DEFAULT_SOURCE,
                                    MIME_REBIND, MIME_OLD_METADATA,
                                    DESKTOP_PREPARE, DESKTOP_METADATA}
-RECORD_FILES = OPERATION_RECORDS | ALL_MIME_RECORDS
+RECORD_FILES = OPERATION_RECORDS | ALL_MIME_RECORDS | MENU_RECORDS
 MAX_RECORD_BYTES = 1024 * 1024
 
 
@@ -96,6 +103,12 @@ def _operation_mime_reference(directory):
 
 
 def _snapshot(parent, registry, lock_fd):
+    current_parent = foundation._parent()
+    try:
+        if not foundation._same(os.fstat(parent), os.fstat(current_parent)):
+            raise RegistryError('管理領域の親が置換されました')
+    finally:
+        os.close(current_parent)
     registry_info = _registry_info(registry)
     anchor = foundation._open_anchor(parent)
     try:
@@ -116,11 +129,13 @@ def _snapshot(parent, registry, lock_fd):
 
 class RegistryHandle:
     """Owns the foundation lock and pinned registry and parent descriptors."""
-    def __init__(self, parent, registry, lock_fd, record, *, linked_recovery=False, exclusive=True, mime_recovery=False):
+    def __init__(self, parent, registry, lock_fd, record, *, linked_recovery=False, exclusive=True,
+                 mime_recovery=False, menu_recovery=False):
         self.parent, self.registry, self.lock_fd, self.record = parent, registry, lock_fd, record
         self.linked_recovery = linked_recovery
         self.exclusive = exclusive
         self.mime_recovery = mime_recovery
+        self.menu_recovery = menu_recovery
 
     def _require_exclusive(self):
         if not self.exclusive:
@@ -145,6 +160,42 @@ class RegistryHandle:
                            ((3, 'restored'), (6, 'settings-restored')))):
                     raise RegistryError('参照されたMIME復旧記録を検証できないため操作を停止します')
             operation_names = foundation._entries(self.registry) & OPERATION_RECORDS
+            menu_names = foundation._entries(self.registry) & MENU_RECORDS
+            if menu_names and not self.menu_recovery:
+                if menu_names != {MENU_PREPARE, MENU_METADATA}:
+                    raise RegistryError('未完了のメニュー操作があります')
+                raw = {}
+                for name in (MENU_PREPARE, MENU_METADATA):
+                    menu_fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                      dir_fd=self.registry)
+                    try:
+                        before = foundation._regular(menu_fd)
+                        data = os.read(menu_fd, MAX_RECORD_BYTES + 1)
+                        after = foundation._regular(menu_fd)
+                        named = os.stat(name, dir_fd=self.registry, follow_symlinks=False)
+                        stamp = lambda item: (item.st_dev, item.st_ino, item.st_mode, item.st_uid,
+                                              item.st_nlink, item.st_size, item.st_mtime_ns, item.st_ctime_ns)
+                        if (len(data) > MAX_RECORD_BYTES or len(data) != before.st_size
+                                or stamp(before) != stamp(after) or stamp(after) != stamp(named)):
+                            raise RegistryError('メニュー記録が変更されました')
+                        raw[name] = data
+                    finally:
+                        os.close(menu_fd)
+                prepare = json.loads(raw[MENU_PREPARE], object_pairs_hook=foundation._unique_pairs)
+                metadata = json.loads(raw[MENU_METADATA], object_pairs_hook=foundation._unique_pairs)
+                canonical = lambda value: (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode()
+                if (not isinstance(prepare, dict) or not isinstance(metadata, dict)
+                        or raw[MENU_PREPARE] != canonical(prepare) or raw[MENU_METADATA] != canonical(metadata)
+                        or type(prepare.get('schema')) is not int or prepare['schema'] != 1
+                        or type(metadata.get('schema')) is not int or metadata['schema'] != 1
+                        or metadata.get('prepare_sha256') != hashlib.sha256(raw[MENU_PREPARE]).hexdigest()):
+                    raise RegistryError('メニュー記録が一致しません')
+                import menu_registration
+                try:
+                    menu_registration._check_pair(raw[MENU_PREPARE], prepare, metadata)
+                except (foundation.installation_paths.InstallationPathError,
+                        menu_registration.installation_launch.LaunchError) as error:
+                    raise RegistryError(f'メニュー項目を検証できません: {error}') from error
             linked = []
             for name in foundation._entries(self.registry) & RECORD_FILES:
                 fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -210,6 +261,10 @@ class RegistryHandle:
         """
         self.validate()
         return foundation._entries(self.registry) & ALL_MIME_RECORDS
+
+    def menu_names(self):
+        self.validate()
+        return foundation._entries(self.registry) & MENU_RECORDS
 
     def create(self, name, data):
         """Exclusively create and sync a record; preserve partial failures."""
@@ -343,6 +398,20 @@ class RegistryHandle:
         except (OSError, foundation.FoundationError) as error:
             raise RegistryError(f'操作記録を削除できません: {error}') from error
 
+    def remove_menu(self, name, expected):
+        """Remove an authenticated menu record only during menu recovery."""
+        self._require_exclusive()
+        if not self.menu_recovery or name not in MENU_RECORDS or self.read(name) != expected:
+            raise RegistryError('削除対象のメニュー記録が一致しません')
+        try:
+            self.validate()
+            if self.read(name) != expected:
+                raise RegistryError('メニュー記録が変更されました')
+            os.unlink(name, dir_fd=self.registry)
+            os.fsync(self.registry)
+        except (OSError, foundation.FoundationError) as error:
+            raise RegistryError(f'メニュー記録を削除できません: {error}') from error
+
     def remove_mime(self, name, expected):
         """Remove one verified auxiliary record only during MIME finalization."""
         self._require_exclusive()
@@ -407,7 +476,7 @@ class RegistryHandle:
         self.close()
 
 
-def _open(*, create, linked_recovery=False, exclusive=True, mime_recovery=False):
+def _open(*, create, linked_recovery=False, exclusive=True, mime_recovery=False, menu_recovery=False):
     parent = registry = lock_fd = None
     try:
         lock_fd = foundation.acquire(exclusive=exclusive)
@@ -437,7 +506,7 @@ def _open(*, create, linked_recovery=False, exclusive=True, mime_recovery=False)
             if current != record or not foundation._same(initial, current_info):
                 raise RegistryError('管理記録が変更されました')
         handle = RegistryHandle(parent, registry, lock_fd, record, linked_recovery=linked_recovery,
-                                exclusive=exclusive, mime_recovery=mime_recovery)
+                                exclusive=exclusive, mime_recovery=mime_recovery, menu_recovery=menu_recovery)
         handle.validate()
         parent = registry = lock_fd = None
         return handle
@@ -454,9 +523,9 @@ def initialize():
     return _open(create=True)
 
 
-def acquire(*, shared=False, mime_recovery=False):
+def acquire(*, shared=False, mime_recovery=False, menu_recovery=False):
     """Open an already initialized registry without creating or repairing it."""
-    return _open(create=False, exclusive=not shared, mime_recovery=mime_recovery)
+    return _open(create=False, exclusive=not shared, mime_recovery=mime_recovery, menu_recovery=menu_recovery)
 
 
 def recover_first_commit(expected_data=None, *, validate=None):

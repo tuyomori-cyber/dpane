@@ -60,6 +60,24 @@ class MimeRecoveryTests(unittest.TestCase):
         desktop = patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop')
         desktop.start(); self.addCleanup(desktop.stop)
 
+    def test_group_writable_mime_refuses_known_other_member_and_acl(self):
+        target = self.config / 'mimeapps.list'
+        original = b'[Default Applications]\ninode/directory=other.desktop;\n'
+        target.write_bytes(original)
+        target.chmod(0o664)
+        directory = os.open(self.config, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            other = SimpleNamespace(pw_gid=target.stat().st_gid, pw_uid=os.getuid() + 1)
+            with patch.object(installation_paths.pwd, 'getpwall', return_value=[other]):
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery._read(directory)
+            subprocess.run(['setfacl', '-m', f'u:{os.getuid()}:rw', str(target)], check=True)
+            with self.assertRaises(mime_recovery.MimeRecoveryError):
+                mime_recovery._read(directory)
+            self.assertEqual(target.read_bytes(), original)
+        finally:
+            os.close(directory)
+
     def test_target_snapshot_is_bound_and_later_unrelated_change_stops_recovery(self):
         target = self.config / 'mimeapps.list'
         before = b'[Default Applications]\ninode/directory=thunar.desktop;\ntext/plain=editor.desktop;\n'

@@ -36,7 +36,7 @@ def _read_candidate_requirements(payload_source, version):
     This is a preliminary snapshot. Callers must bind it to the inspected
     payload and repeat the check at the mutation boundary.
     """
-    directory = installation_paths.open_existing_directory(payload_source)
+    directory = installation_paths.open_source_directory(payload_source)
     try:
         info, _, data = installation_launch._file(directory, _CANDIDATE_REQUIREMENTS,
                                                   limit=16384)
@@ -53,9 +53,9 @@ def _candidate_snapshot(payload_source, entry_source, version):
     requirements = _read_candidate_requirements(payload_source, version)
     manifests = []
     for path in (payload_source, entry_source):
-        directory = installation_paths.open_existing_directory(path)
+        directory = installation_paths.open_source_directory(path)
         try:
-            manifests.append(installation_launch._manifest(directory))
+            manifests.append(installation_launch._manifest(directory, source=True))
         finally:
             os.close(directory)
     for manifest in manifests:
@@ -98,7 +98,7 @@ def _uninstall_forwarder_record(pending, parent_fd, info):
 
 def _copy_tree(source, parent_fd, target):
     """Copy a verified ordinary-file tree under a pinned target parent."""
-    source_fd = installation_paths.open_existing_directory(source)
+    source_fd = installation_paths.open_source_directory(source)
     target_fd = None
     try:
         os.mkdir(target, 0o700, dir_fd=parent_fd)
@@ -114,6 +114,12 @@ def _copy_tree(source, parent_fd, target):
                     try:
                         if not _same(info, os.fstat(child_src)):
                             raise InstallationError('配布元ディレクトリが置換されました')
+                        source_info = os.fstat(child_src)
+                        mode = stat.S_IMODE(source_info.st_mode)
+                        if source_info.st_uid != os.getuid() or mode & 0o002:
+                            raise InstallationError('配布元ディレクトリの所有者または権限が不正です')
+                        if mode & 0o020:
+                            installation_paths._check_shared_group(child_src, source_info)
                         copy_children(child_src, child_dst)
                         os.fsync(child_dst)
                     finally:
@@ -134,7 +140,12 @@ def _copy_tree(source, parent_fd, target):
                             data = os.read(source_file, 65536)
                             if not data:
                                 break
-                            os.write(target_file, data)
+                            remaining = memoryview(data)
+                            while remaining:
+                                written = os.write(target_file, remaining)
+                                if written <= 0:
+                                    raise InstallationError('配布候補を完全に書き込めません')
+                                remaining = remaining[written:]
                         os.fsync(target_file)
                         if not _same(source_info, os.fstat(source_file)):
                             raise InstallationError('読込み中に配布元ファイルが変更されました')
@@ -171,7 +182,12 @@ def _write_new(parent_fd, name, data, mode):
                  mode, dir_fd=parent_fd)
     try:
         os.fchmod(fd, mode)
-        os.write(fd, data)
+        remaining = memoryview(data)
+        while remaining:
+            written = os.write(fd, remaining)
+            if written <= 0:
+                raise InstallationError('配置ファイルを完全に書き込めません')
+            remaining = remaining[written:]
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -184,10 +200,112 @@ class FormalInstaller:
         self.payload_source = Path(payload_source)
         self.entry_source = Path(entry_source)
 
+    def _verify_menu(self, handle):
+        import menu_registration
+        if handle.menu_names():
+            menu_registration.verify(handle)
+
     def install_with_candidate(self, version):
         """Complete initial placement only after candidate registration succeeds."""
         self.install(version, candidate_required=True)
         self.resume_candidate_install()
+
+    def install_basic(self, version):
+        """Install without a MIME association and register a menu entry."""
+        self.install(version, basic_required=True)
+        self.resume_basic_menu()
+
+    def resume_basic_menu(self):
+        """Finish a verified basic placement and its menu-only entry."""
+        import menu_registration
+        try:
+            with installation_registry.acquire(mime_recovery=True, menu_recovery=True) as handle:
+                names = handle.names()
+                if names == {installation_registry.COMMITTED, installation_registry.PENDING,
+                             installation_registry.BASIC_PENDING}:
+                    committed = handle.read(installation_registry.COMMITTED)
+                    pending = handle.read(installation_registry.PENDING)
+                    marker = handle.read(installation_registry.BASIC_PENDING)
+                    layout = installation_paths.release_layout()
+                    record = installation_operation.parse(committed[0], parent=layout.parent,
+                                                          forwarder_dir=layout.forwarder_dir)
+                    expected = (json.dumps(menu_registration.basic_marker(committed[0], record),
+                                           sort_keys=True, separators=(',', ':')) + '\n').encode()
+                    if pending[0] != committed[0] or marker[0] != expected:
+                        raise InstallationError('基本導入の確定記録が一致しません')
+                    handle.remove(installation_registry.PENDING, pending)
+                if handle.names() != {installation_registry.COMMITTED, installation_registry.BASIC_PENDING}:
+                    raise InstallationError('基本導入の未完了記録がありません')
+                marker = handle.read(installation_registry.BASIC_PENDING)
+                menu_registration.register(handle)
+                if handle.read(installation_registry.BASIC_PENDING) != marker:
+                    raise InstallationError('基本導入の未完了記録が変更されました')
+                handle.remove(installation_registry.BASIC_PENDING, marker)
+        except (OSError, ValueError, installation_registry.RegistryError,
+                installation_paths.InstallationPathError, installation_launch.LaunchError,
+                installation_entry.EntryError, installation_operation.OperationRecordError,
+                menu_registration.MenuError, InstallationError) as error:
+            raise InstallationError(f'基本導入のメニュー登録を停止しました: {error}') from error
+
+    def register_candidate(self):
+        """Explicitly register or resume a directory candidate for an installed app."""
+        import candidate_desktop
+        import menu_registration
+        import mime_recovery
+        from mime_restore_plan import plan_candidate_association
+        desktop = {installation_registry.DESKTOP_PREPARE, installation_registry.DESKTOP_METADATA}
+        base = {installation_registry.MIME_BEFORE, installation_registry.MIME_PREPARE,
+                installation_registry.MIME_APPLIED}
+        try:
+            for _ in range(8):
+                action = None
+                with installation_registry.acquire(mime_recovery=True) as handle:
+                    self._verify_menu(handle)
+                    if handle.names() != {installation_registry.COMMITTED}:
+                        raise InstallationError('候補登録前の配置が未完了です')
+                    if handle.menu_names():
+                        menu_registration.verify(handle)
+                    names = handle.mime_names()
+                    if not names:
+                        if not handle.menu_names():
+                            raise InstallationError('候補登録には基本導入のメニューが必要です')
+                        candidate_desktop._prepare(handle)
+                    elif names == {installation_registry.DESKTOP_PREPARE}:
+                        candidate_desktop._create(handle)
+                    elif names == desktop:
+                        candidate_desktop._validate_candidate(handle)
+                        target = mime_recovery._open_target(mime_recovery._target_directory())
+                        try:
+                            planned = plan_candidate_association(mime_recovery._read(target),
+                                                                 mime_recovery.DESKTOP_ID)
+                        finally:
+                            os.close(target)
+                        action = ('begin', planned)
+                    elif names == desktop | base:
+                        action = ('apply', None)
+                    elif names == desktop | base | {installation_registry.MIME_METADATA}:
+                        mime_recovery.validate_for_launch(handle)
+                        _, metadata = mime_recovery._load_json(handle, installation_registry.MIME_METADATA)
+                        applied = handle.read(installation_registry.MIME_APPLIED)
+                        candidate_desktop._validate_candidate(handle, after_config=applied[0],
+                            after_identity=metadata['applied_identity'], metadata_ready=True, active=True)
+                        return
+                    else:
+                        if desktop <= names:
+                            mime_recovery.validate_for_launch(handle)
+                            return
+                        raise InstallationError('候補登録の中断状態を自動的に再開できません')
+                if action and action[0] == 'begin':
+                    mime_recovery.begin(planned=action[1], candidate=True, _candidate_registration=True,
+                                        _separate_candidate=True)
+                elif action and action[0] == 'apply':
+                    mime_recovery.apply_planned(_candidate_registration=True, _separate_candidate=True)
+            raise InstallationError('候補登録を完了できませんでした')
+        except (OSError, ValueError, installation_registry.RegistryError,
+                installation_paths.InstallationPathError, installation_launch.LaunchError,
+                installation_entry.EntryError, installation_operation.OperationRecordError,
+                menu_registration.MenuError, mime_recovery.MimeRecoveryError, InstallationError) as error:
+            raise InstallationError(f'候補登録を停止しました: {error}') from error
 
     def resume_candidate_install(self):
         """Resume only complete, independently verified candidate stages."""
@@ -201,6 +319,7 @@ class FormalInstaller:
             for _ in range(8):
                 action = None
                 with installation_registry.acquire(mime_recovery=True) as handle:
+                    self._verify_menu(handle)
                     if handle.names() == {installation_registry.COMMITTED, installation_registry.PENDING,
                                           installation_registry.CANDIDATE_PENDING}:
                         if handle.read(installation_registry.PENDING)[0] != handle.read(installation_registry.COMMITTED)[0]:
@@ -239,10 +358,11 @@ class FormalInstaller:
                 installation_paths.InstallationPathError) as error:
             raise InstallationError(f'候補登録を停止しました: {error}') from error
 
-    def install(self, version, *, candidate_required=False):
+    def install(self, version, *, candidate_required=False, basic_required=False):
         """Stage an install; a required candidate leaves an incomplete marker."""
         layout = installation_paths.release_layout()
-        if type(candidate_required) is not bool:
+        if (type(candidate_required) is not bool or type(basic_required) is not bool
+                or (candidate_required and basic_required)):
             raise InstallationError('候補登録の要否が不正です')
         config_directory = str(installation_paths.initial_config_directory())
         try:
@@ -250,7 +370,8 @@ class FormalInstaller:
             candidate_snapshot = _candidate_snapshot(self.payload_source, self.entry_source, version)
             # These are shared parents only; they do not grant authority over
             # the three managed names created below.
-            installation_paths.prepare_shared_directories(layout.home, ('.local', 'state'))
+            installation_paths.prepare_shared_directories(layout.home, ('.local', 'state'),
+                                                          shared_paths=installation_paths.release_shared_paths())
             parent_fd, forwarder_fd = installation_paths.prepare_release_parents()
         except (OSError, ValueError, installation_paths.InstallationPathError,
                 installation_launch.LaunchError) as error:
@@ -264,7 +385,8 @@ class FormalInstaller:
                 os.close(lock_fd)
             with installation_registry.initialize() as handle:
                 self._install_locked(handle, layout, parent_fd, forwarder_fd, version, config_directory,
-                                     candidate_snapshot, candidate_required=candidate_required)
+                                     candidate_snapshot, candidate_required=candidate_required,
+                                     basic_required=basic_required)
         except (OSError, ValueError, installation_registry.RegistryError,
                 installation_foundation.FoundationError,
                 installation_paths.InstallationPathError, installation_launch.LaunchError,
@@ -286,28 +408,32 @@ class FormalInstaller:
                     not in ((3, 'restored'), (6, 'settings-restored')))):
             raise InstallationError('完了したアンインストールを確認できません')
 
-    def reinstall(self, version):
+    def reinstall(self, version, *, basic_required=False):
         """Explicitly reinstall after a verified completed uninstall."""
+        if type(basic_required) is not bool:
+            raise InstallationError('基本導入の指定が不正です')
         layout = installation_paths.release_layout()
         try:
             snapshot = _candidate_snapshot(self.payload_source, self.entry_source, version)
             with installation_registry.acquire(mime_recovery=True) as handle:
-                if handle.names() != {installation_registry.COMMITTED} or handle.mime_names():
+                self._verify_menu(handle)
+                if (handle.names() != {installation_registry.COMMITTED} or handle.mime_names()
+                        or handle.menu_names()):
                     raise InstallationError('再インストール前の記録が未完了です')
                 committed = handle.read(installation_registry.COMMITTED)
                 old = installation_operation.parse(committed[0], parent=layout.parent,
                                                    forwarder_dir=layout.forwarder_dir)
                 self._validate_uninstalled_record(old, layout)
                 installation_settings.validate_existing(old['config_directory'])
-                parent_fd = installation_paths.open_existing_directory(layout.parent)
+                parent_fd = installation_paths.open_release_directory(layout.parent)
                 try:
-                    forwarder_fd = installation_paths.open_existing_directory(layout.forwarder_dir)
+                    forwarder_fd = installation_paths.open_release_directory(layout.forwarder_dir)
                 except BaseException:
                     os.close(parent_fd)
                     raise
                 try:
-                    installation_paths.verify_directory_path(layout.parent, parent_fd)
-                    installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
+                    installation_paths.verify_release_directory_path(layout.parent, parent_fd)
+                    installation_paths.verify_release_directory_path(layout.forwarder_dir, forwarder_fd)
                     if (any(name in os.listdir(parent_fd) for name in ('entry', 'runtime'))
                             or 'dpane' in os.listdir(forwarder_fd)):
                         raise InstallationError('既存の配置物を採用できません')
@@ -325,12 +451,14 @@ class FormalInstaller:
                     marker = (json.dumps({'schema': 2, 'install_sha256': hashlib.sha256(pending_bytes).hexdigest(),
                                           'previous_sha256': previous}, sort_keys=True, separators=(',', ':')) + '\n').encode()
                     handle.create(installation_registry.PENDING, pending_bytes)
-                    handle.create(installation_registry.CANDIDATE_PENDING, marker)
+                    marker_name = (installation_registry.BASIC_PENDING if basic_required
+                                   else installation_registry.CANDIDATE_PENDING)
+                    handle.create(marker_name, marker)
                     pending = handle.read(installation_registry.PENDING)
                     if pending[0] != pending_bytes:
                         raise InstallationError('再インストール記録が変更されました')
                     self._populate_initial_install(handle, layout, parent_fd, forwarder_fd, value,
-                                                   pending, marker, committed)
+                                                   pending, marker, committed, marker_name=marker_name)
                 finally:
                     os.close(forwarder_fd)
                     os.close(parent_fd)
@@ -340,25 +468,33 @@ class FormalInstaller:
                 installation_operation.OperationRecordError, installation_settings.SettingsError,
                 InstallationError) as error:
             raise InstallationError(f'再インストールを停止しました: {error}') from error
-        self.resume_candidate_install()
+        if basic_required:
+            self.resume_basic_menu()
+        else:
+            self.resume_candidate_install()
 
     def resume_install(self):
-        """Resume an untouched or completely placed candidate-required install."""
+        """Resume a verified candidate-required or basic initial placement."""
         layout = installation_paths.release_layout()
         try:
             with installation_registry.acquire(mime_recovery=True) as handle:
+                self._verify_menu(handle)
                 names = handle.names()
                 entry_placed = installation_registry.ENTRY_PLACED in names
                 base_names = names - {installation_registry.ENTRY_PLACED}
-                if (base_names not in ({installation_registry.PENDING, installation_registry.CANDIDATE_PENDING},
+                markers = base_names & {installation_registry.CANDIDATE_PENDING, installation_registry.BASIC_PENDING}
+                if len(markers) != 1:
+                    raise InstallationError('配置の再開に必要な記録が揃っていません')
+                marker_name = next(iter(markers))
+                if (base_names not in ({installation_registry.PENDING, marker_name},
                                        {installation_registry.COMMITTED, installation_registry.PENDING,
-                                        installation_registry.CANDIDATE_PENDING}) or handle.mime_names()):
+                                        marker_name}) or handle.mime_names()):
                     raise InstallationError('配置の再開に必要な記録が揃っていません')
                 pending = handle.read(installation_registry.PENDING)
                 record = installation_operation.parse(pending[0], parent=layout.parent,
                                                        forwarder_dir=layout.forwarder_dir)
                 committed = None
-                if base_names == {installation_registry.PENDING, installation_registry.CANDIDATE_PENDING}:
+                if base_names == {installation_registry.PENDING, marker_name}:
                     if record['operation'] != 'install' or record['previous'] is not None:
                         raise InstallationError('初回配置の操作記録が不正です')
                     marker_value = {'schema': 1, 'install_sha256': hashlib.sha256(pending[0]).hexdigest()}
@@ -385,11 +521,11 @@ class FormalInstaller:
                         or record['runtime_files'] != runtime_files
                         or record['contract']['entry_files'] != entry_files
                         or record['forwarder'] != _forwarder_record(layout.parent)
-                        or handle.read(installation_registry.CANDIDATE_PENDING)[0] != marker):
+                        or handle.read(marker_name)[0] != marker):
                     raise InstallationError('配置記録と配布候補が一致しません')
-                parent_fd = installation_paths.open_existing_directory(layout.parent)
+                parent_fd = installation_paths.open_release_directory(layout.parent)
                 try:
-                    forwarder_fd = installation_paths.open_existing_directory(layout.forwarder_dir)
+                    forwarder_fd = installation_paths.open_release_directory(layout.forwarder_dir)
                 except BaseException:
                     os.close(parent_fd)
                     raise
@@ -400,13 +536,14 @@ class FormalInstaller:
                                'dpane' in os.listdir(forwarder_fd))
                     if present == (set(), False) and not entry_placed:
                         self._populate_initial_install(handle, layout, parent_fd, forwarder_fd, record,
-                                                       pending, marker, committed)
+                                                       pending, marker, committed, marker_name=marker_name)
                     elif present == ({'entry'}, False) and entry_placed:
                         self._populate_initial_install(handle, layout, parent_fd, forwarder_fd, record,
-                                                       pending, marker, committed, entry_placed=True)
+                                                       pending, marker, committed, entry_placed=True,
+                                                       marker_name=marker_name)
                     elif present == ({'entry', 'runtime'}, True) and not entry_placed:
                         self._resume_complete_initial(handle, layout, parent_fd, forwarder_fd, record,
-                                                      pending, marker, committed)
+                                                      pending, marker, committed, marker_name=marker_name)
                     else:
                         raise InstallationError('部分配置は自動再開できません')
                 finally:
@@ -418,20 +555,23 @@ class FormalInstaller:
                 installation_operation.OperationRecordError, installation_settings.SettingsError,
                 InstallationError) as error:
             raise InstallationError(f'配置の再開を停止しました: {error}') from error
-        self.resume_candidate_install()
+        if marker_name == installation_registry.BASIC_PENDING:
+            self.resume_basic_menu()
+        else:
+            self.resume_candidate_install()
 
     def _resume_complete_initial(self, handle, layout, parent_fd, forwarder_fd, record,
-                                 pending, marker, committed):
+                                 pending, marker, committed, *, marker_name=installation_registry.CANDIDATE_PENDING):
         """Resync a wholly verified placement before completing its journal."""
-        expected_names = {installation_registry.PENDING, installation_registry.CANDIDATE_PENDING}
+        expected_names = {installation_registry.PENDING, marker_name}
         if committed is not None:
             expected_names.add(installation_registry.COMMITTED)
         def check():
-            installation_paths.verify_directory_path(layout.parent, parent_fd)
-            installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
+            installation_paths.verify_release_directory_path(layout.parent, parent_fd)
+            installation_paths.verify_release_directory_path(layout.forwarder_dir, forwarder_fd)
             if (handle.names() != expected_names or handle.mime_names()
                     or handle.read(installation_registry.PENDING) != pending
-                    or handle.read(installation_registry.CANDIDATE_PENDING)[0] != marker
+                    or handle.read(marker_name)[0] != marker
                     or (committed is not None and handle.read(installation_registry.COMMITTED) != committed)):
                 raise InstallationError('配置の再開中に記録が変更されました')
             installation_entry.validate_recorded_entry(layout.parent / 'entry', record['contract'])
@@ -497,8 +637,9 @@ class FormalInstaller:
             installation_launch._version(version)
             candidate_snapshot = _candidate_snapshot(self.payload_source, self.entry_source, version)
             with installation_registry.acquire(mime_recovery=True) as handle:
-                parent_fd = installation_paths.open_existing_directory(layout.parent)
-                forwarder_fd = installation_paths.open_existing_directory(layout.forwarder_dir)
+                self._verify_menu(handle)
+                parent_fd = installation_paths.open_release_directory(layout.parent)
+                forwarder_fd = installation_paths.open_release_directory(layout.forwarder_dir)
                 try:
                     self._update_locked(handle, layout, parent_fd, forwarder_fd, version, candidate_snapshot)
                 finally:
@@ -513,8 +654,8 @@ class FormalInstaller:
     def _uninstall_preflight(self, handle, layout, parent_fd, forwarder_fd, record, *, forwarder_missing=False):
         if record['operation'] == 'uninstall':
             raise InstallationError('既にアンインストールされています')
-        installation_paths.verify_directory_path(layout.parent, parent_fd)
-        installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
+        installation_paths.verify_release_directory_path(layout.parent, parent_fd)
+        installation_paths.verify_release_directory_path(layout.forwarder_dir, forwarder_fd)
         handle.validate()
         installation_entry.validate_recorded_entry(layout.parent / 'entry', record['contract'])
         installation_launch.validate_install_candidate(layout.parent / 'runtime',
@@ -534,18 +675,152 @@ class FormalInstaller:
         else:
             self._validate_forwarder(forwarder_fd, record['forwarder'])
 
+    def _uninstall_candidate_pending_locked(self, handle, layout):
+        """Cancel only an unstarted legacy candidate, then uninstall its placement."""
+        import candidate_desktop
+        import menu_registration
+        import mime_recovery
+        names = handle.names()
+        committed = handle.read(installation_registry.COMMITTED)
+        old = installation_operation.parse(committed[0], parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+        if old['mime_recovery'] is not None or handle.mime_names() or handle.menu_names():
+            raise InstallationError('候補登録に着手済みまたは不明な記録があります')
+        if old['operation'] == 'install' and old['previous'] is None:
+            marker_value = {'schema': 1, 'install_sha256': hashlib.sha256(committed[0]).hexdigest()}
+        elif old['operation'] == 'reinstall' and isinstance(old['previous'], dict):
+            marker_value = {'schema': 2, 'install_sha256': hashlib.sha256(committed[0]).hexdigest(),
+                            'previous_sha256': old['previous']['sha256']}
+        else:
+            raise InstallationError('候補待ち配置の来歴が不正です')
+        marker_bytes = (json.dumps(marker_value, sort_keys=True, separators=(',', ':')) + '\n').encode()
+        if installation_registry.CANDIDATE_CANCEL not in names:
+            if names != {installation_registry.COMMITTED, installation_registry.CANDIDATE_PENDING}:
+                raise InstallationError('候補待ち記録が不正です')
+            candidate_desktop._candidate_install_view(handle)
+            if handle.read(installation_registry.CANDIDATE_PENDING)[0] != marker_bytes:
+                raise InstallationError('候補待ち記録が一致しません')
+        elif names not in (
+                {installation_registry.COMMITTED, installation_registry.CANDIDATE_PENDING,
+                 installation_registry.CANDIDATE_CANCEL},
+                {installation_registry.COMMITTED, installation_registry.CANDIDATE_CANCEL},
+                {installation_registry.COMMITTED, installation_registry.CANDIDATE_CANCEL,
+                 installation_registry.PENDING},
+                {installation_registry.COMMITTED, installation_registry.CANDIDATE_CANCEL,
+                 installation_registry.PENDING, installation_registry.UNINSTALL_FORWARDER}):
+            raise InstallationError('候補待ち撤去の記録が不正です')
+        parent_fd = installation_paths.open_release_directory(layout.parent)
+        try:
+            forwarder_fd = installation_paths.open_release_directory(layout.forwarder_dir)
+        except BaseException:
+            os.close(parent_fd)
+            raise
+        try:
+            self._uninstall_preflight(handle, layout, parent_fd, forwarder_fd, old)
+            directory = menu_registration._apps_path()
+            boundary = directory
+            missing = []
+            while not os.path.lexists(boundary):
+                if boundary == boundary.parent:
+                    raise InstallationError('候補の親を確認できません')
+                missing.append(boundary.name)
+                boundary = boundary.parent
+            missing.reverse()
+            shared = installation_paths.xdg_shared_paths(directory)
+            apps = installation_paths.open_existing_directory(boundary, shared_paths=shared)
+            try:
+                app_info = os.fstat(apps)
+                environment = mime_recovery._environment()
+                intent = {'schema': 1, 'committed_sha256': hashlib.sha256(committed[0]).hexdigest(),
+                          'marker': marker_value, 'environment': environment,
+                          'desktop_directory': str(directory),
+                          'desktop_boundary': str(boundary), 'desktop_missing': missing,
+                          'desktop_parent_identity': [app_info.st_dev, app_info.st_ino]}
+                intent_bytes = (json.dumps(intent, sort_keys=True, separators=(',', ':')) + '\n').encode()
+                intent_record = None
+                def check():
+                    if (handle.read(installation_registry.COMMITTED) != committed or handle.mime_names()
+                            or handle.menu_names() or mime_recovery._environment() != environment
+                            or handle.read(installation_registry.CANDIDATE_CANCEL) != intent_record):
+                        raise InstallationError('候補待ち撤去中に記録または環境が変更されました')
+                    installation_paths.verify_directory_path(boundary, apps, shared_paths=shared)
+                    info = os.fstat(apps)
+                    if [info.st_dev, info.st_ino] != intent['desktop_parent_identity']:
+                        raise InstallationError('候補の親が置換されました')
+                    try:
+                        os.stat(missing[0] if missing else mime_recovery.DESKTOP_ID,
+                                dir_fd=apps, follow_symlinks=False)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise InstallationError('候補または未作成の親が現れました')
+                if installation_registry.CANDIDATE_CANCEL not in names:
+                    try:
+                        os.stat(missing[0] if missing else mime_recovery.DESKTOP_ID,
+                                dir_fd=apps, follow_symlinks=False)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise InstallationError('候補と同名の項目が存在します')
+                    handle.create(installation_registry.CANDIDATE_CANCEL, intent_bytes)
+                intent_record = handle.read(installation_registry.CANDIDATE_CANCEL)
+                if intent_record[0] != intent_bytes:
+                    raise InstallationError('候補取消し記録が一致しません')
+                check()
+                if installation_registry.CANDIDATE_PENDING in handle.names():
+                    marker = handle.read(installation_registry.CANDIDATE_PENDING)
+                    if marker[0] != marker_bytes:
+                        raise InstallationError('候補待ち記録が変更されました')
+                    handle.remove(installation_registry.CANDIDATE_PENDING, marker)
+                versions = dict(old['retained'])
+                versions[old['contract']['version']] = old['runtime_files']
+                value = dict(old, operation='uninstall', prune=None,
+                             uninstall={'versions': versions, 'entry_files': old['contract']['entry_files'],
+                                        'forwarder': old['forwarder']},
+                             previous={'sha256': installation_operation.previous_digest(committed[0])})
+                installation_operation.validate(value, parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+                pending_bytes = (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode()
+                if installation_registry.PENDING not in handle.names():
+                    check()
+                    handle.create(installation_registry.PENDING, pending_bytes)
+                pending = handle.read(installation_registry.PENDING)
+                if pending[0] != pending_bytes:
+                    raise InstallationError('撤去前記録が一致しません')
+                self._validate_forwarder(forwarder_fd, old['forwarder'])
+                forwarder_info, _, _ = installation_launch._file(forwarder_fd, 'dpane')
+                forwarder_bytes = _uninstall_forwarder_record(pending[0], forwarder_fd, forwarder_info)
+                if installation_registry.UNINSTALL_FORWARDER not in handle.names():
+                    handle.create(installation_registry.UNINSTALL_FORWARDER, forwarder_bytes)
+                forwarder_record = handle.read(installation_registry.UNINSTALL_FORWARDER)
+                if forwarder_record[0] != forwarder_bytes:
+                    raise InstallationError('転送ファイルの撤去前記録が一致しません')
+                check()
+                self._uninstall_preflight(handle, layout, parent_fd, forwarder_fd, old)
+                handle.remove(installation_registry.CANDIDATE_CANCEL, intent_record)
+                self._remove_uninstall_targets(handle, layout, parent_fd, forwarder_fd, old, committed,
+                                               pending, forwarder_record)
+            finally:
+                os.close(apps)
+        finally:
+            os.close(forwarder_fd)
+            os.close(parent_fd)
+
     def uninstall(self):
         """Restore the candidate and remove only the recorded installation."""
         import mime_recovery
+        import menu_registration
         layout = installation_paths.release_layout()
         restored = False
         try:
-            with installation_registry.acquire(mime_recovery=True) as handle:
+            with installation_registry.acquire(mime_recovery=True, menu_recovery=True) as handle:
+                if handle.names() & {installation_registry.CANDIDATE_PENDING,
+                                     installation_registry.CANDIDATE_CANCEL}:
+                    self._uninstall_candidate_pending_locked(handle, layout)
+                    return 'no-candidate'
                 if handle.names() != {installation_registry.COMMITTED}:
                     raise InstallationError('未完了または不明な操作記録があります')
-                parent_fd = installation_paths.open_existing_directory(layout.parent)
+                parent_fd = installation_paths.open_release_directory(layout.parent)
                 try:
-                    forwarder_fd = installation_paths.open_existing_directory(layout.forwarder_dir)
+                    forwarder_fd = installation_paths.open_release_directory(layout.forwarder_dir)
                 except BaseException:
                     os.close(parent_fd)
                     raise
@@ -553,6 +828,13 @@ class FormalInstaller:
                     old = installation_operation.parse(handle.read(installation_registry.COMMITTED)[0],
                                                        parent=layout.parent, forwarder_dir=layout.forwarder_dir)
                     self._uninstall_preflight(handle, layout, parent_fd, forwarder_fd, old)
+                    menu_names = handle.menu_names()
+                    if menu_names == {installation_registry.MENU_PREPARE,
+                                      installation_registry.MENU_METADATA}:
+                        menu_registration.verify(handle)
+                    elif menu_names and (installation_registry.MENU_REMOVE not in menu_names
+                                         or handle.mime_names()):
+                        raise InstallationError('メニュー操作の未完了記録があります')
                     if handle.mime_names():
                         mime_recovery._require_enabled()
                         if not mime_recovery._is_candidate_journal(handle):
@@ -568,6 +850,8 @@ class FormalInstaller:
                                 not in ((3, 'restored'), (6, 'settings-restored')))):
                         raise InstallationError('候補取消しの完了を確認できません')
                     self._uninstall_preflight(handle, layout, parent_fd, forwarder_fd, old)
+                    if handle.menu_names():
+                        menu_registration.remove(handle)
                     versions = dict(old['retained'])
                     versions[old['contract']['version']] = old['runtime_files']
                     value = dict(old, operation='uninstall', prune=None,
@@ -606,6 +890,7 @@ class FormalInstaller:
         layout = installation_paths.release_layout()
         try:
             with installation_registry.acquire(mime_recovery=True) as handle:
+                self._verify_menu(handle)
                 names = handle.names()
                 required = {installation_registry.COMMITTED, installation_registry.PENDING}
                 if names not in (required, required | {installation_registry.UNINSTALL_FORWARDER}) or handle.mime_names():
@@ -626,9 +911,9 @@ class FormalInstaller:
                         (reference is not None and (reference['schema'], reference.get('phase'))
                          not in ((3, 'restored'), (6, 'settings-restored')))):
                     raise InstallationError('削除記録の前後関係が不正です')
-                parent_fd = installation_paths.open_existing_directory(layout.parent)
+                parent_fd = installation_paths.open_release_directory(layout.parent)
                 try:
-                    forwarder_fd = installation_paths.open_existing_directory(layout.forwarder_dir)
+                    forwarder_fd = installation_paths.open_release_directory(layout.forwarder_dir)
                 except BaseException:
                     os.close(parent_fd)
                     raise
@@ -671,8 +956,8 @@ class FormalInstaller:
     def _remove_uninstall_targets(self, handle, layout, parent_fd, forwarder_fd, old, committed, pending,
                                   forwarder_record=None, *, forwarder_missing=False):
         def check():
-            installation_paths.verify_directory_path(layout.parent, parent_fd)
-            installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
+            installation_paths.verify_release_directory_path(layout.parent, parent_fd)
+            installation_paths.verify_release_directory_path(layout.forwarder_dir, forwarder_fd)
             names = {installation_registry.COMMITTED, installation_registry.PENDING}
             if forwarder_record is not None:
                 names.add(installation_registry.UNINSTALL_FORWARDER)
@@ -841,8 +1126,9 @@ class FormalInstaller:
         layout = installation_paths.release_layout()
         try:
             with installation_registry.acquire(mime_recovery=True) as handle:
-                parent_fd = installation_paths.open_existing_directory(layout.parent)
-                forwarder_fd = installation_paths.open_existing_directory(layout.forwarder_dir)
+                self._verify_menu(handle)
+                parent_fd = installation_paths.open_release_directory(layout.parent)
+                forwarder_fd = installation_paths.open_release_directory(layout.forwarder_dir)
                 try:
                     self._prune_locked(handle, layout, parent_fd, forwarder_fd, version)
                 finally:
@@ -859,6 +1145,7 @@ class FormalInstaller:
         layout = installation_paths.release_layout()
         try:
             with installation_registry.acquire(mime_recovery=True) as handle:
+                self._verify_menu(handle)
                 if handle.names() != {'operation.committed', 'operation.pending'}:
                     raise InstallationError('旧版削除再開の対象ではありません')
                 committed = handle.read('operation.committed')
@@ -882,8 +1169,8 @@ class FormalInstaller:
                 if old['retained'].get(target) != files or value != expected:
                     raise InstallationError('旧版削除対象が確定記録と一致しません')
                 self._check_pending_candidate(handle, committed, pending)
-                parent_fd = installation_paths.open_existing_directory(layout.parent)
-                forwarder_fd = installation_paths.open_existing_directory(layout.forwarder_dir)
+                parent_fd = installation_paths.open_release_directory(layout.parent)
+                forwarder_fd = installation_paths.open_release_directory(layout.forwarder_dir)
                 try:
                     installation_entry.validate_recorded_entry(layout.parent / 'entry', old['contract'])
                     installation_launch.validate_install_candidate(layout.parent / 'runtime',
@@ -907,8 +1194,8 @@ class FormalInstaller:
                     self._validate_retained(layout, value)
                     installation_entry.validate_recorded_entry(layout.parent / 'entry', value['contract'])
                     self._validate_forwarder(forwarder_fd, value['forwarder'])
-                    installation_paths.verify_directory_path(layout.parent, parent_fd)
-                    installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
+                    installation_paths.verify_release_directory_path(layout.parent, parent_fd)
+                    installation_paths.verify_release_directory_path(layout.forwarder_dir, forwarder_fd)
                     if handle.read('operation.committed') != committed or handle.read('operation.pending') != pending:
                         raise InstallationError('操作記録が変更されました')
                     self._check_pending_candidate(handle, committed, pending)
@@ -926,6 +1213,7 @@ class FormalInstaller:
         layout = installation_paths.release_layout()
         try:
             with installation_registry.acquire(mime_recovery=True) as handle:
+                self._verify_menu(handle)
                 committed, pending, old, value = self._pending_update(handle, layout, allow_staged=True)
                 self._check_pending_candidate(handle, committed, pending)
                 runtime = layout.parent / 'runtime'
@@ -960,9 +1248,9 @@ class FormalInstaller:
         saved = handle.read(installation_registry.UPDATE_STAGED)
         stage = version + '.staging'
         with ExitStack() as stack:
-            parent = installation_paths.open_existing_directory(layout.parent)
+            parent = installation_paths.open_release_directory(layout.parent)
             stack.callback(os.close, parent)
-            forwarder = installation_paths.open_existing_directory(layout.forwarder_dir)
+            forwarder = installation_paths.open_release_directory(layout.forwarder_dir)
             stack.callback(os.close, forwarder)
             runtime = installation_launch._directory(parent, 'runtime')
             stack.callback(os.close, runtime)
@@ -990,7 +1278,7 @@ class FormalInstaller:
                 raise InstallationError('新版ステージの内容が一致しません')
             def check(*, stage_present=True):
                 self._check_prune_parents(layout, parent, runtime, versions)
-                installation_paths.verify_directory_path(layout.forwarder_dir, forwarder)
+                installation_paths.verify_release_directory_path(layout.forwarder_dir, forwarder)
                 if (handle.names() != {installation_registry.COMMITTED, installation_registry.PENDING,
                                        installation_registry.UPDATE_STAGED}
                         or handle.read(installation_registry.COMMITTED) != committed
@@ -1027,6 +1315,7 @@ class FormalInstaller:
         layout = installation_paths.release_layout()
         try:
             with installation_registry.acquire(mime_recovery=True) as handle:
+                self._verify_menu(handle)
                 if handle.names() != {installation_registry.PENDING, installation_registry.COMMITTED}:
                     raise InstallationError('確定後の後処理対象ではありません')
                 committed = handle.read(installation_registry.COMMITTED)
@@ -1035,16 +1324,16 @@ class FormalInstaller:
                     raise InstallationError('未完了記録と確定記録の来歴を確認できません')
                 record = installation_operation.parse(committed[0], parent=layout.parent,
                                                       forwarder_dir=layout.forwarder_dir)
-                parent_fd = installation_paths.open_existing_directory(layout.parent)
-                forwarder_fd = installation_paths.open_existing_directory(layout.forwarder_dir)
+                parent_fd = installation_paths.open_release_directory(layout.parent)
+                forwarder_fd = installation_paths.open_release_directory(layout.forwarder_dir)
                 try:
                     installation_entry.validate_recorded_entry(layout.parent / 'entry', record['contract'])
                     installation_launch.validate_install_candidate(
                         layout.parent / 'runtime', record['contract']['version'], record['runtime_files'])
                     self._validate_retained(layout, record)
                     self._validate_forwarder(forwarder_fd, record['forwarder'])
-                    installation_paths.verify_directory_path(layout.parent, parent_fd)
-                    installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
+                    installation_paths.verify_release_directory_path(layout.parent, parent_fd)
+                    installation_paths.verify_release_directory_path(layout.forwarder_dir, forwarder_fd)
                     if (handle.read(installation_registry.COMMITTED) != committed
                             or handle.read(installation_registry.PENDING) != pending):
                         raise InstallationError('後処理中に操作記録が変更されました')
@@ -1063,17 +1352,18 @@ class FormalInstaller:
         layout = installation_paths.release_layout()
         try:
             with installation_registry.acquire(mime_recovery=True) as handle:
+                self._verify_menu(handle)
                 committed, pending, old, value = self._pending_update(handle, layout)
                 self._check_pending_candidate(handle, committed, pending)
-                parent_fd = installation_paths.open_existing_directory(layout.parent)
-                forwarder_fd = installation_paths.open_existing_directory(layout.forwarder_dir)
+                parent_fd = installation_paths.open_release_directory(layout.parent)
+                forwarder_fd = installation_paths.open_release_directory(layout.forwarder_dir)
                 try:
                     installation_entry.validate_recorded_entry(layout.parent / 'entry', value['contract'])
                     self._validate_forwarder(forwarder_fd, value['forwarder'])
                     installation_launch.validate_install_candidate(
                         layout.parent / 'runtime', value['contract']['version'], value['runtime_files'])
                     self._validate_retained(layout, value)
-                    installation_paths.verify_directory_path(layout.parent, parent_fd)
+                    installation_paths.verify_release_directory_path(layout.parent, parent_fd)
                     if handle.read('operation.committed') != committed or handle.read('operation.pending') != pending:
                         raise InstallationError('操作記録が変更されました')
                     self._check_pending_candidate(handle, committed, pending)
@@ -1132,7 +1422,7 @@ class FormalInstaller:
             raise InstallationError('操作中に候補の記録が変更されました')
 
     def _check_prune_parents(self, layout, parent_fd, runtime_fd, versions_fd):
-        installation_paths.verify_directory_path(layout.parent, parent_fd)
+        installation_paths.verify_release_directory_path(layout.parent, parent_fd)
         for parent, name, child in ((parent_fd, 'runtime', runtime_fd),
                                     (runtime_fd, 'versions', versions_fd)):
             if not _same(os.fstat(child), os.stat(name, dir_fd=parent, follow_symlinks=False)):
@@ -1265,8 +1555,8 @@ class FormalInstaller:
                                                        old['runtime_files'])
         self._validate_retained(layout, old)
         self._validate_forwarder(forwarder_fd, old['forwarder'])
-        installation_paths.verify_directory_path(layout.parent, parent_fd)
-        installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
+        installation_paths.verify_release_directory_path(layout.parent, parent_fd)
+        installation_paths.verify_release_directory_path(layout.forwarder_dir, forwarder_fd)
         files = old['retained'][version]
         retained = dict(old['retained'])
         del retained[version]
@@ -1293,8 +1583,8 @@ class FormalInstaller:
         self._validate_retained(layout, value)
         installation_entry.validate_recorded_entry(layout.parent / 'entry', value['contract'])
         self._validate_forwarder(forwarder_fd, value['forwarder'])
-        installation_paths.verify_directory_path(layout.parent, parent_fd)
-        installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
+        installation_paths.verify_release_directory_path(layout.parent, parent_fd)
+        installation_paths.verify_release_directory_path(layout.forwarder_dir, forwarder_fd)
         if handle.read('operation.committed') != committed or handle.read('operation.pending')[0] != pending:
             raise InstallationError('操作記録が変更されました')
         if mime_names:
@@ -1386,8 +1676,8 @@ class FormalInstaller:
                                                        old['contract']['version'], old['runtime_files'])
         self._validate_retained(layout, old)
         self._validate_forwarder(forwarder_fd, old['forwarder'])
-        installation_paths.verify_directory_path(layout.parent, parent_fd)
-        installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
+        installation_paths.verify_release_directory_path(layout.parent, parent_fd)
+        installation_paths.verify_release_directory_path(layout.forwarder_dir, forwarder_fd)
         if _candidate_snapshot(self.payload_source, self.entry_source, version) != candidate_snapshot:
             raise InstallationError('配布候補が変更されました')
         _, runtime_files, entry_files = candidate_snapshot
@@ -1440,7 +1730,7 @@ class FormalInstaller:
         installation_launch.validate_install_candidate(layout.parent / 'runtime', version, runtime_files)
         installation_entry.validate_recorded_entry(layout.parent / 'entry', candidate)
         self._validate_forwarder(forwarder_fd, value['forwarder'])
-        installation_paths.verify_directory_path(layout.parent, parent_fd)
+        installation_paths.verify_release_directory_path(layout.parent, parent_fd)
         if (handle.read('operation.committed') != committed
                 or handle.read('operation.pending')[0] != pending):
             raise InstallationError('操作記録が変更されました')
@@ -1462,7 +1752,7 @@ class FormalInstaller:
         handle.commit_staged(handle.read('operation.pending'), committed)
 
     def _install_locked(self, handle, layout, parent_fd, forwarder_fd, version, config_directory,
-                        candidate_snapshot, *, candidate_required=False):
+                        candidate_snapshot, *, candidate_required=False, basic_required=False):
         if handle.names() or handle.mime_names():
             raise InstallationError('既存の操作記録を採用できません')
         managed = ('entry', 'runtime')
@@ -1485,24 +1775,26 @@ class FormalInstaller:
         pending = (json.dumps(record, sort_keys=True, separators=(',', ':')) + '\n').encode()
         handle.create('operation.pending', pending)
         candidate_marker = None
-        if candidate_required:
+        marker_name = installation_registry.BASIC_PENDING if basic_required else installation_registry.CANDIDATE_PENDING
+        if candidate_required or basic_required:
             candidate_marker = (json.dumps({'schema': 1, 'install_sha256': hashlib.sha256(pending).hexdigest()},
                                            sort_keys=True, separators=(',', ':')) + '\n').encode()
-            handle.create(installation_registry.CANDIDATE_PENDING, candidate_marker)
+            handle.create(marker_name, candidate_marker)
         pending_record = handle.read('operation.pending')
         if pending_record[0] != pending:
             raise InstallationError('初回配置の操作記録が変更されました')
         self._populate_initial_install(handle, layout, parent_fd, forwarder_fd, record,
-                                       pending_record, candidate_marker)
+                                       pending_record, candidate_marker, marker_name=marker_name)
 
     def _populate_initial_install(self, handle, layout, parent_fd, forwarder_fd, record,
-                                  pending, candidate_marker, committed=None, *, entry_placed=False):
+                                  pending, candidate_marker, committed=None, *, entry_placed=False,
+                                  marker_name=installation_registry.CANDIDATE_PENDING):
         version = record['contract']['version']
         runtime_files = record['runtime_files']
         contract = record['contract']
         names = {installation_registry.PENDING}
         if candidate_marker is not None:
-            names.add(installation_registry.CANDIDATE_PENDING)
+            names.add(marker_name)
         if committed is not None:
             names.add(installation_registry.COMMITTED)
         if entry_placed:
@@ -1511,10 +1803,10 @@ class FormalInstaller:
                 or (committed is not None and handle.read(installation_registry.COMMITTED) != committed)
                 or handle.read(installation_registry.PENDING) != pending
                 or (candidate_marker is not None and
-                    handle.read(installation_registry.CANDIDATE_PENDING)[0] != candidate_marker)):
+                    handle.read(marker_name)[0] != candidate_marker)):
             raise InstallationError('初回配置の未完了記録が変更されました')
-        installation_paths.verify_directory_path(layout.parent, parent_fd)
-        installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
+        installation_paths.verify_release_directory_path(layout.parent, parent_fd)
+        installation_paths.verify_release_directory_path(layout.forwarder_dir, forwarder_fd)
         present = {name for name in ('entry', 'runtime') if name in os.listdir(parent_fd)}
         if present != ({'entry'} if entry_placed else set()) or 'dpane' in os.listdir(forwarder_fd):
             raise InstallationError('既存の配置物を採用できません')
@@ -1569,11 +1861,11 @@ class FormalInstaller:
             os.close(runtime_fd)
         installation_entry.validate_recorded_entry(layout.parent / 'entry', contract)
         installation_launch.validate_install_candidate(layout.parent / 'runtime', version, runtime_files)
-        installation_paths.verify_directory_path(layout.parent, parent_fd)
-        installation_paths.verify_directory_path(layout.forwarder_dir, forwarder_fd)
+        installation_paths.verify_release_directory_path(layout.parent, parent_fd)
+        installation_paths.verify_release_directory_path(layout.forwarder_dir, forwarder_fd)
         if handle.read('operation.pending') != pending:
             raise InstallationError('操作前記録が変更されました')
-        if candidate_marker is not None and handle.read(installation_registry.CANDIDATE_PENDING)[0] != candidate_marker:
+        if candidate_marker is not None and handle.read(marker_name)[0] != candidate_marker:
             raise InstallationError('候補登録の未完了記録が変更されました')
         self._validate_forwarder(forwarder_fd, record['forwarder'])
         if committed is not None and handle.read(installation_registry.COMMITTED) != committed:

@@ -69,6 +69,37 @@ class InstallationSettingsTests(unittest.TestCase):
         with self.assertRaises(installation_settings.SettingsError):
             installation_settings.validate_existing(target)
 
+    def test_group_writable_existing_settings_are_read_without_chmod(self):
+        target = self.base / 'fixed-config' / 'dpane'
+        target.mkdir(parents=True, mode=0o700)
+        target.chmod(0o775)
+        settings = target / 'settings.json'
+        settings.write_text('{"startupPaneCount":3}', encoding='utf-8')
+        settings.chmod(0o664)
+        self.assertEqual(installation_settings.validate_existing(target), ('settings.json',))
+        self.assertEqual(settings.stat().st_mode & 0o777, 0o664)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o775)
+        settings.chmod(0o666)
+        with self.assertRaises(installation_settings.SettingsError):
+            installation_settings.validate_existing(target)
+        self.assertEqual(settings.read_text(), '{"startupPaneCount":3}')
+
+    def test_explicit_copy_from_group_writable_source_preserves_existing_destination(self):
+        self._write('settings.json', {'startupPaneCount': 3})
+        self.source.chmod(0o775)
+        (self.source / 'settings.json').chmod(0o664)
+        parent = self.base / 'fixed-config'
+        parent.mkdir(mode=0o700)
+        parent.chmod(0o775)
+        target = parent / 'dpane'
+        self.assertEqual(installation_settings.copy_explicit(self.source, target), ('settings.json',))
+        copied = target / 'settings.json'
+        self.assertEqual(copied.stat().st_mode & 0o777, 0o600)
+        with self.assertRaises(installation_settings.SettingsError):
+            installation_settings.copy_explicit(self.source, target)
+        self.assertEqual(json.loads(copied.read_text()), {'startupPaneCount': 3})
+        self.assertEqual((self.source / 'settings.json').stat().st_mode & 0o777, 0o664)
+
 
 if __name__ == '__main__':
     unittest.main()

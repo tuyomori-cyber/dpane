@@ -86,6 +86,296 @@ class FormalInstallationTests(unittest.TestCase):
             self.assertEqual(json.loads(handle.read('operation.committed')[0])['operation'], 'uninstall')
             self.assertEqual(handle.names(), {'operation.committed'})
 
+    def test_lifecycle_preserves_private_group_writable_shared_parents(self):
+        local = self.home / '.local'
+        local.mkdir(mode=0o700)
+        for name in ('lib', 'bin'):
+            (local / name).mkdir(mode=0o700)
+            (local / name).chmod(0o775)
+        neighbor = local / 'bin' / 'other-app'
+        neighbor.write_text('preserve')
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        self._update_candidate(installer, '1.1')
+        with patch.object(installer, '_remove_entry_tree', side_effect=OSError('interrupted')):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.uninstall()
+        installer.resume_unstarted_uninstall()
+        self.assertEqual(neighbor.read_text(), 'preserve')
+        for name in ('lib', 'bin'):
+            self.assertEqual((local / name).stat().st_mode & 0o777, 0o775)
+
+    def test_install_rejects_known_other_group_member_and_preserves_files(self):
+        local = self.home / '.local'
+        local.mkdir(mode=0o700)
+        lib = local / 'lib'
+        lib.mkdir(mode=0o700)
+        lib.chmod(0o775)
+        neighbor = lib / 'other-app'
+        neighbor.write_text('preserve')
+        other = SimpleNamespace(pw_gid=lib.stat().st_gid, pw_uid=os.getuid() + 1)
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        with patch.object(installation_paths.pwd, 'getpwall', return_value=[other]):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.install('1.0')
+        self.assertEqual(neighbor.read_text(), 'preserve')
+        self.assertFalse((lib / 'dpane').exists())
+
+    def test_group_writable_distribution_directories_are_copied_privately(self):
+        self.payload.chmod(0o775)
+        self.entry.chmod(0o775)
+        nested = self.payload / 'resources'
+        nested.mkdir(mode=0o700)
+        nested.chmod(0o775)
+        resource = nested / 'data'
+        resource.write_text('preserve')
+        resource.chmod(0o600)
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        installed = self.home / '.local/lib/dpane/runtime/versions/1.0/resources'
+        self.assertEqual(installed.stat().st_mode & 0o777, 0o700)
+        self.assertEqual((installed / 'data').read_text(), 'preserve')
+        self.assertEqual(nested.stat().st_mode & 0o777, 0o775)
+
+    def test_distribution_with_other_group_writer_is_not_adopted(self):
+        self.payload.chmod(0o775)
+        other = SimpleNamespace(pw_gid=self.payload.stat().st_gid, pw_uid=os.getuid() + 1)
+        with patch.object(installation_paths.pwd, 'getpwall', return_value=[other]):
+            with self.assertRaises(installation_install.InstallationError):
+                installation_install.FormalInstaller(self.payload, self.entry).install('1.0')
+        self.assertTrue((self.payload / 'dpane').exists())
+        self.assertFalse((self.home / '.local').exists())
+
+    def test_update_preserves_group_writable_existing_settings(self):
+        config = self.home / '.config'
+        config.mkdir(mode=0o700)
+        settings_dir = config / 'dpane'
+        settings_dir.mkdir(mode=0o700)
+        settings_dir.chmod(0o775)
+        settings = settings_dir / 'settings.json'
+        settings.write_text('{"startupPaneCount":3}')
+        settings.chmod(0o664)
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(config)}):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            installer.install('1.0')
+            self._update_candidate(installer, '1.1')
+        self.assertEqual(settings.read_text(), '{"startupPaneCount":3}')
+        self.assertEqual(settings.stat().st_mode & 0o777, 0o664)
+        self.assertEqual(settings_dir.stat().st_mode & 0o777, 0o775)
+
+    def test_basic_install_creates_menu_without_mime_and_uninstalls(self):
+        import menu_registration
+        data = Path(self.tmp.name) / 'data'
+        data.mkdir(mode=0o700)
+        with patch.dict(os.environ, {'HOME': str(self.home), 'XDG_DATA_HOME': str(data)}):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            installer.install_basic('1.0')
+            item = data / 'applications' / menu_registration.DESKTOP_ID
+            self.assertTrue(item.exists())
+            self.assertNotIn(b'MimeType=', item.read_bytes())
+            with installation_registry.acquire(shared=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED})
+                self.assertEqual(handle.mime_names(), set())
+                menu_registration.verify(handle)
+            self.assertEqual(installer.uninstall(), 'no-candidate')
+            self.assertFalse(item.exists())
+            installer.reinstall('1.0', basic_required=True)
+            self.assertTrue(item.exists())
+            with installation_registry.acquire(shared=True) as handle:
+                self.assertEqual(handle.mime_names(), set())
+
+    def test_basic_install_preserves_implicit_default_after_cache_refresh(self):
+        import menu_registration
+        root = Path(self.tmp.name)
+        config, data, system, cache = (root / name for name in ('config', 'data', 'system', 'cache'))
+        for directory in (config, data, system, cache):
+            directory.mkdir(mode=0o700)
+        system_apps = system / 'applications'
+        system_apps.mkdir(mode=0o700)
+        (system_apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                                  'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+        unrelated = config / 'other-settings'
+        unrelated.write_text('keep')
+        env = dict(os.environ, HOME=str(self.home), XDG_CONFIG_HOME=str(config),
+                   XDG_CONFIG_DIRS=str(system), XDG_DATA_HOME=str(data), XDG_DATA_DIRS=str(system),
+                   XDG_CACHE_HOME=str(cache), XDG_CURRENT_DESKTOP='XFCE', GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-isolated')
+        query = ('from gi.repository import Gio; '
+                 'app=Gio.AppInfo.get_default_for_type("inode/directory", False); '
+                 'print(app.get_id() if app else "none")')
+        def default():
+            return subprocess.check_output(['/usr/bin/python3', '-I', '-c', query], env=env, text=True).strip()
+        subprocess.run(['update-desktop-database', str(system_apps)], env=env, check=True, capture_output=True)
+        self.assertEqual(default(), 'other.desktop')
+        with patch.dict(os.environ, env, clear=True):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            installer.install_basic('1.0')
+            self.assertEqual(default(), 'other.desktop')
+            apps = data / 'applications'
+            subprocess.run(['update-desktop-database', str(apps)], env=env, check=True, capture_output=True)
+            self.assertEqual(default(), 'other.desktop')
+            self.assertTrue((apps / menu_registration.DESKTOP_ID).exists())
+            self.assertFalse((config / 'mimeapps.list').exists())
+            self.assertEqual(unrelated.read_text(), 'keep')
+            self.assertEqual(installer.uninstall(), 'no-candidate')
+            subprocess.run(['update-desktop-database', str(apps)], env=env, check=True, capture_output=True)
+            self.assertEqual(default(), 'other.desktop')
+
+    def test_basic_install_resumes_before_placement(self):
+        import menu_registration
+        data = Path(self.tmp.name) / 'data'
+        data.mkdir(mode=0o700)
+        with patch.dict(os.environ, {'HOME': str(self.home), 'XDG_DATA_HOME': str(data)}):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            with patch.object(installer, '_populate_initial_install', side_effect=OSError('interrupted')):
+                with self.assertRaises(installation_install.InstallationError):
+                    installer.install_basic('1.0')
+            installer.resume_install()
+            self.assertTrue((data / 'applications' / menu_registration.DESKTOP_ID).exists())
+            with installation_registry.acquire(shared=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED})
+                self.assertEqual(handle.mime_names(), set())
+
+    def _resume_basic_install_at_boundary(self, boundary):
+        import menu_registration
+        data = Path(self.tmp.name) / 'data'
+        data.mkdir(mode=0o700)
+        with patch.dict(os.environ, {'HOME': str(self.home), 'XDG_DATA_HOME': str(data)}):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            target = (patch.object(installation_install, '_write_new', side_effect=OSError('interrupted'))
+                      if boundary == 'entry' else
+                      patch.object(installation_registry.RegistryHandle, 'commit_staged', side_effect=OSError('interrupted')))
+            with target, self.assertRaises(installation_install.InstallationError):
+                installer.install_basic('1.0')
+            with installation_registry.acquire(mime_recovery=True) as handle:
+                self.assertIn(installation_registry.BASIC_PENDING, handle.names())
+                self.assertEqual(installation_registry.ENTRY_PLACED in handle.names(), boundary == 'entry')
+            installer.resume_install()
+            item = data / 'applications' / menu_registration.DESKTOP_ID
+            self.assertTrue(item.exists())
+            with installation_registry.acquire(shared=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED})
+                self.assertEqual(handle.mime_names(), set())
+
+    def test_basic_install_resumes_after_entry_placement(self):
+        self._resume_basic_install_at_boundary('entry')
+
+    def test_basic_install_resumes_after_complete_placement(self):
+        self._resume_basic_install_at_boundary('complete')
+
+    def test_basic_menu_completion_resumes_after_marker_cleanup_failure(self):
+        import menu_registration
+        data = Path(self.tmp.name) / 'data'
+        data.mkdir(mode=0o700)
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        original = installation_registry.RegistryHandle.remove
+        def interrupted(handle, name, expected):
+            if name == installation_registry.BASIC_PENDING:
+                raise OSError('interrupted')
+            return original(handle, name, expected)
+        with patch.dict(os.environ, {'HOME': str(self.home), 'XDG_DATA_HOME': str(data)}):
+            with patch.object(installation_registry.RegistryHandle, 'remove', new=interrupted):
+                with self.assertRaises(installation_install.InstallationError):
+                    installer.install_basic('1.0')
+            with installation_registry.acquire(menu_recovery=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED, installation_registry.BASIC_PENDING})
+                self.assertEqual(handle.menu_names(), {installation_registry.MENU_PREPARE,
+                                                        installation_registry.MENU_METADATA})
+            installer.resume_basic_menu()
+            self.assertTrue((data / 'applications' / menu_registration.DESKTOP_ID).exists())
+            with installation_registry.acquire(shared=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED})
+
+    def test_independent_admin_installs_basic_menu_without_candidate(self):
+        import menu_registration
+        root = Path(self.tmp.name)
+        shutil.copytree(self.payload, root / 'runtime')
+        admin = self._independent_admin()
+        data = root / 'data'
+        data.mkdir(mode=0o700)
+        env = dict(os.environ, HOME=str(self.home), XDG_DATA_HOME=str(data),
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-isolated',
+                   GIO_USE_VFS='local', PYTHONDONTWRITEBYTECODE='1')
+        result = subprocess.run([str(admin / 'dpane-admin'), 'install', '--version', '1.0'],
+                                cwd=self.home, env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        item = data / 'applications' / menu_registration.DESKTOP_ID
+        self.assertTrue(item.exists())
+        self.assertNotIn(b'MimeType=', item.read_bytes())
+        self.assertFalse((data / 'applications' / mime_recovery.DESKTOP_ID).exists())
+        result = subprocess.run([str(admin / 'dpane-admin'), 'uninstall'], cwd=self.home, env=env,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(item.exists())
+
+    def test_formal_entry_starts_from_private_group_writable_shared_parents(self):
+        builder_path = Path(__file__).parents[1] / 'packaging/release/build_payload.py'
+        spec = importlib.util.spec_from_file_location('group_entry_builder', builder_path)
+        builder = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(builder)
+        formal_entry = Path(self.tmp.name) / 'formal-entry'
+        builder.build_entry_candidate(formal_entry, None, formal=True)
+        paths = formal_entry / 'installation_paths.py'
+        paths.write_text(paths.read_text() + (
+            '\nfrom types import SimpleNamespace\n'
+            f'pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(self.home)!r})\n'
+            '_real_stat, _real_fstat = os.stat, os.fstat\n'
+            '_mapped_uid = _real_stat("/").st_uid\n'
+            'def _normalize(info):\n'
+            '    if _mapped_uid not in (0, os.getuid()) and info.st_uid == _mapped_uid:\n'
+            '        values = list(info); values[4] = 0; return os.stat_result(values)\n'
+            '    return info\n'
+            'os.stat = lambda *a, **kw: _normalize(_real_stat(*a, **kw))\n'
+            'os.fstat = lambda fd: _normalize(_real_fstat(fd))\n'))
+        local = self.home / '.local'
+        local.mkdir(mode=0o700)
+        local.chmod(0o775)
+        for name in ('lib', 'bin', 'state'):
+            (local / name).mkdir(mode=0o700)
+            (local / name).chmod(0o775)
+        installation_install.FormalInstaller(self.payload, formal_entry).install('1.0')
+        result = subprocess.run([str(local / 'bin/dpane')], cwd=self.home,
+                                env=dict(os.environ, HOME=str(self.home), PYTHONPATH=''),
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_candidate_registration_with_group_writable_release_parents(self):
+        import candidate_default_probe
+        local = self.home / '.local'
+        local.mkdir(mode=0o700)
+        for name in ('lib', 'bin'):
+            (local / name).mkdir(mode=0o700)
+            (local / name).chmod(0o775)
+        root = Path(self.tmp.name)
+        data, config, empty = root / 'data', root / 'config', root / 'empty'
+        for path in (data, config, empty):
+            path.mkdir(mode=0o700)
+        data.chmod(0o775)
+        config.chmod(0o775)
+        apps = data / 'applications'
+        apps.mkdir(mode=0o700)
+        apps.chmod(0o775)
+        (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                           'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+        target = config / 'mimeapps.list'
+        target.write_bytes(b'[Default Applications]\ninode/directory=other.desktop;\n')
+        target.chmod(0o664)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+        with patch.dict(os.environ, env, clear=True), patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            installer.install_with_candidate('1.0')
+            self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+            mime_recovery.set_default_file_manager()
+            self.assertEqual(candidate_default_probe._query_effective(), 'dpane.desktop')
+            mime_recovery.restore()
+            self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+            self.assertEqual(installer.uninstall(), 'candidate-restored')
+            self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+            self.assertEqual(target.stat().st_mode & 0o777, 0o664)
+
     def test_uninstall_resume_requires_intact_recorded_targets(self):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
@@ -724,6 +1014,12 @@ class FormalInstallationTests(unittest.TestCase):
                                     cwd=self.home, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'),
                                     capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((apps / 'dpane.desktop').exists())
+            self.assertTrue((apps / 'io.github.tuyomori_cyber.Dpane.Menu.desktop').exists())
+            result = subprocess.run([str(admin / 'dpane-admin'), 'register-candidate'],
+                                    cwd=self.home, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'),
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue((apps / 'dpane.desktop').exists())
             self.assertEqual((settings / 'bookmarks.json').read_text(), '{\"version\": 1, \"bookmarks\": []}')
 
@@ -764,7 +1060,7 @@ class FormalInstallationTests(unittest.TestCase):
                                     patch.object(installation_registry.RegistryHandle, 'commit_staged',
                                                  side_effect=lambda *args: os._exit(71)) if complete else
                                     patch.object(installer, '_populate_initial_install',
-                                                 side_effect=lambda *args: os._exit(71)))
+                                                 side_effect=lambda *args, **kwargs: os._exit(71)))
                     with interruption:
                         installer.install_with_candidate('1.0')
                     os._exit(72)

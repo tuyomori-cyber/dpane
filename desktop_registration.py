@@ -44,19 +44,30 @@ def entry(root: Path = ROOT, *, legacy: bool = False) -> bytes:
             "Terminal=false\nCategories=System;FileTools;FileManager;\n").encode("utf-8")
 
 
-def formal_candidate(forwarder: Path, icon: Path) -> bytes:
-    """Render a candidate only; this does not inspect or register its paths."""
+def _formal_entry(forwarder: Path, icon: Path, *, candidate: bool) -> bytes:
     if (not forwarder.is_absolute() or not icon.is_absolute()
             or '..' in forwarder.parts or '..' in icon.parts
             or '\0' in str(forwarder) or '\0' in str(icon)):
         raise ValueError('正式候補のパスは絶対パスが必要です')
-    return ("[Desktop Entry]\nType=Application\nName=Dpane\n"
+    content = ("[Desktop Entry]\nType=Application\nName=Dpane\n"
             "Comment=Browse folders in multiple panes\n"
             "Comment[ja]=複数ペインでフォルダを表示\n"
             f"Exec={exec_argument(str(forwarder))} %U\n"
             f"Icon={desktop_string(str(icon))}\n"
-            "Terminal=false\nCategories=System;FileTools;FileManager;\n"
-            "MimeType=inode/directory;\n").encode('utf-8')
+            "Terminal=false\nCategories=System;FileTools;FileManager;\n")
+    if candidate:
+        content += "MimeType=inode/directory;\n"
+    return content.encode('utf-8')
+
+
+def formal_candidate(forwarder: Path, icon: Path) -> bytes:
+    """Render a candidate only; this does not inspect or register its paths."""
+    return _formal_entry(forwarder, icon, candidate=True)
+
+
+def formal_menu(forwarder: Path, icon: Path) -> bytes:
+    """Render a menu-only entry without advertising directory support."""
+    return _formal_entry(forwarder, icon, candidate=False)
 
 
 def install() -> Path:

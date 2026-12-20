@@ -70,13 +70,20 @@ def _validate(name, data):
         raise SettingsError('許可されていない設定です')
 
 
-def _read(directory, name):
+def _read(directory, name, *, allow_group_write=False):
     fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
     try:
         before = os.fstat(fd)
+        mode = stat.S_IMODE(before.st_mode)
+        shared_group = allow_group_write and bool(mode & 0o020) and not mode & 0o002
         if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid() or before.st_nlink != 1
-                or stat.S_IMODE(before.st_mode) & 0o022):
+                or (mode & 0o022 and not shared_group)):
             raise SettingsError('設定ファイルの種別・所有者・権限が不正です')
+        if shared_group:
+            try:
+                installation_paths._check_shared_group(fd, before)
+            except installation_paths.InstallationPathError as error:
+                raise SettingsError(f'設定ファイルのアクセス条件を確認できません: {error}') from error
         data = os.read(fd, LIMIT + 1)
         after = os.fstat(fd)
         named = os.stat(name, dir_fd=directory, follow_symlinks=False)
@@ -95,13 +102,14 @@ def _open_destination(path):
     if path.name != 'dpane' or not path.is_absolute():
         raise SettingsError('設定先が不正です')
     try:
-        return installation_paths.open_existing_directory(path)
+        return installation_paths.open_xdg_directory(path)
     except installation_paths.InstallationPathError as error:
         if path.exists():
             raise SettingsError(f'設定先を開けません: {error}') from error
-    parent = installation_paths.open_existing_directory(path.parent)
+    parent = installation_paths.open_xdg_directory(path.parent)
     try:
-        fd, _ = installation_paths.create_child_directory(parent, 'dpane', allow_existing=False)
+        fd, _ = installation_paths.create_child_directory(parent, 'dpane', allow_existing=False,
+                                                           shared_parent=True)
         return fd
     except installation_paths.InstallationPathError as error:
         raise SettingsError(f'設定先を作成できません: {error}') from error
@@ -111,20 +119,32 @@ def _open_destination(path):
 
 def validate_existing(directory):
     """Check documented legacy forms before update; an absent directory is valid."""
+    directory = Path(directory)
+    shared = (*installation_paths.release_shared_paths(), str(directory.parent), str(directory))
     try:
-        fd = installation_paths.open_existing_directory(directory)
+        fd = installation_paths.open_existing_directory(directory, shared_paths=shared)
     except installation_paths.InstallationPathError as error:
         if not Path(directory).exists():
             return ()
         raise SettingsError(f'設定先を開けません: {error}') from error
     try:
         found = []
+        try:
+            installation_paths.verify_directory_path(directory, fd, shared_paths=shared)
+        except installation_paths.InstallationPathError as error:
+            raise SettingsError(f'設定先が変更されました: {error}') from error
         for name in FILES:
             try:
-                _read(fd, name)
+                _read(fd, name, allow_group_write=True)
             except FileNotFoundError:
                 continue
+            except OSError as error:
+                raise SettingsError(f'設定ファイルを確認できません: {error}') from error
             found.append(name)
+        try:
+            installation_paths.verify_directory_path(directory, fd, shared_paths=shared)
+        except installation_paths.InstallationPathError as error:
+            raise SettingsError(f'設定先が変更されました: {error}') from error
         return tuple(found)
     finally:
         os.close(fd)
@@ -132,7 +152,7 @@ def validate_existing(directory):
 
 def copy_explicit(source, destination):
     """Copy allowlisted files once; existing or partial output is retained."""
-    source_fd = installation_paths.open_existing_directory(source)
+    source_fd = installation_paths.open_xdg_directory(source)
     destination_fd = None
     try:
         destination_fd = _open_destination(destination)
@@ -142,7 +162,7 @@ def copy_explicit(source, destination):
         values = {}
         for name in FILES:
             try:
-                values[name] = _read(source_fd, name)
+                values[name] = _read(source_fd, name, allow_group_write=True)
             except FileNotFoundError:
                 continue
             try:
@@ -151,19 +171,25 @@ def copy_explicit(source, destination):
                 continue
             raise SettingsError(f'コピー先に既存ファイルがあります: {name}')
         for name, data in values.items():
-            installation_paths.verify_directory_path(source, source_fd)
-            installation_paths.verify_directory_path(destination, destination_fd)
-            if _read(source_fd, name) != data:
+            installation_paths.verify_xdg_directory_path(source, source_fd)
+            installation_paths.verify_xdg_directory_path(destination, destination_fd)
+            if _read(source_fd, name, allow_group_write=True) != data:
                 raise SettingsError('コピー元が変更されました')
             fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                          0o600, dir_fd=destination_fd)
             try:
-                os.write(fd, data)
+                installation_paths._check_access_acl(fd)
+                remaining = memoryview(data)
+                while remaining:
+                    written = os.write(fd, remaining)
+                    if written <= 0:
+                        raise SettingsError('設定を完全に書き込めません')
+                    remaining = remaining[written:]
                 os.fsync(fd)
             finally:
                 os.close(fd)
             os.fsync(destination_fd)
-        installation_paths.verify_directory_path(destination, destination_fd)
+        installation_paths.verify_xdg_directory_path(destination, destination_fd)
         return tuple(values)
     finally:
         if destination_fd is not None:

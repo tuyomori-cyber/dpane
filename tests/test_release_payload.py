@@ -73,9 +73,8 @@ class ReleasePayloadTests(unittest.TestCase):
             builder.build_archive_candidate(archive, version='1.0')
             with tarfile.open(archive, 'r:gz') as source:
                 source.extractall(base / 'unpacked', filter='data')
-            for directory in [base / 'unpacked', *(path for path in (base / 'unpacked').rglob('*')
-                                                   if path.is_dir())]:
-                directory.chmod(0o700)
+            (base / 'unpacked').chmod(0o775)
+            (base / 'unpacked/dpane-candidate').chmod(0o775)
             bundle = base / 'unpacked/dpane-candidate'
             home = base / 'home'
             home.mkdir(mode=0o700)
@@ -110,6 +109,8 @@ class ReleasePayloadTests(unittest.TestCase):
                                     env=env,
                                     capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((base / 'unpacked').stat().st_mode & 0o777, 0o775)
+            self.assertEqual((base / 'unpacked/dpane-candidate').stat().st_mode & 0o777, 0o775)
             self.assertTrue((home / '.local/lib/dpane/entry/dpane-entry').is_file())
             self.assertTrue((home / '.local/bin/dpane').is_file())
             inspected = subprocess.run([str(admin), 'inspect'], cwd=base,
@@ -122,7 +123,9 @@ class ReleasePayloadTests(unittest.TestCase):
             self.assertEqual(management['targets']['runtime']['status'], 'matches-record')
             record = management['records']['operation.committed']['value']
             self.assertEqual(record['contract']['version'], '1.0')
-            self.assertEqual(record['operation'], 'mime-change')
+            self.assertEqual(record['operation'], 'install')
+            self.assertTrue((apps / 'io.github.tuyomori_cyber.Dpane.Menu.desktop').is_file())
+            self.assertFalse((apps / 'io.github.tuyomori_cyber.Dpane.desktop').exists())
             (home / '.local/lib/dpane/entry/dpane-entry').unlink()
             independent = subprocess.run([str(admin), 'inspect'], cwd=base,
                                          env=env,
@@ -142,7 +145,7 @@ class ReleasePayloadTests(unittest.TestCase):
             self.assertEqual(management['records']['operation.committed']['status'], 'unknown')
             self.assertEqual(committed.read_bytes(), b'{broken')
 
-    def test_archive_admin_resumes_candidate_install_after_missing_default(self):
+    def test_archive_basic_install_works_before_candidate_default_is_known(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
             archive = base / 'dpane.tar.gz'
@@ -173,35 +176,30 @@ class ReleasePayloadTests(unittest.TestCase):
                        XDG_DATA_HOME=str(data), XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty),
                        XDG_CURRENT_DESKTOP='XFCE', GIO_USE_VFS='local',
                        DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
-            failed = subprocess.run([str(admin), 'install', '--version', '1.0'], cwd=base, env=env,
+            installed = subprocess.run([str(admin), 'install', '--version', '1.0'], cwd=base, env=env,
+                                       capture_output=True, text=True, timeout=20)
+            self.assertEqual(installed.returncode, 0, installed.stderr)
+            menu = apps / 'io.github.tuyomori_cyber.Dpane.Menu.desktop'
+            self.assertTrue(menu.is_file())
+            failed = subprocess.run([str(admin), 'register-candidate'], cwd=base, env=env,
                                     capture_output=True, text=True, timeout=20)
             self.assertEqual(failed.returncode, 3)
-            marker = home / '.local/state/dpane-installation-records/operation.candidate-pending'
-            self.assertTrue(marker.is_file())
             inspected = subprocess.run([str(admin), 'inspect'], cwd=base, env=env,
                                        capture_output=True, text=True, timeout=20)
             self.assertEqual(inspected.returncode, 0, inspected.stderr)
             management = json.loads(inspected.stdout)['management']
-            self.assertEqual(management['committed_state'], 'unfinished-or-recovery-evidence')
-            self.assertEqual(management['records']['operation.candidate-pending']['status'], 'parsed')
+            self.assertEqual(management['committed_state'], 'committed-record-present')
+            self.assertEqual(management['records']['operation.committed']['value']['operation'], 'install')
             self.assertFalse(management['ownership_verified'])
-            valid_marker = marker.read_bytes()
-            marker.write_bytes(b'{broken')
-            corrupted = subprocess.run([str(admin), 'inspect'], cwd=base, env=env,
-                                       capture_output=True, text=True, timeout=20)
-            self.assertEqual(corrupted.returncode, 0, corrupted.stderr)
-            self.assertEqual(json.loads(corrupted.stdout)['management']['records']
-                             ['operation.candidate-pending']['status'], 'unknown')
-            marker.write_bytes(valid_marker)
             (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
                                                'Exec=/bin/true %U\nMimeType=inode/directory;\n')
             target = config / 'mimeapps.list'
             target.write_text('[Default Applications]\ninode/directory=other.desktop;\n')
             target.chmod(0o600)
-            resumed = subprocess.run([str(admin), 'resume-candidate-install'], cwd=base, env=env,
+            resumed = subprocess.run([str(admin), 'register-candidate'], cwd=base, env=env,
                                      capture_output=True, text=True, timeout=20)
             self.assertEqual(resumed.returncode, 0, resumed.stderr)
-            self.assertFalse(marker.exists())
+            self.assertTrue(menu.is_file())
             self.assertTrue((apps / 'io.github.tuyomori_cyber.Dpane.desktop').is_file())
 
     def test_archive_admin_recovers_representative_process_exits(self):
@@ -291,6 +289,7 @@ class ReleasePayloadTests(unittest.TestCase):
                     self.assertFalse(inspected['ownership_verified'])
                 run(['resume-install'])
                 self.assertEqual(effective_default(), 'other.desktop')
+                run(['register-candidate'])
                 settings = config / 'dpane'
                 settings.mkdir(mode=0o700)
                 bookmarks = settings / 'bookmarks.json'

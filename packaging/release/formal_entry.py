@@ -20,6 +20,7 @@ def main():
     from installation_paths import InstallationPathError, release_layout
     from installation_registry import RegistryError, acquire
     from mime_recovery import MimeRecoveryError, validate_for_launch
+    from menu_registration import MenuError, verify as verify_menu
 
     try:
         layout = release_layout()
@@ -39,6 +40,8 @@ def main():
             try:
                 if handle.mime_names():
                     validate_for_launch(handle)
+                if handle.menu_names():
+                    verify_menu(handle)
                 if names == {'operation.committed', 'operation.pending'}:
                     # A byte-identical P is only deferred post-commit cleanup.
                     # Launch never removes it; an administrator must do that
@@ -85,7 +88,7 @@ def main():
                 else:
                     os.environ['DPANE_INSTALL_LOCK_FD'] = previous_lock_fd
     except (EntryError, LaunchError, OperationRecordError, InstallationPathError,
-            RegistryError, MimeRecoveryError, OSError, RuntimeError) as error:
+            RegistryError, MimeRecoveryError, MenuError, OSError, RuntimeError) as error:
         print(f'Dpane: 起動できません: {error}', file=sys.stderr)
         return 3
     return 0

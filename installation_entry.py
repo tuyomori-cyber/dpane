@@ -37,8 +37,8 @@ def validate_entry_bundle(path, expected):
     logical = Path(raw)
     parent = bundle = None
     try:
-        parent = installation_paths.open_existing_directory(logical.parent)
-        installation_paths.verify_directory_path(logical.parent, parent)
+        parent = installation_paths.open_release_directory(logical.parent)
+        installation_paths.verify_release_directory_path(logical.parent, parent)
         bundle = installation_launch._directory(parent, logical.name)
         initial = os.fstat(bundle)
         actual = installation_launch._manifest(bundle)
@@ -47,7 +47,7 @@ def validate_entry_bundle(path, expected):
         if not installation_launch._same(initial, os.stat(logical.name, dir_fd=parent,
                                                            follow_symlinks=False)):
             raise EntryError('入口が検査中に置換されました')
-        installation_paths.verify_directory_path(logical.parent, parent)
+        installation_paths.verify_release_directory_path(logical.parent, parent)
     except (OSError, installation_launch.LaunchError,
             installation_paths.InstallationPathError) as error:
         raise EntryError(f'入口を検証できません: {error}') from error

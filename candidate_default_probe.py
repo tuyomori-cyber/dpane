@@ -127,7 +127,7 @@ def observe(candidate_id):
     desktop_directory = None
     try:
         target = mime_recovery._target_directory()
-        directory = installation_paths.open_existing_directory(target)
+        directory = installation_paths.open_xdg_directory(target)
         data_home = environment['XDG_DATA_HOME']
         if not data_home or not os.path.isabs(data_home):
             home = environment['HOME'] or str(installation_paths.release_layout().home)
@@ -136,7 +136,7 @@ def observe(candidate_id):
                 or any(part in ('.', '..') for part in data_home.split('/'))):
             raise CandidateProbeError('XDGデータの場所が不正です')
         desktop_path = os.path.join(data_home, 'applications')
-        desktop_directory = installation_paths.open_existing_directory(desktop_path)
+        desktop_directory = installation_paths.open_xdg_directory(desktop_path)
     except (OSError, mime_recovery.MimeRecoveryError, installation_paths.InstallationPathError) as error:
         if 'directory' in locals():
             os.close(directory)
@@ -159,8 +159,8 @@ def observe(candidate_id):
         config = mime_recovery._read(directory)
         identity = None if config is None else mime_recovery._file_identity(directory)
         effective = _query_effective()
-        installation_paths.verify_directory_path(target, directory)
-        installation_paths.verify_directory_path(desktop_path, desktop_directory)
+        installation_paths.verify_xdg_directory_path(target, directory)
+        installation_paths.verify_xdg_directory_path(desktop_path, desktop_directory)
         candidate_absent()
         _desktop_sources_absent(directory, desktops)
         if (mime_recovery._environment() != environment or mime_recovery._read(directory) != config

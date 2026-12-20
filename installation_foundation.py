@@ -28,11 +28,18 @@ def _same(a, b):
     return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
 
 
-def _directory(fd, *, private=False):
+def _directory(fd, *, private=False, shared=False):
     info = os.fstat(fd)
     mode = stat.S_IMODE(info.st_mode)
-    if info.st_uid != os.getuid() or mode & 0o022 or (private and mode != 0o700):
+    shared_group = (shared and not private and info.st_uid == os.getuid()
+                    and bool(mode & 0o020) and not mode & 0o002)
+    if info.st_uid != os.getuid() or (mode & 0o022 and not shared_group) or (private and mode != 0o700):
         raise FoundationError('ディレクトリの所有者または権限が不正です')
+    if shared_group:
+        try:
+            installation_paths._check_shared_group(fd, info)
+        except installation_paths.InstallationPathError as error:
+            raise FoundationError(str(error)) from error
     return info
 
 
@@ -46,7 +53,7 @@ def _parent():
             child = os.open(name, FLAGS, dir_fd=fd)
             os.close(fd)
             fd = child
-            _directory(fd)
+            _directory(fd, shared=True)
         result, fd = fd, None
         return result
     finally:
