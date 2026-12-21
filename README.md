@@ -18,6 +18,8 @@ Fedoraでも、必要な依存関係を揃えた環境で起動を確認して�
 
 試験用配布候補の管理CLIでは、`install --version 版` はMIME候補を登録せず、メニュー項目とCLIを配置します。ディレクトリ候補を追加するときは別途 `register-candidate` を実行し、既定ファイラーの変更はさらに別の `set-default-file-manager` で明示します。候補登録後は環境によってメニューにDpaneが2項目表示される場合があります。`restore-default-file-manager` は既定変更の復元、`uninstall` は候補とメニューの撤去を行います。既定を維持できる条件を確認できない候補登録や、未知物・外部変更を検出した操作は停止します。詳しい条件と途中状態の扱いは[L群の設計](docs/design/L群-導入と保護境界.md)を参照してください。
 
+準備中のv1.0.0では、既定ファイラー連携の対象をMIME関連付けとGIO経由の起動とします。Xfce固有のhelper経由は対象外です。環境によって `xdg-open` や `exo-open` でThunarなど別のファイラーが起動する場合があります。GIOによる指定先表示の実機受入は未完了です。
+
 Git、Python 3、PyGObject、GTK 3、WebKitGTK 4.1が必要です。Xubuntu 24.04では、必要に応じて次のパッケージをインストールします。
 
 ```bash

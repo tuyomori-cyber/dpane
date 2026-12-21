@@ -33,4 +33,6 @@ Dpaneは、補助的なファイル管理ツールではなく、デスクトッ
 
 現在、v1.0.0はリリース準備中です。デスクトップ環境との連携や実機での確認には未完了の項目があります。詳細は[ロードマップ](specification/roadmap.md)と[受入試験仕様](tests/受入試験仕様_v1.0.0.md)をご覧ください。
 
+v1.0.0の既定ファイラー連携はMIME関連付けとGIO経由が対象です。Xfce固有のhelper経由は対象外で、経路によってThunarなど別のファイラーが起動する場合があります。GIO経由の実機受入は未完了です。
+
 [インストール](https://github.com/tuyomori-cyber/dpane#インストール起動)　 [操作ガイド](docs/操作ガイド.md)　 [GitHub](https://github.com/tuyomori-cyber/dpane)
