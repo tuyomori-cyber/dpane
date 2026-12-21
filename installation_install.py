@@ -50,14 +50,24 @@ def _read_candidate_requirements(payload_source, version):
 
 
 def _candidate_snapshot(payload_source, entry_source, version):
-    requirements = _read_candidate_requirements(payload_source, version)
+    def read_requirements():
+        try:
+            return _read_candidate_requirements(payload_source, version)
+        except (OSError, installation_paths.InstallationPathError) as error:
+            raise InstallationError(
+                f'配布候補の要求情報を確認できません ({payload_source / _CANDIDATE_REQUIREMENTS}): {error}') from error
+
+    requirements = read_requirements()
     manifests = []
     for path in (payload_source, entry_source):
-        directory = installation_paths.open_source_directory(path)
         try:
-            manifests.append(installation_launch._manifest(directory, source=True))
-        finally:
-            os.close(directory)
+            directory = installation_paths.open_source_directory(path)
+            try:
+                manifests.append(installation_launch._manifest(directory, source=True))
+            finally:
+                os.close(directory)
+        except (OSError, installation_paths.InstallationPathError) as error:
+            raise InstallationError(f'配布候補を確認できません ({path}): {error}') from error
     for manifest in manifests:
         installation_contract.validate_inventory(manifest)
     for manifest, name in ((manifests[0], 'dpane'), (manifests[1], 'dpane-entry')):
@@ -66,7 +76,7 @@ def _candidate_snapshot(payload_source, entry_source, version):
             raise InstallationError('配布候補に実行可能な入口または本体がありません')
     if (manifests[0].get(_CANDIDATE_REQUIREMENTS, {}).get('sha256')
             != hashlib.sha256(requirements).hexdigest()
-            or _read_candidate_requirements(payload_source, version) != requirements):
+            or read_requirements() != requirements):
         raise InstallationError('配布候補の要求情報が変更されました')
     return requirements, *manifests
 
@@ -658,8 +668,12 @@ class FormalInstaller:
         installation_paths.verify_release_directory_path(layout.forwarder_dir, forwarder_fd)
         handle.validate()
         installation_entry.validate_recorded_entry(layout.parent / 'entry', record['contract'])
-        installation_launch.validate_install_candidate(layout.parent / 'runtime',
-                                                       record['contract']['version'], record['runtime_files'])
+        runtime = layout.parent / 'runtime'
+        try:
+            installation_launch.validate_install_candidate(runtime, record['contract']['version'],
+                                                           record['runtime_files'])
+        except (OSError, installation_launch.LaunchError) as error:
+            raise InstallationError(f'配置本体を確認できません ({runtime}): {error}') from error
         runtime_fd = installation_launch._directory(parent_fd, 'runtime')
         try:
             link = os.stat('current', dir_fd=runtime_fd, follow_symlinks=False)
@@ -1221,12 +1235,34 @@ class FormalInstaller:
                 if installation_registry.UPDATE_STAGED in handle.names():
                     self._cancel_staged_update(handle, layout, committed, pending, old, value)
                     return
-                if ((runtime / 'versions' / candidate).exists()
-                        or (runtime / 'versions' / (candidate + '.staging')).exists()
-                        or os.readlink(runtime / 'current') != 'versions/' + old['contract']['version']):
-                    raise InstallationError('実体変更済みの更新は取消できません')
-                self._check_pending_candidate(handle, committed, pending)
-                handle.remove('operation.pending', pending)
+                with ExitStack() as stack:
+                    parent_fd = installation_paths.open_release_directory(layout.parent)
+                    stack.callback(os.close, parent_fd)
+                    forwarder_fd = installation_paths.open_release_directory(layout.forwarder_dir)
+                    stack.callback(os.close, forwarder_fd)
+                    runtime_fd = installation_launch._directory(parent_fd, 'runtime')
+                    stack.callback(os.close, runtime_fd)
+                    versions_fd = installation_launch._directory(runtime_fd, 'versions')
+                    stack.callback(os.close, versions_fd)
+                    def check_unstarted():
+                        self._check_prune_parents(layout, parent_fd, runtime_fd, versions_fd)
+                        for name in (candidate, candidate + '.staging'):
+                            path = runtime / 'versions' / name
+                            try:
+                                os.stat(name, dir_fd=versions_fd, follow_symlinks=False)
+                            except FileNotFoundError:
+                                continue
+                            except OSError as error:
+                                raise InstallationError(f'更新対象を確認できません ({path}): {error}') from error
+                            raise InstallationError(f'実体変更済みの更新は取消できません ({path})')
+                        if os.readlink('current', dir_fd=runtime_fd) != 'versions/' + old['contract']['version']:
+                            raise InstallationError('実体変更済みの更新は取消できません')
+                    check_unstarted()
+                    self._uninstall_preflight(handle, layout, parent_fd, forwarder_fd, old)
+                    installation_paths.verify_release_directory_path(layout.forwarder_dir, forwarder_fd)
+                    self._check_pending_candidate(handle, committed, pending)
+                    check_unstarted()
+                    handle.remove('operation.pending', pending)
         except (OSError, ValueError, installation_registry.RegistryError,
                 installation_paths.InstallationPathError, installation_operation.OperationRecordError,
                 installation_launch.LaunchError, installation_entry.EntryError,
@@ -1274,7 +1310,12 @@ class FormalInstaller:
             installation_settings.validate_existing(old['config_directory'])
             installation_entry.validate_recorded_entry(layout.parent / 'entry', old['contract'])
             self._validate_forwarder(forwarder, old['forwarder'])
-            if installation_launch._manifest(staged) != value['runtime_files']:
+            try:
+                staged_files = installation_launch._manifest(staged)
+            except OSError as error:
+                stage_path = layout.parent / 'runtime/versions' / stage
+                raise InstallationError(f'更新ステージを確認できません ({stage_path}): {error}') from error
+            if staged_files != value['runtime_files']:
                 raise InstallationError('新版ステージの内容が一致しません')
             def check(*, stage_present=True):
                 self._check_prune_parents(layout, parent, runtime, versions)

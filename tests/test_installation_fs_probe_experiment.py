@@ -124,6 +124,24 @@ class FileSystemObservations(unittest.TestCase):
                 observe_in_scratch(parent)
             self.assertFalse((parent / 'probe').exists())
 
+    def test_retaining_probe_does_not_protect_replacement_target(self):
+        # A retained scratch directory avoids cleanup, but an overwrite test
+        # still has its own check/replace race. This is a failure example.
+        with tempfile.TemporaryDirectory() as temporary:
+            scratch = Path(temporary) / 'probe'
+            scratch.mkdir(mode=0o700)
+            source, target = scratch / 'source', scratch / 'target'
+            source.write_bytes(b'probe source')
+            target.write_bytes(b'probe target')
+            before = target.stat()
+            self.assertEqual(before.st_ino, target.stat().st_ino)
+            foreign = scratch / 'foreign'
+            foreign.write_bytes(b'foreign data')
+            os.replace(foreign, target)  # Non-cooperative change after check.
+            os.replace(source, target)  # Probe overwrites the replacement.
+            self.assertEqual(target.read_bytes(), b'probe source')
+            self.assertFalse(foreign.exists())
+
     @unittest.skipUnless(hasattr(os, 'fork'), 'requires fork')
     def test_scratch_probe_process_exit_leaves_unadopted_artifacts(self):
         with tempfile.TemporaryDirectory() as temporary:

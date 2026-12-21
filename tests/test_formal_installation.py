@@ -1189,6 +1189,18 @@ class FormalInstallationTests(unittest.TestCase):
                     expected.add(installation_registry.ENTRY_PLACED)
                 self.assertEqual(handle.names(), expected)
                 original = handle.read(installation_registry.PENDING)
+                records = {name: handle.read(name) for name in handle.names()}
+            if process_exit and (entry_partial or complete):
+                before_target = target.read_bytes()
+                with patch.object(installation_install, '_read_candidate_requirements',
+                                  side_effect=OSError(errno.EIO, 'injected initial resume read failure')):
+                    with self.assertRaises(installation_install.InstallationError) as stopped:
+                        installer.resume_install()
+                self.assertIn(str(self.payload / 'candidate-requirements.json'), str(stopped.exception))
+                self.assertIn('injected initial resume read failure', str(stopped.exception))
+                self.assertEqual(target.read_bytes(), before_target)
+                with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                    self.assertEqual({name: handle.read(name) for name in handle.names()}, records)
             extra = self.home / '.local/lib/dpane/entry'
             if entry_partial:
                 saved = root / 'saved-installed-entry'
@@ -1629,6 +1641,164 @@ class FormalInstallationTests(unittest.TestCase):
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual(handle.names(), {'operation.committed'})
 
+    def test_partial_update_copy_failure_is_preserved_not_silently_cancelled(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        self._candidate('1.1')
+        settings = self.home / '.config/dpane'
+        settings.mkdir(parents=True, exist_ok=True)
+        (settings / 'keep').write_text('user data')
+        runtime = self.home / '.local/lib/dpane/runtime'
+        def partial_copy(_source, parent_fd, target):
+            os.mkdir(target, 0o700, dir_fd=parent_fd)
+            stage_fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY, dir_fd=parent_fd)
+            try:
+                fd = os.open('partial', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=stage_fd)
+                try:
+                    os.write(fd, b'partial')
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(stage_fd)
+            raise OSError(errno.EIO, 'injected copy failure')
+        with patch.object(installation_install, '_copy_tree', side_effect=partial_copy):
+            with self.assertRaisesRegex(installation_install.InstallationError, 'injected copy failure'):
+                installer.update('1.1')
+        stage = runtime / 'versions/1.1.staging'
+        with installation_registry.acquire(shared=True) as handle:
+            records = {name: handle.read(name) for name in handle.names()}
+            self.assertEqual(set(records), {installation_registry.COMMITTED, installation_registry.PENDING})
+        admin_path = Path(__file__).parents[1] / 'packaging/release/admin.py'
+        spec = importlib.util.spec_from_file_location('partial_update_inspection', admin_path)
+        admin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(admin)
+        result = admin.inspect()
+        self.assertFalse(result['authorizes_recovery'])
+        self.assertEqual(result['management']['committed_state'], 'unfinished-or-recovery-evidence')
+        retained = result['management']['targets']['retained']
+        self.assertEqual(retained['status'], 'unknown-or-mismatch')
+        self.assertEqual(retained['target'], str(runtime / 'versions'))
+        with self.assertRaises(installation_install.InstallationError):
+            installer.cancel_unstarted_update()
+        with self.assertRaises(installation_install.InstallationError):
+            installer.update('1.1')
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual({name: handle.read(name) for name in handle.names()}, records)
+        self.assertEqual((stage / 'partial').read_bytes(), b'partial')
+        self.assertEqual(os.readlink(runtime / 'current'), 'versions/1.0')
+        self.assertEqual((settings / 'keep').read_text(), 'user data')
+
+    def test_cancel_unstarted_update_preserves_dangling_version_or_stage_link(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        with patch.object(installation_install, '_copy_tree', side_effect=OSError('stop')):
+            with self.assertRaises(installation_install.InstallationError):
+                self._update_candidate(installer, '1.1')
+        versions = self.home / '.local/lib/dpane/runtime/versions'
+        with installation_registry.acquire(shared=True) as handle:
+            records = {name: handle.read(name) for name in handle.names()}
+        for name in ('1.1', '1.1.staging'):
+            with self.subTest(name=name):
+                item = versions / name
+                item.symlink_to('missing-target')
+                with self.assertRaises(installation_install.InstallationError) as stopped:
+                    installer.cancel_unstarted_update()
+                self.assertIn(str(item), str(stopped.exception))
+                self.assertEqual(os.readlink(item), 'missing-target')
+                with installation_registry.acquire(shared=True) as handle:
+                    self.assertEqual({name: handle.read(name) for name in handle.names()}, records)
+                item.unlink()
+
+    def test_cancel_unstarted_update_stops_when_stage_lookup_fails(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        with patch.object(installation_install, '_copy_tree', side_effect=OSError('stop')):
+            with self.assertRaises(installation_install.InstallationError):
+                self._update_candidate(installer, '1.1')
+        stage = self.home / '.local/lib/dpane/runtime/versions/1.1.staging'
+        with installation_registry.acquire(shared=True) as handle:
+            records = {name: handle.read(name) for name in handle.names()}
+        original = os.stat
+        def fail_stage(path, *args, **kwargs):
+            if os.fspath(path) == stage.name and kwargs.get('dir_fd') is not None:
+                raise OSError(errno.EIO, 'injected lookup failure')
+            return original(path, *args, **kwargs)
+        with patch.object(installation_install.os, 'stat', side_effect=fail_stage):
+            with self.assertRaises(installation_install.InstallationError) as stopped:
+                installer.cancel_unstarted_update()
+        self.assertIn(str(stage), str(stopped.exception))
+        self.assertIn('injected lookup failure', str(stopped.exception))
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual({name: handle.read(name) for name in handle.names()}, records)
+        installer.cancel_unstarted_update()
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {installation_registry.COMMITTED})
+
+    def test_cancel_unstarted_update_rechecks_installed_runtime(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        with patch.object(installation_install, '_copy_tree', side_effect=OSError('stop')):
+            with self.assertRaises(installation_install.InstallationError):
+                self._update_candidate(installer, '1.1')
+        active = self.home / '.local/lib/dpane/runtime/versions/1.0/dpane'
+        before = active.read_bytes()
+        active.write_bytes(b'changed')
+        with installation_registry.acquire(shared=True) as handle:
+            records = {name: handle.read(name) for name in handle.names()}
+        with self.assertRaises(installation_install.InstallationError):
+            installer.cancel_unstarted_update()
+        self.assertEqual(active.read_bytes(), b'changed')
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual({name: handle.read(name) for name in handle.names()}, records)
+        active.write_bytes(before)
+        installer.cancel_unstarted_update()
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual(handle.names(), {installation_registry.COMMITTED})
+
+    def test_cancel_unstarted_update_preserves_record_when_versions_parent_changes(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        with patch.object(installation_install, '_copy_tree', side_effect=OSError('stop')):
+            with self.assertRaises(installation_install.InstallationError):
+                self._update_candidate(installer, '1.1')
+        versions = self.home / '.local/lib/dpane/runtime/versions'
+        saved = Path(self.tmp.name) / 'saved-versions'
+        original = installer._uninstall_preflight
+        def replace_parent(*args, **kwargs):
+            original(*args, **kwargs)
+            versions.rename(saved)
+            versions.mkdir(mode=0o700)
+            (versions / 'unknown').write_text('keep')
+        with installation_registry.acquire(shared=True) as handle:
+            records = {name: handle.read(name) for name in handle.names()}
+        with patch.object(installer, '_uninstall_preflight', side_effect=replace_parent):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.cancel_unstarted_update()
+        self.assertEqual((versions / 'unknown').read_text(), 'keep')
+        self.assertTrue((saved / '1.0/dpane').exists())
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual({name: handle.read(name) for name in handle.names()}, records)
+
+    def test_cancel_unstarted_update_rechecks_for_late_stage(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        with patch.object(installation_install, '_copy_tree', side_effect=OSError('stop')):
+            with self.assertRaises(installation_install.InstallationError):
+                self._update_candidate(installer, '1.1')
+        stage = self.home / '.local/lib/dpane/runtime/versions/1.1.staging'
+        original = installer._uninstall_preflight
+        def add_stage(*args, **kwargs):
+            original(*args, **kwargs)
+            stage.symlink_to('missing-target')
+        with installation_registry.acquire(shared=True) as handle:
+            records = {name: handle.read(name) for name in handle.names()}
+        with patch.object(installer, '_uninstall_preflight', side_effect=add_stage):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.cancel_unstarted_update()
+        self.assertEqual(os.readlink(stage), 'missing-target')
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual({name: handle.read(name) for name in handle.names()}, records)
+
     def test_staged_update_process_exit_can_be_cancelled_and_retried(self):
         config_env = patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.home / '.config')})
         config_env.start()
@@ -1685,6 +1855,47 @@ class FormalInstallationTests(unittest.TestCase):
         self.assertEqual((settings / 'bookmarks.json').read_text(), '{"version":1,"bookmarks":[]}')
         self.assertEqual((settings / 'settings.json').read_text(), '{"startupPaneCount":3}')
 
+    def test_staged_update_read_failure_preserves_and_cancels_after_recovery(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        self._candidate('1.1')
+        settings = self.home / '.config/dpane'
+        settings.mkdir(parents=True, exist_ok=True)
+        (settings / 'keep').write_text('user data')
+        create = installation_registry.RegistryHandle.create
+        def stop_after_stage(handle, name, data):
+            create(handle, name, data)
+            if name == installation_registry.UPDATE_STAGED:
+                raise OSError(errno.EIO, 'injected after stage record')
+        with patch.object(installation_registry.RegistryHandle, 'create', new=stop_after_stage):
+            with self.assertRaises(installation_install.InstallationError):
+                installer.update('1.1')
+        stage = self.home / '.local/lib/dpane/runtime/versions/1.1.staging'
+        stage_info = stage.stat()
+        with installation_registry.acquire(shared=True) as handle:
+            records = {name: handle.read(name) for name in handle.names()}
+            self.assertIn(installation_registry.UPDATE_STAGED, records)
+        manifest = installation_launch._manifest
+        def read_failure(fd, *args, **kwargs):
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) == (stage_info.st_dev, stage_info.st_ino):
+                raise OSError(errno.EIO, 'injected stage read failure')
+            return manifest(fd, *args, **kwargs)
+        with patch.object(installation_launch, '_manifest', side_effect=read_failure):
+            with self.assertRaises(installation_install.InstallationError) as stopped:
+                installer.cancel_unstarted_update()
+        self.assertIn('injected stage read failure', str(stopped.exception))
+        self.assertIn(str(stage), str(stopped.exception))
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual({name: handle.read(name) for name in handle.names()}, records)
+        self.assertEqual((stage / 'dpane').read_bytes(), (self.payload / 'dpane').read_bytes())
+        self.assertEqual((settings / 'keep').read_text(), 'user data')
+        installer.cancel_unstarted_update()
+        self.assertFalse(stage.exists())
+        installer.update('1.1')
+        self.assertEqual(os.readlink(self.home / '.local/lib/dpane/runtime/current'), 'versions/1.1')
+        self.assertEqual((settings / 'keep').read_text(), 'user data')
+
     def test_published_update_can_be_explicitly_committed_after_interruption(self):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
@@ -1721,10 +1932,12 @@ class FormalInstallationTests(unittest.TestCase):
         runtime = self.home / '.local/lib/dpane/runtime'
         with installation_registry.acquire(shared=True) as handle:
             before = {name: handle.read(name) for name in handle.names()}
-        with patch.object(installation_install, '_candidate_snapshot',
+        with patch.object(installation_install, '_read_candidate_requirements',
                           side_effect=OSError(errno.EIO, 'injected candidate read failure')):
-            with self.assertRaisesRegex(installation_install.InstallationError, 'injected candidate read failure'):
+            with self.assertRaises(installation_install.InstallationError) as stopped:
                 installer.update('1.1')
+        self.assertIn('injected candidate read failure', str(stopped.exception))
+        self.assertIn(str(self.payload / 'candidate-requirements.json'), str(stopped.exception))
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual({name: handle.read(name) for name in handle.names()}, before)
         self.assertEqual(os.readlink(runtime / 'current'), 'versions/1.0')
@@ -1733,6 +1946,21 @@ class FormalInstallationTests(unittest.TestCase):
         installer.update('1.1')
         self.assertEqual(os.readlink(runtime / 'current'), 'versions/1.1')
         self.assertEqual((settings / 'keep').read_text(), 'user data')
+
+    def test_candidate_entry_read_failure_identifies_source(self):
+        original = installation_launch._manifest
+        calls = 0
+        def manifest(fd, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError(errno.EIO, 'injected entry read failure')
+            return original(fd, **kwargs)
+        with patch.object(installation_launch, '_manifest', side_effect=manifest):
+            with self.assertRaises(installation_install.InstallationError) as stopped:
+                installation_install._candidate_snapshot(self.payload, self.entry, '1.0')
+        self.assertIn(str(self.entry), str(stopped.exception))
+        self.assertIn('injected entry read failure', str(stopped.exception))
 
     def test_uninstall_preflight_read_failure_preserves_and_retries(self):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
@@ -1745,8 +1973,10 @@ class FormalInstallationTests(unittest.TestCase):
             before = {name: handle.read(name) for name in handle.names()}
         with patch.object(installation_launch, 'validate_install_candidate',
                           side_effect=OSError(errno.EIO, 'injected installed read failure')):
-            with self.assertRaisesRegex(installation_install.InstallationError, 'injected installed read failure'):
+            with self.assertRaises(installation_install.InstallationError) as stopped:
                 installer.uninstall()
+        self.assertIn(str(runtime), str(stopped.exception))
+        self.assertIn('injected installed read failure', str(stopped.exception))
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual({name: handle.read(name) for name in handle.names()}, before)
         self.assertEqual(os.readlink(runtime / 'current'), 'versions/1.0')

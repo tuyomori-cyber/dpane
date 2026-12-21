@@ -132,21 +132,22 @@ def _inspect_targets(layout, record):
         finally:
             os.close(fd)
     checks = {
-        'entry': lambda: validate_recorded_entry(layout.parent / 'entry', record['contract']),
-        'runtime': lambda: validate_install_candidate(layout.parent / 'runtime',
-                                                       record['contract']['version'],
-                                                       record['runtime_files']),
-        'retained': lambda: installer._validate_retained(layout, record),
-        'forwarder': check_forwarder,
+        'entry': (layout.parent / 'entry',
+                  lambda: validate_recorded_entry(layout.parent / 'entry', record['contract'])),
+        'runtime': (layout.parent / 'runtime',
+                    lambda: validate_install_candidate(layout.parent / 'runtime',
+                                                       record['contract']['version'], record['runtime_files'])),
+        'retained': (layout.parent / 'runtime/versions', lambda: installer._validate_retained(layout, record)),
+        'forwarder': (layout.forwarder_dir / 'dpane', check_forwarder),
     }
     result = {}
-    for name, check in checks.items():
+    for name, (target, check) in checks.items():
         try:
             check()
-            result[name] = {'status': 'matches-record'}
+            result[name] = {'status': 'matches-record', 'target': str(target)}
         except (OSError, ValueError, EntryError, LaunchError, InstallationError,
                 paths.InstallationPathError) as error:
-            result[name] = {'status': 'unknown-or-mismatch', 'error': str(error)}
+            result[name] = {'status': 'unknown-or-mismatch', 'target': str(target), 'error': str(error)}
     return result
 
 

@@ -3,6 +3,8 @@ import errno
 import hashlib
 import json
 import importlib.util
+import contextlib
+import io
 import os
 from pathlib import Path
 import shutil
@@ -164,6 +166,37 @@ class MimeRecoveryTests(unittest.TestCase):
             mime_recovery.restore()
         self.assertEqual(target.read_bytes(), before)
         self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+
+    def test_admin_restore_read_failure_preserves_state_and_retries(self):
+        target = self.config / 'mimeapps.list'
+        before = b'[Default Applications]\ninode/directory=thunar.desktop;\n'
+        applied = b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+        target.write_bytes(before); target.chmod(0o600)
+        admin_path = Path(__file__).parents[1] / 'packaging/release/admin.py'
+        spec = importlib.util.spec_from_file_location('mime_failure_admin', admin_path)
+        admin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(admin)
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)}, clear=False):
+            mime_recovery.begin()
+            target.write_bytes(applied)
+            mime_recovery.capture_applied()
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                records = {name: handle.read(name) for name in handle.names() | handle.mime_names()}
+            with patch('sys.argv', ['dpane-admin', 'restore-default-file-manager']), \
+                    patch.object(mime_recovery, '_read', side_effect=OSError(errno.EIO, 'injected read failure')), \
+                    contextlib.redirect_stderr(io.StringIO()) as output:
+                self.assertEqual(admin.main(), 3)
+            self.assertIn('restore-default-file-manager', output.getvalue())
+            self.assertIn('injected read failure', output.getvalue())
+            self.assertIn(str(target), output.getvalue())
+            self.assertIn('inspect', output.getvalue())
+            self.assertEqual(target.read_bytes(), applied)
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                self.assertEqual({name: handle.read(name) for name in handle.names() | handle.mime_names()}, records)
+            with patch('sys.argv', ['dpane-admin', 'restore-default-file-manager']), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(admin.main(), 0)
+            self.assertEqual(target.read_bytes(), before)
 
     def test_extended_attributes_are_not_discarded(self):
         target = self.config / 'mimeapps.list'
@@ -656,6 +689,16 @@ class MimeRecoveryTests(unittest.TestCase):
                 os._exit(73)
             _, status = os.waitpid(child, 0)
             self.assertEqual(os.waitstatus_to_exitcode(status), 73)
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                records = {name: handle.read(name) for name in handle.names() | handle.mime_names()}
+            with patch.object(mime_recovery, '_read', side_effect=OSError(errno.EIO, 'injected default read failure')):
+                with self.assertRaises(candidate_desktop.CandidateDesktopError) as stopped:
+                    mime_recovery.set_default_file_manager()
+            self.assertIn('injected default read failure', str(stopped.exception))
+            self.assertIn(str(target), str(stopped.exception))
+            self.assertEqual(target.read_bytes(), planned)
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                self.assertEqual({name: handle.read(name) for name in handle.names() | handle.mime_names()}, records)
             external = planned + b'text/plain=external.desktop;\n'
             target.write_bytes(external)
             with self.assertRaises(ValueError):
@@ -684,6 +727,16 @@ class MimeRecoveryTests(unittest.TestCase):
             _, status = os.waitpid(child, 0)
             self.assertEqual(os.waitstatus_to_exitcode(status), 75)
             self.assertEqual(target.read_bytes(), nested)
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                records = {name: handle.read(name) for name in handle.names() | handle.mime_names()}
+            with patch.object(mime_recovery, '_read', side_effect=OSError(errno.EIO, 'injected default read failure')):
+                with self.assertRaises(candidate_desktop.CandidateDesktopError) as stopped:
+                    mime_recovery.set_default_file_manager()
+            self.assertIn('injected default read failure', str(stopped.exception))
+            self.assertIn(str(target), str(stopped.exception))
+            self.assertEqual(target.read_bytes(), nested)
+            with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                self.assertEqual({name: handle.read(name) for name in handle.names() | handle.mime_names()}, records)
             external = nested + b'text/plain=external.desktop;\n'
             target.write_bytes(external)
             with self.assertRaises(ValueError):

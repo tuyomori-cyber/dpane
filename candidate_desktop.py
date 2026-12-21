@@ -430,7 +430,13 @@ def _validate_candidate(handle, *, prepared=False, after_config=None, after_iden
         try:
             apps = installation_paths.open_xdg_directory(observation['desktop_directory'])
             try:
-                content = mime_recovery._read(config)
+                def read_config():
+                    try:
+                        return mime_recovery._read(config)
+                    except OSError as error:
+                        target = os.path.join(observation['target_directory'], 'mimeapps.list')
+                        raise CandidateDesktopError(f'候補設定を読み取れません ({target}): {error}') from error
+                content = read_config()
                 config_hash = None if content is None else hashlib.sha256(content).hexdigest()
                 file_identity = None if content is None else mime_recovery._file_identity(config)
                 found, digest, _ = installation_launch._file(apps, mime_recovery.DESKTOP_ID)
@@ -460,7 +466,7 @@ def _validate_candidate(handle, *, prepared=False, after_config=None, after_iden
                         or handle.read(registry.DESKTOP_PREPARE) != prepare_raw
                         or handle.read(registry.DESKTOP_METADATA) != metadata_raw
                         or mime_recovery._environment() != environment
-                        or mime_recovery._read(config) != content
+                        or read_config() != content
                         or (content is not None and mime_recovery._file_identity(config) != file_identity)
                         or [again.st_dev, again.st_ino, stat.S_IMODE(again.st_mode)] != identity
                         or again_digest != digest

@@ -2209,7 +2209,11 @@ def restore():
         try:
             _reject_temporaries(config)
             _check_parent(config, prepared)
-            before, current = (None if metadata['before_absent'] else snapshot[0]), _read(config)
+            try:
+                before, current = (None if metadata['before_absent'] else snapshot[0]), _read(config)
+            except OSError as error:
+                target = os.path.join(metadata['target_directory'], 'mimeapps.list')
+                raise MimeRecoveryError(f'MIME復元対象を読み取れません ({target}): {error}') from error
             installation_paths.verify_xdg_directory_path(metadata['target_directory'], config)
             if current != applied[0] or _file_identity(config) != identity:
                 raise MimeRecoveryError('対象設定が変更されたため復元を停止しました')
