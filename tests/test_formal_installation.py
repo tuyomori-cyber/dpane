@@ -84,6 +84,37 @@ class FormalInstallationTests(unittest.TestCase):
             self.assertIn('inspect', output.getvalue())
             self.assertIn('安全な再開方法を確認', output.getvalue())
 
+    def test_admin_settings_copy_failure_reports_partial_output_and_preserves_it(self):
+        import installation_settings
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        source = self.home / 'old-dpane'
+        source.mkdir(mode=0o700)
+        original = source / 'settings.json'
+        original.write_text('{"scale":110}', encoding='utf-8')
+        original.chmod(0o600)
+        destination = self.home / '.config/dpane/settings.json'
+        destination.parent.parent.mkdir(mode=0o700, exist_ok=True)
+        admin_path = Path(__file__).parents[1] / 'packaging/release/admin.py'
+        spec = importlib.util.spec_from_file_location('settings_failure_admin', admin_path)
+        admin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(admin)
+        original_fsync = os.fsync
+        def fail_destination_file(fd):
+            if destination.exists() and os.fstat(fd).st_ino == destination.stat().st_ino:
+                raise OSError(errno.EIO, '模擬同期障害')
+            return original_fsync(fd)
+        with patch('sys.argv', ['dpane-admin', 'migrate-settings', '--from-dir', str(source)]), \
+                patch.object(installation_settings.os, 'fsync', side_effect=fail_destination_file), \
+                contextlib.redirect_stderr(io.StringIO()) as output:
+            self.assertEqual(admin.main(), 3)
+        self.assertIn('模擬同期障害', output.getvalue())
+        self.assertIn('途中まで作成された設定', output.getvalue())
+        self.assertEqual(destination.read_text(), original.read_text())
+        with self.assertRaises(installation_settings.SettingsError):
+            installation_settings.copy_explicit(source, destination.parent)
+        self.assertEqual(destination.read_text(), original.read_text())
+
     def _update_candidate(self, installer, version):
         self._candidate(version)
         return installer.update(version)

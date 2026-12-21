@@ -244,6 +244,9 @@ def main():
         except (SettingsError, paths.InstallationPathError, registry.RegistryError, foundation.FoundationError,
                 ValueError, OSError) as error:
             print(f'Dpane: 設定を引継げません: {error}', file=sys.stderr)
+            print('Dpane: コピー元とコピー先を保持して状態を確認してください。'
+                  'コピー先に途中まで作成された設定が残る場合があり、再実行は既存ファイルで停止します。'
+                  '原因の解消後も内容を確認し、安全な方法を選んでください。', file=sys.stderr)
             return 3
         print('Dpane: 設定を引継ぎました: ' + (', '.join(copied) if copied else '対象なし'))
         return 0
