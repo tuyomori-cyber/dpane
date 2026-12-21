@@ -108,6 +108,22 @@ class FileSystemObservations(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 observe_in_scratch(parent)
 
+    def test_scratch_probe_cleanup_can_remove_replacement_after_check(self):
+        # Demonstrates why this experimental cleanup cannot be adopted as a
+        # safe production preflight in the presence of non-cooperative writes.
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = Path(temporary)
+            original = os.unlink
+            def replace_before_unlink(name, *args, **kwargs):
+                if name == 'link':
+                    scratch = parent / 'probe'
+                    (scratch / 'foreign').write_bytes(b'foreign data')
+                    os.replace(scratch / 'foreign', scratch / 'link')
+                return original(name, *args, **kwargs)
+            with patch.object(os, 'unlink', side_effect=replace_before_unlink):
+                observe_in_scratch(parent)
+            self.assertFalse((parent / 'probe').exists())
+
     @unittest.skipUnless(hasattr(os, 'fork'), 'requires fork')
     def test_scratch_probe_process_exit_leaves_unadopted_artifacts(self):
         with tempfile.TemporaryDirectory() as temporary:

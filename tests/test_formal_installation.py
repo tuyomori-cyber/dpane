@@ -9,6 +9,8 @@ import tempfile
 import unittest
 import warnings
 import json
+import io
+import contextlib
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -62,6 +64,25 @@ class FormalInstallationTests(unittest.TestCase):
         path.write_text(json.dumps({'schema': 1, 'entry_format': 1, 'record_format': 1,
                                     'payload_abi': 1, 'admin_format': 1, 'version': version}))
         path.chmod(0o600)
+
+    def test_admin_failure_guides_inspection_without_choosing_recovery(self):
+        admin_path = Path(__file__).parents[1] / 'packaging/release/admin.py'
+        spec = importlib.util.spec_from_file_location('failure_guidance_admin', admin_path)
+        admin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(admin)
+        for command, target, exception in (
+            ('resume-published-update', 'installation_install.FormalInstaller.resume_published_update',
+             installation_install.InstallationError('模擬読取障害')),
+            ('restore-default-file-manager', 'mime_recovery.restore',
+             mime_recovery.MimeRecoveryError('模擬読取障害')),
+        ):
+            with self.subTest(command=command), patch('sys.argv', ['dpane-admin', command]), \
+                    patch(target, side_effect=exception), contextlib.redirect_stderr(io.StringIO()) as output:
+                self.assertEqual(admin.main(), 3)
+            self.assertIn(command, output.getvalue())
+            self.assertIn('模擬読取障害', output.getvalue())
+            self.assertIn('inspect', output.getvalue())
+            self.assertIn('安全な再開方法を確認', output.getvalue())
 
     def _update_candidate(self, installer, version):
         self._candidate(version)
@@ -1688,6 +1709,29 @@ class FormalInstallationTests(unittest.TestCase):
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual(handle.names(), {'operation.committed'})
             self.assertEqual(json.loads(handle.read('operation.committed')[0])['contract']['version'], '1.1')
+        self.assertEqual((settings / 'keep').read_text(), 'user data')
+
+    def test_update_candidate_read_failure_before_mutation_preserves_and_retries(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        settings = self.home / '.config/dpane'
+        settings.mkdir(parents=True, exist_ok=True)
+        (settings / 'keep').write_text('user data')
+        self._candidate('1.1')
+        runtime = self.home / '.local/lib/dpane/runtime'
+        with installation_registry.acquire(shared=True) as handle:
+            before = {name: handle.read(name) for name in handle.names()}
+        with patch.object(installation_install, '_candidate_snapshot',
+                          side_effect=OSError(errno.EIO, 'injected candidate read failure')):
+            with self.assertRaisesRegex(installation_install.InstallationError, 'injected candidate read failure'):
+                installer.update('1.1')
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual({name: handle.read(name) for name in handle.names()}, before)
+        self.assertEqual(os.readlink(runtime / 'current'), 'versions/1.0')
+        self.assertEqual(set(os.listdir(runtime / 'versions')), {'1.0'})
+        self.assertEqual((settings / 'keep').read_text(), 'user data')
+        installer.update('1.1')
+        self.assertEqual(os.readlink(runtime / 'current'), 'versions/1.1')
         self.assertEqual((settings / 'keep').read_text(), 'user data')
 
     def test_published_update_process_exit_resumes_with_independent_admin(self):

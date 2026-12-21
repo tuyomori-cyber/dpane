@@ -257,7 +257,9 @@ def main():
                 print('Dpane: 未開始のMIME復元を取り消しました。')
         except (MimeRecoveryError, paths.InstallationPathError, registry.RegistryError,
                 foundation.FoundationError, OSError, ValueError) as error:
-            print(f'Dpane: MIME復旧操作を停止しました: {error}', file=sys.stderr)
+            print(f'Dpane: {args.command} を停止しました: {error}', file=sys.stderr)
+            print('Dpane: 設定・配置・管理記録を変更せず保持し、inspect で状態を確認してください。'
+                  '原因が解消しても、記録と対象を照合し、安全な再開方法を確認してから操作してください。', file=sys.stderr)
             return 3
         return 0
     if args.command in ('install', 'reinstall', 'resume-install', 'resume-candidate-install', 'resume-basic-menu', 'register-candidate', 'update', 'prune', 'uninstall', 'resume-unstarted-uninstall', 'cancel-unstarted-update',
@@ -302,7 +304,9 @@ def main():
             else:
                 installer.resume_unstarted_prune()
         except InstallationError as error:
-            print(f'Dpane: 操作を停止しました: {error}', file=sys.stderr)
+            print(f'Dpane: {args.command} を停止しました: {error}', file=sys.stderr)
+            print('Dpane: 設定・配置・管理記録を変更せず保持し、inspect で状態を確認してください。'
+                  '原因が解消しても、記録と対象を照合し、安全な再開方法を確認してから操作してください。', file=sys.stderr)
             return 3
         print('Dpane: 操作を完了しました。')
         return 0
