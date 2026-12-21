@@ -3,6 +3,8 @@
 All paths are created by TemporaryDirectory. It deliberately does not claim
 protection against a writer racing the final comparison and os.replace.
 """
+import ctypes
+import errno
 import os
 from pathlib import Path
 import stat
@@ -119,6 +121,35 @@ class K4TransitionExperiment(unittest.TestCase):
         self.transition(self.original, self.temporary_value, 'original', race)
         self.assertEqual(self.target.read_bytes(), self.temporary_value)
         self.assertNotEqual((self.backup / 'original').read_bytes(), changed)
+
+    def test_exchange_preserves_racing_bytes_but_changes_live_target(self):
+        # An exchange can retain the previous inode, but does not satisfy the
+        # K4 condition that a competing setting must not be overwritten.
+        libc = ctypes.CDLL(None, use_errno=True)
+        exchange = getattr(libc, 'renameat2', None)
+        if exchange is None:
+            self.skipTest('libc renameat2 unavailable')
+        exchange.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        exchange.restype = ctypes.c_int
+        self.new_file(self.stage, self.temporary_value, 0o664)
+        initial = self.snapshot(self.target)
+        self.assertEqual(initial[1], self.original)
+        external = self.original + b'application/pdf=external.desktop;\n'
+        self.target.write_bytes(external)
+        writer = os.open(self.target, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+        fd = os.open(self.config, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if exchange(fd, os.fsencode(self.stage.name), fd, os.fsencode(self.target.name), 2) != 0:
+                number = ctypes.get_errno()
+                if number in (errno.ENOSYS, errno.EOPNOTSUPP, errno.EINVAL):
+                    self.skipTest(f'rename exchange unsupported: {os.strerror(number)}')
+                raise OSError(number, os.strerror(number))
+            os.write(writer, b'image/png=external.desktop;\n')
+        finally:
+            os.close(fd)
+            os.close(writer)
+        self.assertEqual(self.stage.read_bytes(), external + b'image/png=external.desktop;\n')
+        self.assertEqual(self.target.read_bytes(), self.temporary_value)
 
     def test_interruption_keeps_backup_and_visible_state(self):
         for phase in ('backup', 'staged', 'replaced'):
