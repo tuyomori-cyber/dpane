@@ -1734,6 +1734,27 @@ class FormalInstallationTests(unittest.TestCase):
         self.assertEqual(os.readlink(runtime / 'current'), 'versions/1.1')
         self.assertEqual((settings / 'keep').read_text(), 'user data')
 
+    def test_uninstall_preflight_read_failure_preserves_and_retries(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        settings = self.home / '.config/dpane'
+        settings.mkdir(parents=True, exist_ok=True)
+        (settings / 'keep').write_text('user data')
+        runtime = self.home / '.local/lib/dpane/runtime'
+        with installation_registry.acquire(shared=True) as handle:
+            before = {name: handle.read(name) for name in handle.names()}
+        with patch.object(installation_launch, 'validate_install_candidate',
+                          side_effect=OSError(errno.EIO, 'injected installed read failure')):
+            with self.assertRaisesRegex(installation_install.InstallationError, 'injected installed read failure'):
+                installer.uninstall()
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual({name: handle.read(name) for name in handle.names()}, before)
+        self.assertEqual(os.readlink(runtime / 'current'), 'versions/1.0')
+        self.assertEqual((settings / 'keep').read_text(), 'user data')
+        self.assertEqual(installer.uninstall(), 'no-candidate')
+        self.assertFalse(runtime.exists())
+        self.assertEqual((settings / 'keep').read_text(), 'user data')
+
     def test_published_update_process_exit_resumes_with_independent_admin(self):
         config_env = patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.home / '.config')})
         config_env.start()
