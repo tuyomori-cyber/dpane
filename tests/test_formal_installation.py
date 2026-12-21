@@ -873,6 +873,39 @@ class FormalInstallationTests(unittest.TestCase):
             self.assertNotIn('guidance', result[name])
         self.assertEqual(list(local.iterdir()), [])
 
+    def test_independent_inspection_lists_initial_targets_without_creating_them(self):
+        admin_path = Path(__file__).parents[1] / 'packaging/release/admin.py'
+        spec = importlib.util.spec_from_file_location('initial_targets_admin', admin_path)
+        admin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(admin)
+        config, data = Path(self.tmp.name) / 'config', Path(self.tmp.name) / 'data'
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': str(config), 'XDG_DATA_HOME': str(data)}):
+            result = admin.inspect()
+        targets = result['initial_targets']
+        self.assertFalse(targets['authorizes_installation'])
+        self.assertIn('FS機能', targets['guidance'])
+        self.assertEqual(targets['placement'], str(self.home / '.local/lib/dpane'))
+        self.assertEqual(targets['forwarder'], str(self.home / '.local/bin/dpane'))
+        self.assertEqual(targets['settings'], str(config / 'dpane'))
+        self.assertEqual(targets['menu'], str(data / 'applications/io.github.tuyomori_cyber.Dpane.Menu.desktop'))
+        self.assertFalse((self.home / '.local').exists())
+        self.assertFalse(config.exists())
+        self.assertFalse(data.exists())
+
+    def test_initial_target_diagnostic_reports_invalid_xdg_values_independently(self):
+        admin_path = Path(__file__).parents[1] / 'packaging/release/admin.py'
+        spec = importlib.util.spec_from_file_location('invalid_initial_targets_admin', admin_path)
+        admin = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(admin)
+        with patch.dict(os.environ, {'XDG_CONFIG_HOME': '/tmp/../invalid',
+                                     'XDG_DATA_HOME': '/tmp/../invalid'}):
+            targets = admin.inspect()['initial_targets']
+        self.assertFalse(targets['authorizes_installation'])
+        self.assertIn('不正', targets['settings_error'])
+        self.assertIn('不正', targets['menu_error'])
+        self.assertEqual(targets['placement'], str(self.home / '.local/lib/dpane'))
+        self.assertFalse((self.home / '.local').exists())
+
     def test_initial_install_records_and_validates_fixed_targets(self):
         installation_install.FormalInstaller(self.payload, self.entry).install('1.0')
         parent = self.home / '.local/lib/dpane'

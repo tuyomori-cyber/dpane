@@ -114,11 +114,17 @@ class QuarantineExperiment(unittest.TestCase):
     def test_process_exit_after_move_leaves_data_without_recovery_record(self):
         child = os.fork()
         if child == 0:
-            with patch.object(os, 'fsync', side_effect=lambda _fd: os._exit(73)):
-                self.move()
+            try:
+                with patch.object(os, 'fsync', side_effect=lambda _fd: os._exit(73)):
+                    self.move()
+            except unittest.SkipTest:
+                os._exit(77)
             os._exit(74)
         _, status = os.waitpid(child, 0)
-        self.assertEqual(os.waitstatus_to_exitcode(status), 73)
+        status = os.waitstatus_to_exitcode(status)
+        if status == 77:
+            self.skipTest('renameat2 no-replace unsupported in temporary filesystem')
+        self.assertEqual(status, 73)
         self.assertFalse(self.stage.exists())
         self.assertEqual((self.dest / 'held/unknown').read_bytes(), b'user data')
 

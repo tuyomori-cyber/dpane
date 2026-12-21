@@ -173,6 +173,30 @@ def _snapshots(result):
             result[name]['missing_path'] = str(parent.parent if missing == '.local' else parent)
             result[name]['guidance'] = ('親の不在は初期状態として許容されます。'
                                         '実際の導入可否は安全検査と操作時に確認します。')
+    result['initial_targets'] = _initial_targets()
+    return result
+
+
+def _initial_targets():
+    """Describe candidate paths only; this is not an installation preflight."""
+    result = {'authorizes_installation': False,
+              'guidance': '初回導入時の候補パスです。存在・権限・必要なFS機能はこの表示では確認していません。'}
+    try:
+        layout = paths.release_layout()
+        result['placement'] = str(layout.parent)
+        result['forwarder'] = str(layout.forwarder_dir / 'dpane')
+        result['management'] = str(layout.management)
+    except paths.InstallationPathError as error:
+        result['placement_error'] = str(error)
+    try:
+        result['settings'] = str(paths.initial_config_directory())
+    except paths.InstallationPathError as error:
+        result['settings_error'] = str(error)
+    try:
+        import menu_registration
+        result['menu'] = str(menu_registration._apps_path() / menu_registration.DESKTOP_ID)
+    except (OSError, ValueError, paths.InstallationPathError) as error:
+        result['menu_error'] = str(error)
     return result
 
 
