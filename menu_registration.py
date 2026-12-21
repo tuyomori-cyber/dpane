@@ -58,11 +58,17 @@ def _apps_path():
 def _prepare_apps(path):
     missing = []
     current = path
-    while not os.path.lexists(current):
-        if current == current.parent:
-            raise MenuError('メニューの親を確認できません')
-        missing.append(current.name)
-        current = current.parent
+    while True:
+        try:
+            os.lstat(current)
+            break
+        except FileNotFoundError:
+            if current == current.parent:
+                raise MenuError('メニューの親を確認できません')
+            missing.append(current.name)
+            current = current.parent
+        except OSError as error:
+            raise MenuError(f'メニューの親を確認できません ({current}): {error}') from error
     shared = installation_paths.xdg_shared_paths(path)
     if missing:
         return installation_paths.prepare_shared_directories(current, tuple(reversed(missing)), shared_paths=shared)
@@ -272,7 +278,13 @@ def remove(handle):
             if (info.st_dev, info.st_ino) != (named.st_dev, named.st_ino):
                 raise MenuError('メニュー項目が置換されました')
             os.unlink(DESKTOP_ID, dir_fd=apps)
+        # A previous attempt may have removed the entry but failed to sync
+        # its parent. Re-sync even when it is already absent before retiring
+        # the removal journal.
+        try:
             os.fsync(apps)
+        except OSError as error:
+            raise MenuError(f'メニュー撤去先を同期できません ({prepare["directory"]}): {error}') from error
         for name in (registry.MENU_METADATA, registry.MENU_PREPARE, registry.MENU_REMOVE):
             installation_paths.verify_xdg_directory_path(prepare['directory'], apps)
             try:

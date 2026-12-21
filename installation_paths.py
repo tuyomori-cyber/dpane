@@ -13,6 +13,10 @@ class InstallationPathError(Exception):
     pass
 
 
+class InstallationDirectoryAbsent(InstallationPathError):
+    """A component was absent when opened under a verified parent."""
+
+
 class ReleaseLayout(NamedTuple):
     """Fixed account-relative paths; deriving them does not create anything."""
     home: Path
@@ -123,7 +127,10 @@ def open_existing_directory(path, *, shared_paths=()):
         check(os.fstat(fd), not parts, '/', fd)
         current = ''
         for index, name in enumerate(parts):
-            child = os.open(name, flags, dir_fd=fd)
+            try:
+                child = os.open(name, flags, dir_fd=fd)
+            except FileNotFoundError as error:
+                raise InstallationDirectoryAbsent(f'ディレクトリがありません: {current}/{name}') from error
             try:
                 info = os.fstat(child)
                 current += '/' + name

@@ -176,6 +176,13 @@ def _copy_tree(source, parent_fd, target):
         os.close(source_fd)
 
 
+def _copy_candidate(source, parent_fd, name, destination):
+    try:
+        _copy_tree(source, parent_fd, name)
+    except (OSError, installation_paths.InstallationPathError, InstallationError) as error:
+        raise InstallationError(f'配布候補 ({source}) から配置先 ({destination}) へ複製できません: {error}') from error
+
+
 def _forwarder(parent):
     target = str(parent / 'entry' / 'dpane-entry')
     return ('#!/usr/bin/python3 -I\nimport os, sys\n'
@@ -733,11 +740,17 @@ class FormalInstaller:
             directory = menu_registration._apps_path()
             boundary = directory
             missing = []
-            while not os.path.lexists(boundary):
-                if boundary == boundary.parent:
-                    raise InstallationError('候補の親を確認できません')
-                missing.append(boundary.name)
-                boundary = boundary.parent
+            while True:
+                try:
+                    os.lstat(boundary)
+                    break
+                except FileNotFoundError:
+                    if boundary == boundary.parent:
+                        raise InstallationError('候補の親を確認できません')
+                    missing.append(boundary.name)
+                    boundary = boundary.parent
+                except OSError as error:
+                    raise InstallationError(f'候補の親を確認できません ({boundary}): {error}') from error
             missing.reverse()
             shared = installation_paths.xdg_shared_paths(directory)
             apps = installation_paths.open_existing_directory(boundary, shared_paths=shared)
@@ -1741,7 +1754,7 @@ class FormalInstaller:
                 stage = version + '.staging'
                 if version in os.listdir(versions_fd) or stage in os.listdir(versions_fd):
                     raise InstallationError('新版の配置先を採用できません')
-                _copy_tree(self.payload_source, versions_fd, stage)
+                _copy_candidate(self.payload_source, versions_fd, stage, layout.parent / 'runtime/versions' / stage)
                 stage_fd = os.open(stage, _DIR_FLAGS, dir_fd=versions_fd)
                 try:
                     stage_record = _update_stage_record(pending, versions_fd, stage_fd)
@@ -1854,7 +1867,7 @@ class FormalInstaller:
         # All creations are exclusive.  Any failure leaves pending plus the
         # actual residue for a later explicit recovery operation.
         if not entry_placed:
-            _copy_tree(self.entry_source, parent_fd, 'entry')
+            _copy_candidate(self.entry_source, parent_fd, 'entry', layout.parent / 'entry')
         entry_fd = installation_launch._directory(parent_fd, 'entry')
         try:
             entry_info = os.fstat(entry_fd)
@@ -1883,7 +1896,7 @@ class FormalInstaller:
             os.mkdir('versions', 0o700, dir_fd=runtime_fd)
             versions_fd = os.open('versions', _DIR_FLAGS, dir_fd=runtime_fd)
             try:
-                _copy_tree(self.payload_source, versions_fd, version)
+                _copy_candidate(self.payload_source, versions_fd, version, layout.parent / 'runtime/versions' / version)
                 version_fd = os.open(version, _DIR_FLAGS, dir_fd=versions_fd)
                 try:
                     version_marker = json.dumps({'schema': 1, 'version': version,

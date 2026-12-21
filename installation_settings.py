@@ -93,6 +93,8 @@ def _read(directory, name, *, allow_group_write=False):
             raise SettingsError('設定ファイルが読込み中に変更されました')
         _validate(name, data)
         return data
+    except FileNotFoundError as error:
+        raise SettingsError(f'設定ファイルが読込み中に失われました ({name}): {error}') from error
     finally:
         os.close(fd)
 
@@ -104,8 +106,8 @@ def _open_destination(path):
     try:
         return installation_paths.open_xdg_directory(path)
     except installation_paths.InstallationPathError as error:
-        if path.exists():
-            raise SettingsError(f'設定先を開けません: {error}') from error
+        if not isinstance(error, installation_paths.InstallationDirectoryAbsent):
+            raise SettingsError(f'設定先を開けません ({path}): {error}') from error
     parent = installation_paths.open_xdg_directory(path.parent)
     try:
         fd, _ = installation_paths.create_child_directory(parent, 'dpane', allow_existing=False,
@@ -124,9 +126,9 @@ def validate_existing(directory):
     try:
         fd = installation_paths.open_existing_directory(directory, shared_paths=shared)
     except installation_paths.InstallationPathError as error:
-        if not Path(directory).exists():
+        if isinstance(error, installation_paths.InstallationDirectoryAbsent):
             return ()
-        raise SettingsError(f'設定先を開けません: {error}') from error
+        raise SettingsError(f'設定先を開けません ({directory}): {error}') from error
     try:
         found = []
         try:

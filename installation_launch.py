@@ -67,6 +67,8 @@ def _file(parent, name, *, limit=None):
                 or not _same(info, os.stat(name, dir_fd=parent, follow_symlinks=False))):
             raise LaunchError('検査中にファイルが置換されました')
         return info, digest.hexdigest(), bytes(data) if data is not None else None
+    except FileNotFoundError as error:
+        raise LaunchError(f'検査中にファイルが失われました ({name}): {error}') from error
     finally:
         os.close(fd)
 

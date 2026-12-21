@@ -7,9 +7,11 @@ import ctypes
 import errno
 import os
 from pathlib import Path
+import shutil
 import stat
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 class K4TransitionExperiment(unittest.TestCase):
@@ -90,6 +92,27 @@ class K4TransitionExperiment(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.target.stat().st_mode), 0o664)
         self.assertEqual((self.backup / 'original').read_bytes(), self.original)
         self.assertEqual((self.backup / 'temporary').read_bytes(), self.temporary_value)
+
+    def test_byte_and_mode_copy_does_not_preserve_extended_attributes(self):
+        try:
+            os.setxattr(self.target, 'user.dpane-k4-test', b'preserve-me')
+        except OSError as error:
+            self.skipTest(f'extended attributes unavailable: {error}')
+        self.transition(self.original, self.temporary_value, 'original')
+        self.assertNotIn('user.dpane-k4-test', os.listxattr(self.target))
+        self.assertNotIn('user.dpane-k4-test', os.listxattr(self.backup / 'original'))
+
+    def test_copy2_can_succeed_when_attribute_copy_is_denied(self):
+        try:
+            os.setxattr(self.target, 'user.dpane-k4-test', b'preserve-me')
+        except OSError as error:
+            self.skipTest(f'extended attributes unavailable: {error}')
+        copied = self.backup / 'copy2'
+        with patch.object(os, 'setxattr', side_effect=OSError(errno.EPERM, 'injected attribute failure')):
+            shutil.copy2(self.target, copied)
+        self.assertEqual(copied.read_bytes(), self.original)
+        self.assertNotIn('user.dpane-k4-test', os.listxattr(copied))
+        self.assertEqual(os.getxattr(self.target, 'user.dpane-k4-test'), b'preserve-me')
 
     def test_external_change_before_final_check_is_preserved(self):
         changed = self.original + b'application/pdf=external.desktop;\n'

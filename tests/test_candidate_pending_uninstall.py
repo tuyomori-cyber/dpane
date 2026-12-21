@@ -1,4 +1,5 @@
 """Isolated direct removal of an unstarted candidate registration."""
+import errno
 import os
 from pathlib import Path
 import subprocess
@@ -47,6 +48,27 @@ class CandidatePendingUninstallTests(unittest.TestCase):
         self.assertEqual(self.installer.uninstall(), 'no-candidate')
         self._assert_removed()
         self.assertFalse(self.apps.exists())
+
+    def test_candidate_parent_lookup_failure_preserves_records_and_retries(self):
+        self.apps.rmdir()
+        with registry.acquire(mime_recovery=True, shared=True) as handle:
+            records = {name: handle.read(name) for name in handle.names()}
+        original = os.lstat
+        def fail_lookup(path, *args, **kwargs):
+            if os.fspath(path) == str(self.apps):
+                raise OSError(errno.EIO, 'injected candidate parent failure')
+            return original(path, *args, **kwargs)
+        with patch.object(installation_install.os, 'lstat', side_effect=fail_lookup):
+            with self.assertRaises(installation_install.InstallationError) as stopped:
+                self.installer.uninstall()
+        self.assertIn(str(self.apps), str(stopped.exception))
+        self.assertIn('injected candidate parent failure', str(stopped.exception))
+        self.assertFalse(self.apps.exists())
+        self.assertTrue((self.home / '.local/bin/dpane').exists())
+        with registry.acquire(mime_recovery=True, shared=True) as handle:
+            self.assertEqual({name: handle.read(name) for name in handle.names()}, records)
+        self.assertEqual(self.installer.uninstall(), 'no-candidate')
+        self._assert_removed()
 
     def test_independent_admin_uninstalls_unstarted_candidate(self):
         admin = self.fixture._independent_admin()

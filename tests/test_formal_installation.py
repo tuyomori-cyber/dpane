@@ -205,6 +205,131 @@ class FormalInstallationTests(unittest.TestCase):
             with installation_registry.acquire(shared=True) as handle:
                 self.assertEqual(handle.mime_names(), set())
 
+    def test_basic_menu_lookup_failure_preserves_state_and_resumes(self):
+        import menu_registration
+        data = Path(self.tmp.name) / 'data'
+        data.mkdir(mode=0o700)
+        neighbor = data / 'other-app'
+        neighbor.write_text('keep')
+        applications = data / 'applications'
+        settings = self.home / '.config/dpane'
+        settings.mkdir(parents=True)
+        (settings / 'keep').write_text('user data')
+        original = os.lstat
+        def fail_lookup(path, *args, **kwargs):
+            if os.fspath(path) == str(applications):
+                raise OSError(errno.EIO, 'injected menu lookup failure')
+            return original(path, *args, **kwargs)
+        with patch.dict(os.environ, {'HOME': str(self.home), 'XDG_DATA_HOME': str(data)}):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            with patch.object(menu_registration.os, 'lstat', side_effect=fail_lookup):
+                with self.assertRaises(installation_install.InstallationError) as stopped:
+                    installer.install_basic('1.0')
+            self.assertIn(str(applications), str(stopped.exception))
+            self.assertIn('injected menu lookup failure', str(stopped.exception))
+            self.assertFalse(applications.exists())
+            self.assertEqual(neighbor.read_text(), 'keep')
+            self.assertEqual((settings / 'keep').read_text(), 'user data')
+            with installation_registry.acquire(shared=True, menu_recovery=True) as handle:
+                self.assertEqual(handle.names(), {installation_registry.COMMITTED, installation_registry.BASIC_PENDING})
+                self.assertEqual(handle.menu_names(), set())
+            installer.resume_basic_menu()
+            self.assertTrue((applications / menu_registration.DESKTOP_ID).is_file())
+            self.assertEqual(neighbor.read_text(), 'keep')
+            self.assertEqual((settings / 'keep').read_text(), 'user data')
+
+    def test_menu_parent_dangling_link_is_not_treated_as_missing(self):
+        import menu_registration
+        data = Path(self.tmp.name) / 'data'
+        data.mkdir(mode=0o700)
+        applications = data / 'applications'
+        applications.symlink_to('missing-target')
+        with self.assertRaises(installation_paths.InstallationPathError):
+            menu_registration._prepare_apps(applications)
+        self.assertEqual(os.readlink(applications), 'missing-target')
+        self.assertFalse((data / 'missing-target').exists())
+
+    def test_uninstall_resyncs_menu_parent_after_removal_sync_failure(self):
+        import menu_registration
+        data = Path(self.tmp.name) / 'data'
+        data.mkdir(mode=0o700)
+        settings = self.home / '.config/dpane'
+        settings.mkdir(parents=True)
+        (settings / 'keep').write_text('user data')
+        with patch.dict(os.environ, {'HOME': str(self.home), 'XDG_DATA_HOME': str(data)}):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            installer.install_basic('1.0')
+            applications = data / 'applications'
+            target = applications / menu_registration.DESKTOP_ID
+            neighbor = applications / 'other.desktop'
+            neighbor.write_bytes(b'other application')
+            apps_info = applications.stat()
+            sync = os.fsync
+            def fail_sync(fd):
+                info = os.fstat(fd)
+                if (info.st_dev, info.st_ino) == (apps_info.st_dev, apps_info.st_ino):
+                    raise OSError(errno.EIO, 'injected menu parent sync failure')
+                return sync(fd)
+            with patch.object(menu_registration.os, 'fsync', side_effect=fail_sync):
+                with self.assertRaises(installation_install.InstallationError) as stopped:
+                    installer.uninstall()
+            self.assertIn('injected menu parent sync failure', str(stopped.exception))
+            self.assertIn(str(applications), str(stopped.exception))
+            self.assertFalse(target.exists())
+            with installation_registry.acquire(shared=True, menu_recovery=True) as handle:
+                records = {name: handle.read(name) for name in handle.names() | handle.menu_names()}
+                self.assertIn(installation_registry.MENU_REMOVE, handle.menu_names())
+            with patch.object(menu_registration.os, 'fsync', side_effect=fail_sync):
+                with self.assertRaises(installation_install.InstallationError) as stopped:
+                    installer.uninstall()
+            self.assertIn('injected menu parent sync failure', str(stopped.exception))
+            self.assertIn(str(applications), str(stopped.exception))
+            with installation_registry.acquire(shared=True, menu_recovery=True) as handle:
+                self.assertEqual({name: handle.read(name) for name in handle.names() | handle.menu_names()}, records)
+            self.assertTrue((self.home / '.local/lib/dpane/runtime').exists())
+            self.assertEqual((settings / 'keep').read_text(), 'user data')
+            installer.uninstall()
+            self.assertFalse(target.exists())
+            self.assertFalse((self.home / '.local/lib/dpane/runtime').exists())
+            self.assertEqual((settings / 'keep').read_text(), 'user data')
+            self.assertEqual(neighbor.read_bytes(), b'other application')
+
+    def test_uninstall_menu_disappearing_after_open_preserves_removal_journal(self):
+        import menu_registration
+        data = Path(self.tmp.name) / 'data'
+        data.mkdir(mode=0o700)
+        with patch.dict(os.environ, {'HOME': str(self.home), 'XDG_DATA_HOME': str(data)}):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            installer.install_basic('1.0')
+            target = data / 'applications' / menu_registration.DESKTOP_ID
+            original_create = installation_registry.RegistryHandle.create
+            original_stat = os.stat
+            armed = [False]
+            def create(handle, name, value):
+                result = original_create(handle, name, value)
+                if name == installation_registry.MENU_REMOVE:
+                    armed[0] = True
+                return result
+            def disappear(name, *args, **kwargs):
+                if armed[0] and os.fspath(name) == menu_registration.DESKTOP_ID and kwargs.get('dir_fd') is not None:
+                    armed[0] = False
+                    os.unlink(name, dir_fd=kwargs['dir_fd'])
+                    raise FileNotFoundError(errno.ENOENT, 'injected removed after open')
+                return original_stat(name, *args, **kwargs)
+            with patch.object(installation_registry.RegistryHandle, 'create', new=create), \
+                    patch.object(installation_launch.os, 'stat', side_effect=disappear):
+                with self.assertRaises(installation_install.InstallationError) as stopped:
+                    installer.uninstall()
+            self.assertIn('injected removed after open', str(stopped.exception))
+            self.assertFalse(target.exists())
+            self.assertTrue((self.home / '.local/lib/dpane/runtime').exists())
+            with installation_registry.acquire(shared=True, menu_recovery=True) as handle:
+                self.assertIn(installation_registry.MENU_REMOVE, handle.menu_names())
+                self.assertIn(installation_registry.MENU_PREPARE, handle.menu_names())
+                self.assertIn(installation_registry.MENU_METADATA, handle.menu_names())
+            installer.uninstall()
+            self.assertFalse((self.home / '.local/lib/dpane/runtime').exists())
+
     def test_basic_install_preserves_implicit_default_after_cache_refresh(self):
         import menu_registration
         root = Path(self.tmp.name)
@@ -1050,8 +1175,10 @@ class FormalInstallationTests(unittest.TestCase):
     def _initial_storage_failure(self, number):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         with patch.object(installation_install, '_copy_tree', side_effect=OSError(number, 'injected')):
-            with self.assertRaises(installation_install.InstallationError):
+            with self.assertRaises(installation_install.InstallationError) as stopped:
                 installer.install('1.0', candidate_required=True)
+        self.assertIn(str(self.entry), str(stopped.exception))
+        self.assertIn(str(self.home / '.local/lib/dpane/entry'), str(stopped.exception))
         with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
             self.assertEqual(handle.names(), {installation_registry.PENDING, installation_registry.CANDIDATE_PENDING})
         self.assertFalse((self.home / '.local/lib/dpane/entry').exists())
@@ -1674,6 +1801,26 @@ class FormalInstallationTests(unittest.TestCase):
         with installation_registry.acquire(shared=True) as handle:
             self.assertEqual(handle.names(), {'operation.committed'})
 
+    def test_update_preserves_dangling_settings_directory_and_records(self):
+        installer = installation_install.FormalInstaller(self.payload, self.entry)
+        installer.install('1.0')
+        config = self.home / '.config'
+        config.mkdir(mode=0o700)
+        settings = config / 'dpane'
+        settings.symlink_to('missing-settings')
+        self._candidate('1.1')
+        runtime = self.home / '.local/lib/dpane/runtime'
+        with installation_registry.acquire(shared=True) as handle:
+            before = {name: handle.read(name) for name in handle.names()}
+        with self.assertRaises(installation_install.InstallationError) as stopped:
+            installer.update('1.1')
+        self.assertIn(str(settings), str(stopped.exception))
+        self.assertEqual(os.readlink(settings), 'missing-settings')
+        self.assertEqual(os.readlink(runtime / 'current'), 'versions/1.0')
+        self.assertEqual(set(os.listdir(runtime / 'versions')), {'1.0'})
+        with installation_registry.acquire(shared=True) as handle:
+            self.assertEqual({name: handle.read(name) for name in handle.names()}, before)
+
     def test_partial_update_copy_failure_is_preserved_not_silently_cancelled(self):
         installer = installation_install.FormalInstaller(self.payload, self.entry)
         installer.install('1.0')
@@ -1695,9 +1842,12 @@ class FormalInstallationTests(unittest.TestCase):
                 os.close(stage_fd)
             raise OSError(errno.EIO, 'injected copy failure')
         with patch.object(installation_install, '_copy_tree', side_effect=partial_copy):
-            with self.assertRaisesRegex(installation_install.InstallationError, 'injected copy failure'):
+            with self.assertRaises(installation_install.InstallationError) as stopped:
                 installer.update('1.1')
         stage = runtime / 'versions/1.1.staging'
+        self.assertIn('injected copy failure', str(stopped.exception))
+        self.assertIn(str(self.payload), str(stopped.exception))
+        self.assertIn(str(stage), str(stopped.exception))
         with installation_registry.acquire(shared=True) as handle:
             records = {name: handle.read(name) for name in handle.names()}
             self.assertEqual(set(records), {installation_registry.COMMITTED, installation_registry.PENDING})

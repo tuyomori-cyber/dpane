@@ -1,4 +1,5 @@
 import json
+import errno
 import os
 from pathlib import Path
 import tempfile
@@ -68,6 +69,86 @@ class InstallationSettingsTests(unittest.TestCase):
         (target / 'settings.json').symlink_to('/etc/passwd')
         with self.assertRaises(installation_settings.SettingsError):
             installation_settings.validate_existing(target)
+
+    def test_missing_settings_are_allowed_but_dangling_directory_link_is_not(self):
+        parent = self.base / 'fixed-config'
+        parent.mkdir(mode=0o700)
+        target = parent / 'dpane'
+        self.assertEqual(installation_settings.validate_existing(target), ())
+        target.symlink_to('missing-target')
+        with self.assertRaises(installation_settings.SettingsError) as stopped:
+            installation_settings.validate_existing(target)
+        self.assertIn(str(target), str(stopped.exception))
+        self.assertEqual(os.readlink(target), 'missing-target')
+
+    def test_missing_settings_under_unsafe_parent_are_not_assumed_safe(self):
+        parent = self.base / 'fixed-config'
+        parent.mkdir(mode=0o700)
+        parent.chmod(0o777)
+        target = parent / 'dpane'
+        with self.assertRaises(installation_settings.SettingsError):
+            installation_settings.validate_existing(target)
+        self.assertFalse(target.exists())
+
+    def test_explicit_copy_preserves_dangling_destination_link(self):
+        self._write('settings.json', {'startupPaneCount': 3})
+        parent = self.base / 'fixed-config'
+        parent.mkdir(mode=0o700)
+        target = parent / 'dpane'
+        target.symlink_to('missing-target')
+        with self.assertRaises(installation_settings.SettingsError):
+            installation_settings.copy_explicit(self.source, target)
+        self.assertEqual(os.readlink(target), 'missing-target')
+        self.assertFalse((parent / 'missing-target').exists())
+        self.assertEqual(json.loads((self.source / 'settings.json').read_text()), {'startupPaneCount': 3})
+
+    def test_settings_directory_read_error_is_not_treated_as_absence(self):
+        target = self.base / 'fixed-config' / 'dpane'
+        target.mkdir(parents=True, mode=0o700)
+        original = os.open
+        def fail_directory(path, *args, **kwargs):
+            if os.fspath(path) == 'dpane' and kwargs.get('dir_fd') is not None:
+                raise OSError(errno.EIO, 'injected settings directory failure')
+            return original(path, *args, **kwargs)
+        with patch.object(installation_settings.installation_paths.os, 'open', side_effect=fail_directory):
+            with self.assertRaises(installation_settings.SettingsError) as stopped:
+                installation_settings.validate_existing(target)
+        self.assertIn(str(target), str(stopped.exception))
+        self.assertIn('injected settings directory failure', str(stopped.exception))
+        self.assertTrue(target.is_dir())
+
+    def test_settings_directory_disappearance_after_open_is_not_initial_absence(self):
+        target = self.base / 'fixed-config' / 'dpane'
+        target.mkdir(parents=True, mode=0o700)
+        original = os.stat
+        def disappear(path, *args, **kwargs):
+            if os.fspath(path) == 'dpane' and kwargs.get('dir_fd') is not None:
+                raise FileNotFoundError(errno.ENOENT, 'injected changed name')
+            return original(path, *args, **kwargs)
+        with patch.object(installation_settings.installation_paths.os, 'stat', side_effect=disappear):
+            with self.assertRaises(installation_settings.SettingsError) as stopped:
+                installation_settings.validate_existing(target)
+        self.assertIn(str(target), str(stopped.exception))
+        self.assertIn('injected changed name', str(stopped.exception))
+        self.assertTrue(target.is_dir())
+
+    def test_settings_file_disappearance_after_open_is_not_initial_absence(self):
+        target = self.base / 'fixed-config' / 'dpane'
+        target.mkdir(parents=True, mode=0o700)
+        settings = target / 'settings.json'
+        settings.write_text('{"startupPaneCount":3}')
+        settings.chmod(0o600)
+        original = os.stat
+        def disappear(path, *args, **kwargs):
+            if os.fspath(path) == 'settings.json' and kwargs.get('dir_fd') is not None:
+                raise FileNotFoundError(errno.ENOENT, 'injected changed file name')
+            return original(path, *args, **kwargs)
+        with patch.object(installation_settings.installation_paths.os, 'stat', side_effect=disappear):
+            with self.assertRaises(installation_settings.SettingsError) as stopped:
+                installation_settings.validate_existing(target)
+        self.assertIn('settings.json', str(stopped.exception))
+        self.assertIn('injected changed file name', str(stopped.exception))
+        self.assertTrue(settings.exists())
 
     def test_group_writable_existing_settings_are_read_without_chmod(self):
         target = self.base / 'fixed-config' / 'dpane'

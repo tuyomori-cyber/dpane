@@ -1,4 +1,5 @@
 import fcntl
+import errno
 import json
 import os
 from pathlib import Path
@@ -50,6 +51,33 @@ class FoundationTests(unittest.TestCase):
             os.close(b)
         lock = foundation.acquire(exclusive=True)
         os.close(lock)
+
+    def test_inspect_does_not_report_absent_if_anchor_disappears_after_open(self):
+        lock = foundation.initialize()
+        os.close(lock)
+        original = os.stat
+        def disappear(name, *args, **kwargs):
+            if os.fspath(name) == foundation.ANCHOR and kwargs.get('dir_fd') is not None:
+                raise FileNotFoundError(errno.ENOENT, 'injected anchor name change')
+            return original(name, *args, **kwargs)
+        with patch.object(foundation.os, 'stat', side_effect=disappear):
+            with self.assertRaises(foundation.FoundationError) as stopped:
+                foundation.inspect()
+        self.assertIn('injected anchor name change', str(stopped.exception))
+        self.assertTrue(self.anchor.is_dir())
+        self.assertEqual(foundation.inspect()['status'], 'committed-unverified')
+
+    def test_inspect_does_not_report_missing_record_if_it_disappears_after_open(self):
+        lock = foundation.initialize()
+        os.close(lock)
+        original = os.stat
+        def disappear(name, *args, **kwargs):
+            if os.fspath(name) == foundation.JOURNAL and kwargs.get('dir_fd') is not None:
+                raise FileNotFoundError(errno.ENOENT, 'injected record name change')
+            return original(name, *args, **kwargs)
+        with patch.object(foundation.os, 'stat', side_effect=disappear):
+            self.assertEqual(foundation.inspect()['status'], 'invalid-record')
+        self.assertEqual(foundation.inspect()['status'], 'committed-unverified')
 
     def test_recover_pending_only_before_lock_creation(self):
         with patch.object(foundation, '_complete', side_effect=foundation.FoundationError('interrupted')):

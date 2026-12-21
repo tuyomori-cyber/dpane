@@ -186,6 +186,52 @@ class FileSystemObservations(unittest.TestCase):
             finally:
                 os.close(fd)
 
+    @unittest.skipUnless(hasattr(os, 'O_TMPFILE') and hasattr(os, 'fork'),
+                         'requires Linux O_TMPFILE and fork')
+    def test_anonymous_file_lock_observation_without_named_probe_objects(self):
+        # A limited observation, not a complete or production preflight.
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = os.open(temporary, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                try:
+                    fd = os.open(temporary, os.O_TMPFILE | os.O_RDWR, 0o600)
+                except OSError as error:
+                    if error.errno in (errno.EOPNOTSUPP, errno.EISDIR, errno.EINVAL, errno.ENOSYS):
+                        self.skipTest(f'anonymous files unavailable here: {error}')
+                    raise
+                try:
+                    self.assertEqual(os.fstat(fd).st_nlink, 0)
+                    os.write(fd, b'probe')
+                    os.fsync(fd)
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    child = os.fork()
+                    if child == 0:
+                        try:
+                            other = os.open(f'/proc/self/fd/{fd}', os.O_RDWR)
+                            os.close(fd)
+                            try:
+                                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            except OSError as error:
+                                os._exit(0 if error.errno in (errno.EACCES, errno.EAGAIN) else 2)
+                        except OSError:
+                            os._exit(3)
+                        os._exit(1)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    other = os.open(f'/proc/self/fd/{fd}', os.O_RDWR)
+                    try:
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(other, fcntl.LOCK_UN)
+                    finally:
+                        os.close(other)
+                    os.fsync(directory)
+                    self.assertEqual(os.listdir(directory), [])
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(directory)
+
     def test_symlink_same_directory_replace_and_sync(self):
         with tempfile.TemporaryDirectory() as temporary:
             parent = Path(temporary)

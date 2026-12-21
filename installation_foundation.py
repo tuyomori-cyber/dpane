@@ -116,6 +116,8 @@ def _read(directory, name=JOURNAL):
         if not _same(info, os.stat(name, dir_fd=directory, follow_symlinks=False)):
             raise FoundationError('管理記録が置換されました')
         return value, info
+    except FileNotFoundError as error:
+        raise FoundationError(f'検査中に管理記録が失われました ({name}): {error}') from error
     finally:
         os.close(fd)
 
@@ -127,6 +129,9 @@ def _open_anchor(parent):
         if not _same(info, os.stat(ANCHOR, dir_fd=parent, follow_symlinks=False)):
             raise FoundationError('管理領域が置換されました')
         return fd
+    except FileNotFoundError as error:
+        os.close(fd)
+        raise FoundationError(f'検査中に管理領域が失われました: {error}') from error
     except BaseException:
         os.close(fd)
         raise
