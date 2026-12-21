@@ -62,7 +62,8 @@ def main():
             settings = home / 'test-settings.json'
             settings.write_text('{"preserve":true}')
             installation.install('1.0')
-            env = dict(os.environ, HOME=str(home), PYTHONPATH='', PYTHONDONTWRITEBYTECODE='1')
+            env = dict(os.environ, HOME=str(home), PYTHONPATH='')
+            env.pop('PYTHONDONTWRITEBYTECODE', None)
             for name in ('CONFIG', 'STATE', 'DATA', 'CACHE'):
                 env[f'XDG_{name}_HOME'] = str(base / name.lower())
             runtime = base / 'session-runtime'

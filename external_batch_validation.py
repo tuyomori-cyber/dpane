@@ -71,7 +71,7 @@ class ProcessBatchValidator:
             job["input"] = b"".join(encoded)
             fd = validation_slots.acquire_slot()
             worker = str(Path(__file__).with_name("validation_worker.py"))
-            process = subprocess.Popen([sys.executable, worker], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            process = subprocess.Popen([sys.executable, "-B", worker], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        stderr=subprocess.DEVNULL, pass_fds=(fd,), close_fds=True,
                                        start_new_session=True)
             job["process"] = process

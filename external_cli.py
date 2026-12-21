@@ -60,7 +60,7 @@ def main(arguments: list[str]) -> int:
                 descriptor = int(lock_fd)
                 os.fstat(descriptor)
                 pass_fds = (descriptor,)
-            subprocess.Popen([sys.executable, str(Path(__file__).with_name("dpane")), "--dpane-internal-gui"],
+            subprocess.Popen([sys.executable, "-B", str(Path(__file__).with_name("dpane")), "--dpane-internal-gui"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True, pass_fds=pass_fds)
         deadline = time.monotonic() + 10
