@@ -145,9 +145,9 @@ def _plan_candidate_change(before, desktop_id, *, change_default):
         prior = []
         if index is not None:
             value = lines[index].split('=', 1)[1].strip()
-            if value and not value.endswith(';'):
+            if value and not value.endswith(';') and (';' in value or not value.endswith('.desktop')):
                 raise MimePlanError('既定アプリ一覧の形式が不正です')
-            prior = value.split(';')[:-1] if value else []
+            prior = (value.split(';')[:-1] if value.endswith(';') else [value]) if value else []
             if any(not item or item.strip() != item for item in prior) or len(prior) != len(set(prior)):
                 raise MimePlanError('既定アプリ一覧を安全に解釈できません')
         proposed = 'inode/directory=' + ';'.join([desktop_id] + [x for x in prior if x != desktop_id]) + ';'
@@ -216,9 +216,9 @@ def candidate_default_preflight(config, effective_id, candidate_id, *, higher_pr
     if index is None:
         return False
     value = lines[index].split('=', 1)[1].strip()
-    if not value.endswith(';'):
+    if not value.endswith(';') and (';' in value or not value.endswith('.desktop')):
         return False
-    ids = value.split(';')[:-1]
+    ids = value.split(';')[:-1] if value.endswith(';') else [value]
     if not ids or any(not item or item.strip() != item for item in ids) or len(ids) != len(set(ids)):
         return False
     return ids[0] == effective_id

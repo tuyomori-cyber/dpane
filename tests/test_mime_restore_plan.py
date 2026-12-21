@@ -32,9 +32,11 @@ class MimeRestorePlanTests(unittest.TestCase):
         check = lambda data, effective, absent=True: candidate_default_preflight(
             data, effective, 'dpane.desktop', higher_priority_absent=absent)
         self.assertTrue(check(config, 'other.desktop'))
+        self.assertTrue(check(b'[Default Applications]\ninode/directory=other.desktop\n', 'other.desktop'))
         for data, effective, absent in ((None, 'other.desktop', True),
                 (config, 'other.desktop', False), (config, None, True),
                 (config, 'fallback.desktop', True),
+                (b'[Default Applications]\ninode/directory=other.desktop;fallback.desktop\n', 'other.desktop', True),
                 (b'[Default Applications]\ninode/directory=dpane.desktop;\n', 'dpane.desktop', True),
                 (b'[Default Applications]\ninode/directory=other.desktop;other.desktop;\n', 'other.desktop', True)):
             with self.subTest(data=data, effective=effective, absent=absent):
@@ -47,6 +49,9 @@ class MimeRestorePlanTests(unittest.TestCase):
         self.assertEqual(plan_default_change(before, 'dpane.desktop'), expected)
         self.assertEqual(plan_default_change(None, 'dpane.desktop'),
                          b'[Default Applications]\ninode/directory=dpane.desktop;\n'
+                         b'[Added Associations]\ninode/directory=dpane.desktop;\n')
+        self.assertEqual(plan_default_change(b'[Default Applications]\ninode/directory=old.desktop\n', 'dpane.desktop'),
+                         b'[Default Applications]\ninode/directory=dpane.desktop;old.desktop;\n'
                          b'[Added Associations]\ninode/directory=dpane.desktop;\n')
         for data in (b'[Default Applications]\ninode/directory=bad\n',
                      b'[Default Applications]\ninode/directory=a;a;\n', b'\xff'):
