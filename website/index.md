@@ -31,8 +31,8 @@ Dpaneは、そんなファイル管理のスタイルを提案します。
 
 Dpaneは、補助的なファイル管理ツールではなく、デスクトップ環境の標準ファイルマネージャーとして日常的に使えることを目指しています。
 
-現在、v1.0.0はリリース準備中です。デスクトップ環境との連携や実機での確認には未完了の項目があります。詳細は[ロードマップ](specification/roadmap.md)と[受入試験仕様](tests/受入試験仕様_v1.0.0.md)をご覧ください。
+現在、v1.0.0はリリース準備中です。デスクトップ環境との連携や実機での確認には未完了の項目があります。詳細は[ロードマップ](specification/roadmap.md)と[受入試験仕様（GitHub）](https://github.com/tuyomori-cyber/dpane/blob/main/tests/受入試験仕様_v1.0.0.md)をご覧ください。
 
-v1.0.0の既定ファイラー連携はMIME関連付けとGIO経由が対象です。Xfce固有のhelper経由は対象外で、経路によってThunarなど別のファイラーが起動する場合があります。GIO経由の実機受入は未完了です。
+v1.0.0の既定ファイラー連携はMIME関連付けとGIO経由が対象です。Xfce固有のhelper経由は対象外で、経路によってThunarなど別のファイラーが起動する場合があります。GIO経由の指定先表示は記録された実機条件で確認し、K4は実機・隔離の証拠を組み合わせて受け入れました。実機のGIO要求自体の独立した受付応答は未観測です。[受入判定と条件（GitHub）](https://github.com/tuyomori-cyber/dpane/blob/main/tests/受入試験仕様_v1.0.0.md#k4最終受入判定2026-12-23)。
 
 [インストール](https://github.com/tuyomori-cyber/dpane#インストール起動)　 [操作ガイド](docs/操作ガイド.md)　 [GitHub](https://github.com/tuyomori-cyber/dpane)

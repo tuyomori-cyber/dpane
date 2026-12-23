@@ -77,6 +77,8 @@ class ReleasePayloadTests(unittest.TestCase):
             bundle = base / 'good/dpane-candidate'
             self.assertEqual((bundle / 'LICENSE').read_bytes(), (ROOT / 'LICENSE').read_bytes())
             self.assertTrue(os.access(bundle / 'admin/dpane-admin', os.X_OK))
+            for directory in (path for path in bundle.rglob('*') if path.is_dir()):
+                self.assertEqual(directory.stat().st_mode & 0o077, 0, str(directory))
             self.assertEqual(extract(candidate, base / 'good').returncode != 0, True)
             for name, kind in (('../escape', 'file'), ('/absolute', 'file'),
                                ('dpane-candidate/link', 'symlink'),

@@ -33,7 +33,11 @@ with tarfile.open(archive, 'r:gz') as source:
         if any(str(parent) in files for parent in parents):
             raise ValueError(f'通常ファイルの下に項目があります: {name!r}')
     os.mkdir(destination, 0o700)
-    source.extractall(destination, members=members, filter='data')
+    previous_umask = os.umask(0o077)
+    try:
+        source.extractall(destination, members=members, filter='data')
+    finally:
+        os.umask(previous_umask)
 PY
 ```
 

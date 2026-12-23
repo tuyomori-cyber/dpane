@@ -19,7 +19,6 @@ nav = [
     { "詳細設計" = "docs/design/README.md" },
     { "アプリとペイン管理" = "docs/design/アプリ構成とペイン管理.md" },
     { "外部要求と受付" = "docs/design/外部要求と受付.md" },
-    { "受入試験" = "tests/受入試験仕様_v1.0.0.md" },
   ] },
 ]
 

@@ -26,7 +26,6 @@ PAGES = (
     "docs/design/外部要求と受付.md",
     "specification/specification_v1.0.0.md",
     "specification/roadmap.md",
-    "tests/受入試験仕様_v1.0.0.md",
 )
 ASSETS = ("screenshot.png", "DpaneImage.png")
 MARKDOWN_LINK = re.compile(r"(?P<prefix>!?)\[(?P<label>[^\]]*)\]\((?P<target>[^)]+)\)")

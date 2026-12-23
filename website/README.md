@@ -33,9 +33,8 @@ python3 -m http.server 8000 --bind 127.0.0.1
 - `README.md`、`release-notes.md`、`docs/操作ガイド.md`、`screenshot.png`、`DpaneImage.png`
 - `specification/specification_v1.0.0.md`、`specification/roadmap.md`
 - `docs/design/README.md`、`docs/design/アプリ構成とペイン管理.md`、`docs/design/外部要求と受付.md`
-- `tests/受入試験仕様_v1.0.0.md`
 
-履歴・レポート・診断ログなどはサイトとして自動生成しない。ただし対象文書に含まれるリンクからGitHubの原文へ移動できるものがあり、リポジトリが公開されていれば、サイトに含めないファイルもGitHub上では閲覧可能。公開前には対象文書、画像とリンク先を確認する。GitHub参照先は `main` のため、未プッシュの変更は含まない。
+端末情報を含む詳細な受入試験、履歴・レポート・診断ログはサイトとして自動生成しない。受入試験へのリンクはGitHub原文へ移動し、リポジトリが公開されていれば、サイトに含めないファイルや履歴もGitHub上では閲覧可能。スクリーンショットは他アプリのアイコンやファイル名を含む現状のまま掲載する。公開前には対象文書、画像とリンク先を確認する。GitHub参照先は `main` のため、未プッシュの変更は含まない。
 
 `.github/workflows/pages.yml` は `main` へのpushおよび手動実行でサイトをビルドし、内部リンク検証が成功した場合にのみPagesへデプロイする。手動実行で `main` 以外を選択した場合はビルドだけを行い、デプロイしない。生成物はリポジトリへコミットしない。
 
