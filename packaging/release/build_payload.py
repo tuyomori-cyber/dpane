@@ -181,7 +181,7 @@ def build_entry_candidate(destination, install_destination, *, source_root=ROOT,
 
 
 def build_archive_candidate(output, *, source_root=ROOT, version='1.0.0'):
-    """Create a test archive; it is not yet an installable release artifact."""
+    """Create an archive candidate; release approval is a separate decision."""
     with tempfile.TemporaryDirectory(prefix='dpane-archive-') as temporary:
         root = Path(temporary)
         build_payload(root / 'runtime', source_root=source_root)
@@ -314,7 +314,7 @@ def bind_test_entry(destination, entry):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--archive-candidate', action='store_true',
-                        help='未完成の試験用tar.gzを作成する（正式配布用ではありません）')
+                        help='判定前の配布候補tar.gzを作成する（正式リリースは別途判定）')
     parser.add_argument('--version', default='1.0.0', help='試験用配布候補の本体版')
     parser.add_argument('destination', help='新規作成する配布候補ディレクトリまたはtar.gz')
     args = parser.parse_args()
