@@ -3,6 +3,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
@@ -45,6 +46,10 @@ class ReleasePayloadTests(unittest.TestCase):
                 self.assertEqual(requirements['version'], '1.0.0')
                 self.assertEqual(requirements['admin_format'], 1)
                 self.assertIn('dpane-candidate/admin/dpane-admin', names)
+                self.assertEqual(archive.extractfile('dpane-candidate/LICENSE').read(),
+                                 (ROOT / 'LICENSE').read_bytes())
+                self.assertEqual(archive.extractfile('dpane-candidate/INSTALL.md').read(),
+                                 (ROOT / 'packaging/release/INSTALL.md').read_bytes())
                 self.assertIn('dpane-candidate/entry/installation_launch.py', names)
                 self.assertIn('dpane-candidate/entry/installation_operation.py', names)
                 entry = archive.extractfile('dpane-candidate/entry/dpane-entry').read()
@@ -54,6 +59,42 @@ class ReleasePayloadTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 builder.build_archive_candidate(target)
             self.assertEqual(target.read_bytes(), original)
+
+    def test_documented_extraction_accepts_candidate_and_rejects_unsafe_members(self):
+        guide = (ROOT / 'packaging/release/INSTALL.md').read_text()
+        match = re.search(r"python3 - dpane\.tar\.gz dpane-unpacked <<'PY'\n(.*?)\nPY", guide, re.S)
+        self.assertIsNotNone(match)
+        script = match.group(1)
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            candidate = base / 'candidate.tar.gz'
+            builder.build_archive_candidate(candidate)
+            def extract(archive, destination):
+                return subprocess.run(['/usr/bin/python3', '-', str(archive), str(destination)],
+                                      input=script, text=True, capture_output=True, timeout=20)
+            result = extract(candidate, base / 'good')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            bundle = base / 'good/dpane-candidate'
+            self.assertEqual((bundle / 'LICENSE').read_bytes(), (ROOT / 'LICENSE').read_bytes())
+            self.assertTrue(os.access(bundle / 'admin/dpane-admin', os.X_OK))
+            self.assertEqual(extract(candidate, base / 'good').returncode != 0, True)
+            for name, kind in (('../escape', 'file'), ('/absolute', 'file'),
+                               ('dpane-candidate/link', 'symlink'),
+                               ('dpane-candidate/file', 'duplicate')):
+                with self.subTest(name=name, kind=kind):
+                    malicious = base / (kind + '.tar.gz')
+                    with tarfile.open(malicious, 'w:gz') as archive:
+                        item = tarfile.TarInfo(name)
+                        if kind == 'symlink':
+                            item.type = tarfile.SYMTYPE
+                            item.linkname = '/tmp'
+                        archive.addfile(item)
+                        if kind == 'duplicate':
+                            archive.addfile(item)
+                    destination = base / ('out-' + kind + name.replace('/', '_'))
+                    rejected = extract(malicious, destination)
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertFalse(destination.exists())
 
     def test_admin_candidate_is_independent_and_refuses_existing_output(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -224,6 +265,29 @@ class ReleasePayloadTests(unittest.TestCase):
             self.assertEqual(resumed.returncode, 0, resumed.stderr)
             self.assertTrue(menu.is_file())
             self.assertTrue((apps / 'io.github.tuyomori_cyber.Dpane.desktop').is_file())
+            for command in ('set-default-file-manager', 'restore-default-file-manager'):
+                result = subprocess.run([str(admin), command], cwd=base, env=env,
+                                        capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('inode/directory=other.desktop;', target.read_text())
+            self.assertIn('io.github.tuyomori_cyber.Dpane.desktop;', target.read_text())
+            updated_archive = base / 'dpane-updated.tar.gz'
+            builder.build_archive_candidate(updated_archive, version='1.1')
+            with tarfile.open(updated_archive, 'r:gz') as source:
+                source.extractall(base / 'updated', filter='data')
+            for directory in [base / 'updated', *(path for path in (base / 'updated').rglob('*') if path.is_dir())]:
+                directory.chmod(0o700)
+            updated_admin = base / 'updated/dpane-candidate/admin/dpane-admin'
+            updated_admin.write_text(updated_admin.read_text().replace(
+                "if __name__ == '__main__':", setup + "\nif __name__ == '__main__':"))
+            result = subprocess.run([str(updated_admin), 'update', '--version', '1.1'], cwd=base,
+                                    env=env, capture_output=True, text=True, timeout=40)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = subprocess.run([str(updated_admin), 'uninstall'], cwd=base, env=env,
+                                    capture_output=True, text=True, timeout=40)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(target.read_text(), '[Default Applications]\ninode/directory=other.desktop;\n')
+            self.assertFalse((home / '.local/lib/dpane/runtime').exists())
 
     def test_archive_admin_recovers_representative_process_exits(self):
         for first_fault, initial_config in (('entry', 'set'), ('commit-install', 'absent'),

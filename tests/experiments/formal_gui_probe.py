@@ -11,6 +11,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from types import SimpleNamespace
@@ -116,12 +117,24 @@ def main():
         home = base / 'home'
         home.mkdir(mode=0o700)
         _prepare_group_writable_parents(home)
-        payload = base / 'payload'
-        entry = base / 'entry'
         builder = _builder()
-        builder.build_payload(payload)
-        builder.write_candidate_requirements(payload, '1.0')
-        builder.build_entry_candidate(entry, None, formal=True)
+        if os.environ.get('DPANE_TEST_ARCHIVE') == '1':
+            archive = base / 'candidate.tar.gz'
+            builder.build_archive_candidate(archive, version='1.0')
+            with tarfile.open(archive, 'r:gz') as source:
+                source.extractall(base / 'unpacked', filter='data')
+            bundle = base / 'unpacked/dpane-candidate'
+            for directory in [base / 'unpacked', *(p for p in (base / 'unpacked').rglob('*') if p.is_dir())]:
+                directory.chmod(0o700)
+            if not (bundle / 'LICENSE').is_file() or not (bundle / 'INSTALL.md').is_file():
+                raise RuntimeError('配布候補に同梱文書がありません')
+            payload, entry = bundle / 'runtime', bundle / 'entry'
+        else:
+            payload = base / 'payload'
+            entry = base / 'entry'
+            builder.build_payload(payload)
+            builder.write_candidate_requirements(payload, '1.0')
+            builder.build_entry_candidate(entry, None, formal=True)
         _bind_temporary_account(entry, home)
         account = SimpleNamespace(pw_dir=str(home))
         with patch.object(installation_paths.pwd, 'getpwuid', return_value=account):

@@ -45,6 +45,36 @@ ADMIN_SUPPORT = ('installation_paths.py', 'installation_foundation.py', 'install
                  'desktop_registration.py', 'candidate_default_probe.py', 'candidate_desktop.py',
                  'menu_registration.py')
 
+ARCHIVE_DOCUMENTS = (('LICENSE', 'LICENSE'),
+                     ('packaging/release/INSTALL.md', 'INSTALL.md'))
+
+
+def copy_archive_documents(destination, *, source_root=ROOT):
+    """Copy only the selected regular documents, without following source links."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    with ExitStack() as stack:
+        root = os.open(source_root, flags)
+        stack.callback(os.close, root)
+        for source_name, output_name in ARCHIVE_DOCUMENTS:
+            parent = os.dup(root)
+            try:
+                parts = Path(source_name).parts
+                for component in parts[:-1]:
+                    child = os.open(component, flags, dir_fd=parent)
+                    os.close(parent)
+                    parent = child
+                fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                             dir_fd=parent)
+            finally:
+                os.close(parent)
+            with os.fdopen(fd, 'rb') as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    raise ValueError(f'配布元が通常ファイルではありません: {source_name}')
+                target = Path(destination) / output_name
+                with target.open('xb') as output:
+                    shutil.copyfileobj(source, output)
+                os.chmod(target, 0o600)
+
 
 def build_admin_candidate(destination, *, source_root=ROOT):
     """Build an independent read-only diagnostic candidate in a new directory."""
@@ -158,6 +188,7 @@ def build_archive_candidate(output, *, source_root=ROOT, version='1.0.0'):
         write_candidate_requirements(root / 'runtime', version)
         build_entry_candidate(root / 'entry', None, source_root=source_root, formal=True)
         build_admin_candidate(root / 'admin', source_root=source_root)
+        copy_archive_documents(root, source_root=source_root)
         # Exclusive creation preserves an existing archive. A failed build may
         # leave a partial new archive for inspection, never silently replace it.
         with open(output, 'xb') as stream, tarfile.open(fileobj=stream, mode='w:gz') as archive:
