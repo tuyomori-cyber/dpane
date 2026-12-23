@@ -5,3 +5,6 @@ __pycache__/
 # Generated local documentation site
 website/site/
 website/.venv/
+
+# Local release artifacts; published only by explicit approval
+/release-candidates/
