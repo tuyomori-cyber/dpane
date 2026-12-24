@@ -26,7 +26,7 @@ sudo apt install python3 python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1
 
 #### 1. Dpaneをインストールして使う
 
-[操作ガイド](packaging/release/INSTALL.md#準備と展開)に従って配布アーカイブを展開し、展開先の `dpane-candidate` ディレクトリで次を実行します。
+配布アーカイブを展開し、展開先の `dpane-candidate` ディレクトリで次を実行します。詳細は[操作ガイド](packaging/release/INSTALL.md)を参照してください。
 
 ```bash
 ./admin/dpane-admin inspect

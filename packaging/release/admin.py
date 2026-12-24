@@ -206,7 +206,8 @@ def main():
         'register-candidate は既定を維持できる場合にディレクトリ候補を登録します。'
         'restore-default-file-manager はその変更を取り消して候補を残します。'
         'restore-candidate-registration は候補を削除して登録前の設定を復元します。'
-        'reinstall は削除済み記録と設定先を引き継いで再配置します。'
+        'install は初回導入または撤去済み記録を照合した再導入を行います。'
+        'reinstall は互換用の別名です。'
         'resume-install は未着手、記録済み入口のみ、または完全配置の中断を再開します。'
         'cancel-unstarted-update は未着手または記録済みの完全な未公開ステージを取り消します。'
         'uninstall は候補を取り消して配置物を削除します。'
@@ -301,10 +302,14 @@ def main():
         archive_root = Path(__file__).resolve().parent.parent
         installer = FormalInstaller(archive_root / 'runtime', archive_root / 'entry')
         try:
-            if args.command == 'install':
-                installer.install_basic(args.version)
-            elif args.command == 'reinstall':
-                installer.reinstall(args.version, basic_required=True)
+            if args.command in ('install', 'reinstall'):
+                # This snapshot only selects a path. Both operations independently
+                # acquire the lifecycle lock and revalidate all state before writes.
+                state = registry.inspect()['status']
+                if state in ('absent', 'parent-absent'):
+                    installer.install_basic(args.version)
+                else:
+                    installer.reinstall(args.version, basic_required=True)
             elif args.command == 'resume-install':
                 installer.resume_install()
             elif args.command == 'resume-candidate-install':
@@ -331,7 +336,7 @@ def main():
                 installer.finalize_committed_cleanup()
             else:
                 installer.resume_unstarted_prune()
-        except InstallationError as error:
+        except (InstallationError, registry.RegistryError) as error:
             print(f'Dpane: {args.command} を停止しました: {error}', file=sys.stderr)
             print('Dpane: 設定・配置・管理記録を変更せず保持し、inspect で状態を確認してください。'
                   '原因が解消しても、記録と対象を照合し、安全な再開方法を確認してから操作してください。', file=sys.stderr)

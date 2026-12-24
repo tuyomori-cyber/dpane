@@ -49,6 +49,10 @@ class ReleasePayloadTests(unittest.TestCase):
                                  (ROOT / 'LICENSE').read_bytes())
                 self.assertEqual(archive.extractfile('dpane-candidate/INSTALL.md').read(),
                                  (ROOT / 'packaging/release/INSTALL.md').read_bytes())
+                for name, source in [('CLI.md', 'packaging/release/CLI.md'),
+                                     ('GUI.md', 'docs/操作ガイド.md')]:
+                    self.assertEqual(archive.extractfile('dpane-candidate/' + name).read(),
+                                     (ROOT / source).read_bytes())
                 self.assertIn('dpane-candidate/entry/installation_launch.py', names)
                 self.assertIn('dpane-candidate/entry/installation_operation.py', names)
                 entry = archive.extractfile('dpane-candidate/entry/dpane-entry').read()
@@ -113,6 +117,12 @@ class ReleasePayloadTests(unittest.TestCase):
                                     env=env,
                                     capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr)
+            record_path = home / '.local/state/dpane-installation-records/operation.committed'
+            record_before = record_path.read_bytes()
+            repeated = subprocess.run([str(admin), 'install', '--version', '1.0'], cwd=base,
+                                      env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(repeated.returncode, 3)
+            self.assertEqual(record_path.read_bytes(), record_before)
             self.assertEqual((base / 'unpacked').stat().st_mode & 0o777, 0o775)
             self.assertEqual((base / 'unpacked/dpane-candidate').stat().st_mode & 0o777, 0o775)
             self.assertTrue((home / '.local/lib/dpane/entry/dpane-entry').is_file())
@@ -164,6 +174,9 @@ class ReleasePayloadTests(unittest.TestCase):
             self.assertEqual(management['targets']['runtime']['status'], 'matches-record')
             committed = home / '.local/state/dpane-installation-records/operation.committed'
             committed.write_bytes(b'{broken')
+            refused = subprocess.run([str(admin), 'install', '--version', '1.0'], cwd=base,
+                                     env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(refused.returncode, 3)
             damaged = subprocess.run([str(admin), 'inspect'], cwd=base,
                                      env=env,
                                      capture_output=True, text=True, timeout=20)
@@ -333,6 +346,7 @@ class ReleasePayloadTests(unittest.TestCase):
                     return result.stdout.strip()
                 self.assertEqual(effective_default(), 'other.desktop')
                 run(['install', '--version', '1.0'], fault=first_fault, expected=73)
+                run(['install', '--version', '1.0'], expected=3)
                 if first_fault == 'entry':
                     inspected = json.loads(run(['inspect']).stdout)['management']
                     self.assertEqual(inspected['records']['operation.entry-placed']['status'], 'parsed')
@@ -388,7 +402,7 @@ class ReleasePayloadTests(unittest.TestCase):
                 self.assertEqual(effective_default(), 'other.desktop')
                 self.assertEqual(bookmarks.read_text(), '{"version":1,"bookmarks":[]}')
                 self.assertFalse((home / '.local/lib/dpane/runtime').exists())
-                run(['reinstall', '--version', '1.1'])
+                run(['install', '--version', '1.1'])
                 self.assertEqual(bookmarks.read_text(), '{"version":1,"bookmarks":[]}')
                 self.assertEqual(view_settings.read_text(), '{"startupPaneCount":3}')
                 run(['uninstall'])

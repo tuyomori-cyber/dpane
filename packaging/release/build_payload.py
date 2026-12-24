@@ -46,7 +46,9 @@ ADMIN_SUPPORT = ('installation_paths.py', 'installation_foundation.py', 'install
                  'menu_registration.py')
 
 ARCHIVE_DOCUMENTS = (('LICENSE', 'LICENSE'),
-                     ('packaging/release/INSTALL.md', 'INSTALL.md'))
+                     ('packaging/release/INSTALL.md', 'INSTALL.md'),
+                     ('packaging/release/CLI.md', 'CLI.md'),
+                     ('docs/操作ガイド.md', 'GUI.md'))
 
 
 def copy_archive_documents(destination, *, source_root=ROOT):
