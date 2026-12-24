@@ -3,7 +3,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tarfile
@@ -59,44 +58,6 @@ class ReleasePayloadTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 builder.build_archive_candidate(target)
             self.assertEqual(target.read_bytes(), original)
-
-    def test_documented_extraction_accepts_candidate_and_rejects_unsafe_members(self):
-        guide = (ROOT / 'packaging/release/INSTALL.md').read_text()
-        match = re.search(r"python3 - dpane\.tar\.gz dpane-unpacked <<'PY'\n(.*?)\nPY", guide, re.S)
-        self.assertIsNotNone(match)
-        script = match.group(1)
-        with tempfile.TemporaryDirectory() as temp:
-            base = Path(temp)
-            candidate = base / 'candidate.tar.gz'
-            builder.build_archive_candidate(candidate)
-            def extract(archive, destination):
-                return subprocess.run(['/usr/bin/python3', '-', str(archive), str(destination)],
-                                      input=script, text=True, capture_output=True, timeout=20)
-            result = extract(candidate, base / 'good')
-            self.assertEqual(result.returncode, 0, result.stderr)
-            bundle = base / 'good/dpane-candidate'
-            self.assertEqual((bundle / 'LICENSE').read_bytes(), (ROOT / 'LICENSE').read_bytes())
-            self.assertTrue(os.access(bundle / 'admin/dpane-admin', os.X_OK))
-            for directory in (path for path in bundle.rglob('*') if path.is_dir()):
-                self.assertEqual(directory.stat().st_mode & 0o077, 0, str(directory))
-            self.assertEqual(extract(candidate, base / 'good').returncode != 0, True)
-            for name, kind in (('../escape', 'file'), ('/absolute', 'file'),
-                               ('dpane-candidate/link', 'symlink'),
-                               ('dpane-candidate/file', 'duplicate')):
-                with self.subTest(name=name, kind=kind):
-                    malicious = base / (kind + '.tar.gz')
-                    with tarfile.open(malicious, 'w:gz') as archive:
-                        item = tarfile.TarInfo(name)
-                        if kind == 'symlink':
-                            item.type = tarfile.SYMTYPE
-                            item.linkname = '/tmp'
-                        archive.addfile(item)
-                        if kind == 'duplicate':
-                            archive.addfile(item)
-                    destination = base / ('out-' + kind + name.replace('/', '_'))
-                    rejected = extract(malicious, destination)
-                    self.assertNotEqual(rejected.returncode, 0)
-                    self.assertFalse(destination.exists())
 
     def test_admin_candidate_is_independent_and_refuses_existing_output(self):
         with tempfile.TemporaryDirectory() as temp:

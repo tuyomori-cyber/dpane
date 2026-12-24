@@ -2,57 +2,19 @@
 
 これはDpane v1.0.0の配布物に同梱するガイドです。対象はXubuntu 24.04 / Xfce / X11です。基本導入・更新・撤去はユーザー単位で行い、設定・ブックマーク・エラー履歴は撤去後も残ります。既定変更は別の明示操作です。
 
-Python 3、PyGObject、GTK 3、WebKitGTK 4.1、GIOとセッションD-Busを利用します。Xubuntu 24.04では `python3 python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1` を用意します。展開例はPython 3.12で確認しています。依存の最低対応版は未検証です。システムライブラリは同梱しません。
+Python 3、PyGObject、GTK 3、WebKitGTK 4.1、GIOとセッションD-Busを利用します。Xubuntu 24.04では `python3 python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1` を用意します。依存の最低対応版は未検証です。システムライブラリは同梱しません。
 
 配置・設定先では、必要な所有・権限に加え、協調ロック、排他的作成、リンク、同一ディレクトリ内の名前変更・置換、ファイルとディレクトリの同期などが必要です。操作先ごとに条件が異なり、FS名や診断だけでは成功を保証できません。失敗・確認不能時は案内を確認し、残存物・記録を保全してください。実機の受入は記録されたXubuntu環境に限り、未検証FS・ネットワークFSや電源断を受入済みとはしません。
 
-## 準備と展開
+## 導入前の確認
 
-提供元と版を確かめ、別途提供されるSHA-256とファイルを照合してください。ハッシュの一致は提供元の認証そのものではありません。展開先には他者が変更できない本人所有の安全な親を選びます。以下はPython 3.12の例です。アーカイブをカレントディレクトリの `dpane.tar.gz` とし、`dpane-unpacked` は新規に作成します。既存名があれば停止し、上書きしません。失敗時は途中の展開先を保持して調べてください。
-
-```sh
-python3 - dpane.tar.gz dpane-unpacked <<'PY'
-import os, sys, tarfile
-from pathlib import PurePosixPath
-
-archive, destination = sys.argv[1:]
-with tarfile.open(archive, 'r:gz') as source:
-    members = source.getmembers()
-    names = set()
-    files = set()
-    for member in members:
-        name = member.name
-        parts = name.split('/')
-        if (not name or name.startswith('/') or '\\' in name
-                or any(part in ('', '.', '..') for part in parts)
-                or parts[0] != 'dpane-candidate'
-                or not (member.isdir() or member.isfile())
-                or name in names):
-            raise ValueError(f'不正な項目: {name!r}')
-        names.add(name)
-        if member.isfile():
-            files.add(name)
-    for name in names:
-        parents = PurePosixPath(name).parents
-        if any(str(parent) in files for parent in parents):
-            raise ValueError(f'通常ファイルの下に項目があります: {name!r}')
-    os.mkdir(destination, 0o700)
-    previous_umask = os.umask(0o077)
-    try:
-        source.extractall(destination, members=members, filter='data')
-    finally:
-        os.umask(previous_umask)
-PY
-```
-
-リンク・特殊ファイル・絶対パス・親への脱出・重複名は拒否します。安全な親と展開中に他者が変更できないことは前提です。展開後は `dpane-unpacked/dpane-candidate/` の `LICENSE` と本ガイドを確認し、`admin/`・`entry/`・`runtime/` の位置関係を保ちます。管理CLIはこの展開物から実行するため、削除せず安全な場所に保管します。
+展開した `dpane-candidate` フォルダを本人が管理する安全な場所に保管し、`LICENSE` と本ガイドを確認してください。`admin/`・`entry/`・`runtime/` の位置関係を保ちます。管理CLIはこの展開物から実行するため、削除せず保管します。
 
 ## 導入と起動
 
-以下の `1.0.0` は配布候補の版と一致させてください。既存の配置や設定、実効既定を確認してから、展開したディレクトリで実行します。`inspect` は読取り診断であり、対象物の所有確認や復旧の許可ではありません。
+以下の `1.0.0` は配布候補の版と一致させてください。既存の配置や設定、実効既定を確認してから、端末で展開した `dpane-candidate` フォルダに移動して実行します。`inspect` は読取り診断であり、対象物の所有確認や復旧の許可ではありません。
 
 ```sh
-cd dpane-unpacked/dpane-candidate
 ./admin/dpane-admin inspect
 ./admin/dpane-admin install --version 1.0.0
 ```
