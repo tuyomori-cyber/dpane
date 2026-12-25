@@ -583,6 +583,47 @@ class FormalInstallationTests(unittest.TestCase):
             self.assertEqual(installer.uninstall(), 'candidate-restored')
             self.assertEqual(target.read_bytes(), original)
 
+    def test_guard_model_wraps_separate_candidate_lifecycle(self):
+        """Test-only writes model guard ordering; this is not product recovery."""
+        import candidate_default_probe
+        from mime_restore_plan import plan_default_guard, plan_guard_restore
+        root = Path(self.tmp.name)
+        data, config, empty = root / 'data', root / 'config', root / 'empty'
+        for path in (data, config, empty):
+            path.mkdir(mode=0o700)
+        apps = data / 'applications'
+        apps.mkdir(mode=0o700)
+        (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                           'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+        subprocess.run(['/usr/bin/update-desktop-database', str(apps)], check=True, capture_output=True)
+        target = config / 'mimeapps.list'
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+        with patch.dict(os.environ, env, clear=True), patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            installer.install_basic('1.0')
+            self.assertFalse(target.exists())
+            self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+            guard = plan_default_guard(None, 'other.desktop')
+            target.write_bytes(guard)
+            target.chmod(0o600)
+            installer.register_candidate()
+            self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+            mime_recovery.set_default_file_manager()
+            self.assertEqual(candidate_default_probe._query_effective(), 'dpane.desktop')
+            mime_recovery.restore()
+            self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+            self.assertEqual(installer.uninstall(), 'candidate-restored')
+            self.assertFalse((apps / 'dpane.desktop').exists())
+            self.assertEqual(target.read_bytes(), guard)
+            restoration = plan_guard_restore(None, 'other.desktop', target.read_bytes())
+            self.assertEqual((restoration.status, restoration.content), ('restore-target', None))
+            target.unlink()
+            subprocess.run(['/usr/bin/update-desktop-database', str(apps)], check=True, capture_output=True)
+            self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+
     def test_isolated_temporary_explicit_default_and_candidate_lifecycle(self):
         """Rehearse MIME states; the test writes are not an operational procedure."""
         import candidate_default_probe

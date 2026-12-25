@@ -144,6 +144,22 @@ class RegistryTests(unittest.TestCase):
         self.assertIn('invalid:operation.pending', snapshot['issues'])
         self.assertEqual((self.area / 'unknown').read_text(), 'preserve')
 
+    def test_unrecognized_guard_journal_blocks_old_registry_without_modification(self):
+        # A distinct future guard journal must never be silently accepted by
+        # an old registry.  This checks the current pre-guard implementation;
+        # a future implementation must additionally exercise an actual old CLI.
+        with registry.initialize():
+            pass
+        marker = self.area / 'mime-guard-v1.json'
+        marker.write_bytes(b'{"schema":1}\n')
+        marker.chmod(0o600)
+        original = marker.read_bytes()
+        for options in ({}, {'mime_recovery': True}, {'mime_recovery': True, 'menu_recovery': True}):
+            with self.subTest(options=options), self.assertRaises(registry.RegistryError):
+                registry.acquire(**options)
+            self.assertEqual(marker.read_bytes(), original)
+        self.assertIn('unexpected:mime-guard-v1.json', registry.inspect()['issues'])
+
     def test_shared_handles_coexist_and_cannot_write_or_allow_update(self):
         with registry.initialize() as handle:
             handle.create('operation.pending', b'test')

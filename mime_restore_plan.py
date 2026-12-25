@@ -221,6 +221,32 @@ def plan_default_guard(before, effective_id):
     return ''.join(lines).encode('utf-8')
 
 
+def plan_guard_restore(before, effective_id, current):
+    """Plan removal of an unchanged guard while preserving unrelated lines.
+
+    This is a text plan only. The caller must establish file ownership,
+    identity, durable journal state and candidate removal before applying it.
+    """
+    guarded = plan_default_guard(before, effective_id)
+    _, old_sections, _ = _locate_all(before)
+    expected_lines, _, expected_targets = _locate_all(guarded)
+    lines, sections, targets = _locate_all(current)
+    index = targets.get('Default Applications')
+    expected_index = expected_targets['Default Applications']
+    if (index is None or lines[index].rstrip('\r\n') !=
+            expected_lines[expected_index].rstrip('\r\n')):
+        return Plan('changed-by-others', current, before is None)
+    del lines[index]
+    if 'Default Applications' not in old_sections:
+        section_index = sections['Default Applications']
+        next_index = next((i for i in range(section_index + 1, len(lines))
+                           if lines[i].strip().startswith('[')), len(lines))
+        if next_index == section_index + 1:
+            del lines[section_index]
+    result = ''.join(lines).encode('utf-8')
+    return Plan('restore-target', None if before is None and not result else result, before is None)
+
+
 def candidate_default_preflight(config, effective_id, candidate_id, *, higher_priority_absent):
     """Narrow prerequisite, not authority to register a candidate.
 

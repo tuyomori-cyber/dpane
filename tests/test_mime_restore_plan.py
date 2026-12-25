@@ -1,6 +1,7 @@
 import unittest
 
 from mime_restore_plan import (MimePlanError, plan, plan_associations, plan_default_change, plan_default_guard,
+                               plan_guard_restore,
                                plan_candidate_association, candidate_default_preflight)
 
 
@@ -24,6 +25,32 @@ class MimeRestorePlanTests(unittest.TestCase):
                 (None, '../old.desktop'), (None, 'old.desktop;evil.desktop'), (None, None)):
             with self.subTest(original=original, effective=effective), self.assertRaises(MimePlanError):
                 plan_default_guard(original, effective)
+
+    def test_guard_restore_preserves_unrelated_new_settings_and_original_absence(self):
+        effective = 'other.desktop'
+        guard = plan_default_guard(None, effective)
+        restored = plan_guard_restore(None, effective, guard)
+        self.assertEqual((restored.status, restored.content), ('restore-target', None))
+        current = guard + b'text/plain=editor.desktop;\n'
+        restored = plan_guard_restore(None, effective, current)
+        self.assertEqual(restored.content, b'[Default Applications]\ntext/plain=editor.desktop;\n')
+        before = b'[Added Associations]\ntext/plain=old.desktop;\n'
+        guard = plan_default_guard(before, effective)
+        current = guard.replace(b'text/plain=old.desktop;', b'text/plain=new.desktop;')
+        restored = plan_guard_restore(before, effective, current)
+        self.assertEqual(restored.content, b'[Added Associations]\ntext/plain=new.desktop;\n')
+
+    def test_guard_restore_preserves_comments_and_refuses_target_change(self):
+        guard = plan_default_guard(None, 'other.desktop')
+        restored = plan_guard_restore(None, 'other.desktop', guard + b'# retained\n')
+        self.assertEqual(restored.content, b'[Default Applications]\n# retained\n')
+        for current in (None, guard.replace(b'other.desktop', b'new.desktop'),
+                        b'[Added Associations]\ntext/plain=editor.desktop;\n'):
+            with self.subTest(current=current):
+                restored = plan_guard_restore(None, 'other.desktop', current)
+                self.assertEqual((restored.status, restored.content), ('changed-by-others', current))
+        with self.assertRaises(MimePlanError):
+            plan_guard_restore(None, 'other.desktop', guard + b'inode/directory=another.desktop;\n')
 
     def test_candidate_association_does_not_change_default(self):
         before = (b'[Default Applications]\ninode/directory=other.desktop;\n'
