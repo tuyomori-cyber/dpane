@@ -14,8 +14,8 @@ import installation_launch
 import installation_operation
 import installation_paths
 import installation_registry as registry
-from mime_restore_plan import (MimePlanError, plan_associations, plan_candidate_association, plan_default_change,
-                               _locate_all)
+from mime_restore_plan import (MimePlanError, plan_associations, plan_candidate_association,
+                               plan_candidate_restoration, plan_default_change, _locate_all)
 
 
 class MimeRecoveryError(ValueError):
@@ -1549,10 +1549,10 @@ def _verify_planned(before, planned):
 def _verify_candidate_association_planned(before, planned):
     """Validate an association-only proposal; this does not enable applying it."""
     try:
-        expected = plan_candidate_association(before, DESKTOP_ID)
+        restoration = plan_candidate_restoration(before, planned, planned, DESKTOP_ID)
     except MimePlanError as error:
         raise MimeRecoveryError(f'関連付けの適用予定が不正です: {error}') from error
-    if planned != expected or planned == before:
+    if restoration.status != 'restore-target':
         raise MimeRecoveryError('関連付けの適用予定が一致しません')
 
 

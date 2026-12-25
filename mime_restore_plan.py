@@ -275,10 +275,11 @@ def candidate_default_preflight(config, effective_id, candidate_id, *, higher_pr
 
 
 def plan_associations(before, applied, current):
-    """Plan all three target keys together, preserving other keys and conflicts.
+    """Plan changed target keys together, preserving other keys and conflicts.
 
-    This deliberately stops the entire plan if any target differs from the
-    recorded applied state; the caller must also check effective associations.
+    This stops if a key changed by the operation differs from its applied
+    state. A caller must separately assess unchanged keys, effective defaults,
+    file identity and concurrent writers before applying the plan.
     """
     old_lines, _, old_targets = _locate_all(before)
     applied_lines, _, applied_targets = _locate_all(applied)
@@ -288,15 +289,17 @@ def plan_associations(before, applied, current):
         index = indexes.get(section)
         return None if index is None else lines[index].rstrip('\r\n')
 
+    changed = tuple(section for section in _SECTIONS
+                    if target(old_lines, old_targets, section)
+                    != target(applied_lines, applied_targets, section))
     if any(target(current_lines, current_targets, section)
-           != target(applied_lines, applied_targets, section) for section in _SECTIONS):
+           != target(applied_lines, applied_targets, section) for section in changed):
         return Plan('changed-by-others', current, before is None)
-    if all(target(old_lines, old_targets, section)
-           == target(applied_lines, applied_targets, section) for section in _SECTIONS):
+    if not changed:
         return Plan('unchanged', current, before is None)
 
     newline = '\r\n' if current is not None and b'\r\n' in current else '\n'
-    for section in _SECTIONS:
+    for section in changed:
         _, sections, targets = _locate_all(''.join(current_lines).encode('utf-8'))
         old_line = target(old_lines, old_targets, section)
         index = targets.get(section)
@@ -317,3 +320,16 @@ def plan_associations(before, applied, current):
                     current_lines[-1] += newline
                 current_lines.extend((f'[{section}]{newline}', old_line + newline))
     return Plan('restore-target', ''.join(current_lines).encode('utf-8'), before is None)
+
+
+def plan_candidate_restoration(before, applied, current, desktop_id):
+    """Plan a candidate-only restoration after authenticating its intended delta.
+
+    This is not authority to modify a file. In particular, callers must
+    independently validate the journal, target identity, precedence, current
+    effective default, candidate and concurrent changes.
+    """
+    expected = plan_candidate_association(before, desktop_id)
+    if applied != expected or applied == before:
+        raise MimePlanError('候補の関連付け記録が一致しません')
+    return plan_associations(before, applied, current)

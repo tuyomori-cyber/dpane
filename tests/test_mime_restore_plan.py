@@ -2,7 +2,7 @@ import unittest
 
 from mime_restore_plan import (MimePlanError, plan, plan_associations, plan_default_change, plan_default_guard,
                                plan_guard_restore,
-                               plan_candidate_association, candidate_default_preflight)
+                               plan_candidate_association, plan_candidate_restoration, candidate_default_preflight)
 
 
 class MimeRestorePlanTests(unittest.TestCase):
@@ -171,6 +171,46 @@ class MimeRestorePlanTests(unittest.TestCase):
         self.assertEqual(result.status, 'changed-by-others')
         self.assertEqual(result.content, current)
 
+    def test_association_restore_keeps_changes_to_keys_not_changed_by_operation(self):
+        before = (b'[Default Applications]\ninode/directory=old.desktop;\n'
+                  b'[Added Associations]\ninode/directory=old.desktop;\n'
+                  b'[Removed Associations]\ninode/directory=removed.desktop;\n')
+        applied = plan_candidate_association(before, 'dpane.desktop')
+        current = (applied.replace(b'inode/directory=old.desktop;\n',
+                                   b'inode/directory=new.desktop;\n', 1)
+                   .replace(b'inode/directory=removed.desktop;',
+                            b'inode/directory=another.desktop;'))
+        restored = plan_associations(before, applied, current)
+        self.assertEqual(restored.status, 'restore-target')
+        self.assertEqual(restored.content,
+                         current.replace(b'inode/directory=dpane.desktop;old.desktop;',
+                                         b'inode/directory=old.desktop;'))
+        changed_target = current.replace(b'dpane.desktop;old.desktop;',
+                                         b'dpane.desktop;old.desktop;third.desktop;')
+        conflict = plan_associations(before, applied, changed_target)
+        self.assertEqual((conflict.status, conflict.content), ('changed-by-others', changed_target))
+
+    def test_candidate_restoration_authenticates_delta_and_preserves_other_rows(self):
+        before = b'[Default Applications]\ninode/directory=old.desktop;\n'
+        applied = plan_candidate_association(before, 'dpane.desktop')
+        current = applied + b'text/plain=editor.desktop;\n'
+        result = plan_candidate_restoration(before, applied, current, 'dpane.desktop')
+        self.assertEqual((result.status, result.content),
+                         ('restore-target', before + b'[Added Associations]\ntext/plain=editor.desktop;\n'))
+        conflict = current.replace(b'inode/directory=dpane.desktop;',
+                                   b'inode/directory=other.desktop;')
+        result = plan_candidate_restoration(before, applied, conflict, 'dpane.desktop')
+        self.assertEqual((result.status, result.content), ('changed-by-others', conflict))
+        missing = plan_candidate_restoration(before, applied, None, 'dpane.desktop')
+        self.assertEqual((missing.status, missing.content), ('changed-by-others', None))
+        with self.assertRaises(MimePlanError):
+            plan_candidate_restoration(before, applied, current +
+                                       b'inode/directory=duplicate.desktop;\n', 'dpane.desktop')
+        for invalid in (before, applied + b'text/plain=intruder.desktop;\n',
+                        applied.replace(b'old.desktop', b'other.desktop')):
+            with self.subTest(invalid=invalid), self.assertRaises(MimePlanError):
+                plan_candidate_restoration(before, invalid, current, 'dpane.desktop')
+
     def test_associations_handles_missing_section_crlf_and_rejects_duplicates(self):
         before = b'[Removed Associations]\r\ninode/directory=old.desktop;\r\n'
         applied = b'[Default Applications]\r\ninode/directory=dpane.desktop;\r\n'
@@ -185,6 +225,11 @@ class MimeRestorePlanTests(unittest.TestCase):
         result = plan_associations(None, None, None)
         self.assertEqual(result.status, 'unchanged')
         self.assertIsNone(result.content)
+        original = b'[Default Applications]\ninode/directory=old.desktop;\n'
+        external = original.replace(b'old.desktop', b'external.desktop')
+        result = plan_associations(original, original, external)
+        self.assertEqual((result.status, result.content), ('unchanged', external))
+
 
 
 if __name__ == '__main__':

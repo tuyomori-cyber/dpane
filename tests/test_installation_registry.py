@@ -1654,6 +1654,31 @@ with patch.object(os, 'fstat', side_effect=lambda fd: normalize(real_fstat(fd)))
         self.assertEqual(path.read_bytes(), before.replace(b'text/plain=old.desktop;', b'text/plain=later.desktop;'))
         self.assertEqual({p.name for p in state.iterdir()}, {'before.json', 'applied.json'})
 
+    def test_isolated_mime_journal_retains_later_change_to_untouched_directory_key(self):
+        # This test exercises a text plan and isolated journal, not the formal
+        # CLI: effective-default and concurrent-writer checks remain required.
+        from mime_restore_plan import plan_candidate_association
+        config, state = self.home / 'mime-config', self.home / 'mime-recovery'
+        config.mkdir(mode=0o700)
+        state.mkdir(mode=0o700)
+        path = config / 'mimeapps.list'
+        before = (b'[Default Applications]\ninode/directory=old.desktop;\n'
+                  b'[Added Associations]\ninode/directory=old.desktop;\n')
+        applied = plan_candidate_association(before, 'dpane.desktop')
+        path.write_bytes(before)
+        path.chmod(0o600)
+        journal = MimeRecoveryJournal(config, state)
+        journal.begin()
+        path.write_bytes(applied)
+        journal.capture_applied()
+        later = applied.replace(b'inode/directory=old.desktop;\n',
+                                b'inode/directory=external.desktop;\n', 1)
+        path.write_bytes(later)
+        result = journal.restore()
+        self.assertEqual(result.status, 'restore-target')
+        self.assertEqual(path.read_bytes(), before.replace(b'inode/directory=old.desktop;\n',
+                                                           b'inode/directory=external.desktop;\n', 1))
+
     def test_mime_journal_stops_on_corruption_or_later_target_change(self):
         config, state = self.home / 'mime-config', self.home / 'mime-recovery'
         config.mkdir(mode=0o700)
