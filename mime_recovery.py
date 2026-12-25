@@ -2178,6 +2178,320 @@ def validate_for_launch(handle, *, _independent=False):
         os.close(config)
 
 
+def _preview_candidate_restoration(handle):
+    """Read a candidate restoration proposal; never authorize or perform writes.
+
+    This does not decide whether a changed default, precedence source, candidate
+    removal, or a non-cooperating writer is safe. It does not make the result
+    durable and must not be used as a substitute for a journalled transition.
+    """
+    import candidate_desktop
+    if handle.names() != {registry.COMMITTED}:
+        raise MimeRecoveryError('候補復元の操作記録が未完了です')
+    names = handle.mime_names()
+    snapshots = {name: handle.read(name) for name in names}
+    committed, record = _record(handle)
+    reference = record.get('mime_recovery')
+    if (record['operation'] not in ('mime-change', 'update', 'prune')
+            or not isinstance(reference, dict) or reference.get('schema') not in (2, 4, 7)):
+        raise MimeRecoveryError('候補復元の確定記録が未対応です')
+    prepare, before, prepared = _prepared(handle)
+    if prepared['schema'] != 3:
+        raise MimeRecoveryError('候補の復元記録ではありません')
+    _check_environment(prepared)
+    applied = handle.read(registry.MIME_APPLIED)
+    original = None if prepared['before_absent'] else before[0]
+    config = _open_target(prepared['target_directory'])
+    try:
+        _check_parent(config, prepared)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+        _reject_temporaries(config)
+        current = _read(config)
+        if current is None:
+            raise MimeRecoveryError('候補の設定ファイルが見つかりません')
+        identity = _file_identity(config)
+        if _read(config) != current or _file_identity(config) != identity:
+            raise MimeRecoveryError('候補の設定が読取り中に変更されました')
+        try:
+            proposal = plan_candidate_restoration(original, applied[0], current, DESKTOP_ID)
+        except MimePlanError as error:
+            raise MimeRecoveryError(f'候補復元の計画を作成できません: {error}') from error
+        if reference['schema'] in (4, 7):
+            _load_rebound_state(handle, candidate_config=current, candidate_identity=identity)
+        else:
+            metadata_raw, metadata = _load_json(handle, registry.MIME_METADATA)
+            saved_identity = metadata.get('applied_identity') if isinstance(metadata, dict) else None
+            if (metadata_raw[0] != _json(metadata)
+                    or metadata != dict(prepared, applied_sha256=hashlib.sha256(applied[0]).hexdigest(),
+                                        applied_identity=saved_identity, planned=True)
+                    or reference != _reference(metadata)):
+                raise MimeRecoveryError('候補の復旧記録が一致しません')
+            candidate_desktop._validate_candidate(handle, after_config=current, after_identity=identity,
+                metadata_ready=True, active=True, verify_gio=False, independent=True)
+        if (handle.names() != {registry.COMMITTED} or handle.mime_names() != names
+                or handle.read(registry.COMMITTED) != committed
+                or handle.read(registry.MIME_PREPARE) != prepare
+                or handle.read(registry.MIME_BEFORE) != before
+                or any(handle.read(name) != value for name, value in snapshots.items())
+                or _read(config) != current or _file_identity(config) != identity):
+            raise MimeRecoveryError('候補復元の診断中に設定または記録が変更されました')
+        _check_environment(prepared)
+        _check_parent(config, prepared)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+        return proposal
+    except (OSError, candidate_desktop.CandidateDesktopError,
+            installation_paths.InstallationPathError, registry.RegistryError) as error:
+        raise MimeRecoveryError(f'候補復元を診断できません: {error}') from error
+    finally:
+        os.close(config)
+
+
+def _candidate_restoration_evidence(handle):
+    """Build, but do not persist or apply, a bound candidate restoration draft.
+
+    This is not an operation record or authorization. A future transition must
+    persist its own durable evidence and revalidate all safety conditions.
+    """
+    proposal = _preview_candidate_restoration(handle)
+    if proposal.status != 'restore-target' or not isinstance(proposal.content, bytes):
+        raise MimeRecoveryError('候補復元の対象に競合があるため記録案を作成できません')
+    names = handle.mime_names()
+    snapshots = {name: handle.read(name) for name in names}
+    committed = handle.read(registry.COMMITTED)
+    _, _, prepared = _prepared(handle)
+    _check_environment(prepared)
+    config = _open_target(prepared['target_directory'])
+    try:
+        _check_parent(config, prepared)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+        current = _read(config)
+        if current is None:
+            raise MimeRecoveryError('候補の設定ファイルが見つかりません')
+        identity = _file_identity(config)
+        parent = os.fstat(config)
+        if (_preview_candidate_restoration(handle) != proposal
+                or _read(config) != current or _file_identity(config) != identity
+                or handle.names() != {registry.COMMITTED} or handle.mime_names() != names
+                or handle.read(registry.COMMITTED) != committed
+                or any(handle.read(name) != value for name, value in snapshots.items())):
+            raise MimeRecoveryError('復元記録案の作成中に設定または記録が変更されました')
+        _check_environment(prepared)
+        _check_parent(config, prepared)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+        evidence = {'schema': 1, 'kind': 'candidate-restoration-draft',
+                    'authorizes_write': False, 'target_directory': prepared['target_directory'],
+                    'environment': prepared['environment'],
+                    'parent_identity': [parent.st_dev, parent.st_ino], 'current_identity': identity,
+                    'committed_sha256': hashlib.sha256(committed[0]).hexdigest(),
+                    'committed_identity': committed[1],
+                    'record_sha256': {name: hashlib.sha256(item[0]).hexdigest()
+                                      for name, item in sorted(snapshots.items())},
+                    'record_identity': {name: item[1] for name, item in sorted(snapshots.items())},
+                    'current_sha256': hashlib.sha256(current).hexdigest(),
+                    'restored_sha256': hashlib.sha256(proposal.content).hexdigest(),
+                    'before_absent': prepared['before_absent']}
+        return _json(evidence), current, proposal.content
+    except (OSError, installation_paths.InstallationPathError, registry.RegistryError) as error:
+        raise MimeRecoveryError(f'候補復元の記録案を作成できません: {error}') from error
+    finally:
+        os.close(config)
+
+
+def _stage_candidate_restoration_evidence(handle):
+    """Persist a non-authorizing draft; applying or recovering it is not enabled.
+
+    Incomplete evidence is retained and blocks ordinary operations. This
+    private primitive is not connected to a user command.
+    """
+    if not handle.exclusive or not handle.mime_recovery or not handle.mime_merge_recovery:
+        raise MimeRecoveryError('MIME復元計画には専用の排他ロックが必要です')
+    existing = handle.mime_names()
+    if existing & registry.MIME_MERGE_RECORDS:
+        raise MimeRecoveryError('復元計画の記録が既に存在します')
+    evidence, current, restored = _candidate_restoration_evidence(handle)
+    value = json.loads(evidence)
+    if (value.get('authorizes_write') is not False
+            or value.get('current_sha256') != hashlib.sha256(current).hexdigest()
+            or value.get('restored_sha256') != hashlib.sha256(restored).hexdigest()):
+        raise MimeRecoveryError('復元計画の記録案が一致しません')
+    handle.create(registry.MIME_MERGE_INTENT, evidence)
+    handle.create(registry.MIME_MERGE_CURRENT, current)
+    handle.create(registry.MIME_MERGE_RESTORED, restored)
+    if (handle.mime_names() != existing | registry.MIME_MERGE_DRAFT_RECORDS
+            or handle.read(registry.MIME_MERGE_INTENT)[0] != evidence
+            or handle.read(registry.MIME_MERGE_CURRENT)[0] != current
+            or handle.read(registry.MIME_MERGE_RESTORED)[0] != restored):
+        raise MimeRecoveryError('復元計画の記録が変更されました')
+    if (handle.names() != {registry.COMMITTED}
+            or hashlib.sha256(handle.read(registry.COMMITTED)[0]).hexdigest() != value['committed_sha256']
+            or handle.read(registry.COMMITTED)[1] != value['committed_identity']
+            or {name: hashlib.sha256(handle.read(name)[0]).hexdigest() for name in existing}
+            != value['record_sha256']
+            or {name: handle.read(name)[1] for name in existing} != value['record_identity']
+            or _environment() != value['environment']):
+        raise MimeRecoveryError('復元前の記録または環境が変更されました')
+    config = _open_target(value['target_directory'])
+    try:
+        info = os.fstat(config)
+        if ([info.st_dev, info.st_ino] != value['parent_identity']
+                or _read(config) != current or _file_identity(config) != value['current_identity']):
+            raise MimeRecoveryError('復元前の設定が変更されました')
+        installation_paths.verify_xdg_directory_path(value['target_directory'], config)
+    finally:
+        os.close(config)
+    return evidence, current, restored
+
+
+def _validate_staged_candidate_restoration_evidence(handle):
+    """Recheck a complete staged draft without changing it or authorizing use."""
+    if not handle.mime_recovery or not handle.mime_merge_recovery:
+        raise MimeRecoveryError('MIME復元計画の専用ロックが必要です')
+    names = handle.mime_names()
+    if (not registry.MIME_MERGE_DRAFT_RECORDS <= names
+            or registry.MIME_MERGE_CLEANUP in names):
+        raise MimeRecoveryError('MIME復元計画の記録が揃っていません')
+    staged = {name: handle.read(name) for name in registry.MIME_MERGE_DRAFT_RECORDS}
+    class SourceView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - registry.MIME_MERGE_RECORDS
+    fresh = _candidate_restoration_evidence(SourceView())
+    if (staged[registry.MIME_MERGE_INTENT][0] != fresh[0]
+            or staged[registry.MIME_MERGE_CURRENT][0] != fresh[1]
+            or staged[registry.MIME_MERGE_RESTORED][0] != fresh[2]
+            or handle.mime_names() != names
+            or any(handle.read(name) != value for name, value in staged.items())):
+        raise MimeRecoveryError('MIME復元計画と現在の設定または記録が一致しません')
+    return fresh
+
+
+def _cancel_staged_candidate_restoration_evidence(handle):
+    """Cancel an authenticated draft without writing MIME settings.
+
+    Cleanup is journalled so a process exit during record removal can resume.
+    This private operation is not connected to the management CLI.
+    """
+    if not handle.exclusive or not handle.mime_recovery or not handle.mime_merge_recovery:
+        raise MimeRecoveryError('MIME復元計画の取消しには専用の排他ロックが必要です')
+    stage_order = (registry.MIME_MERGE_INTENT, registry.MIME_MERGE_CURRENT, registry.MIME_MERGE_RESTORED)
+    class SourceView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - registry.MIME_MERGE_RECORDS
+    def same_source(draft, fresh):
+        if not isinstance(draft, dict) or not isinstance(fresh, dict) or set(draft) != set(fresh):
+            return False
+        identity = draft.get('current_identity')
+        if (not isinstance(identity, list) or len(identity) != 3
+                or any(type(part) is not int or part < 0 for part in identity)):
+            return False
+        allowed = {'current_identity', 'current_sha256', 'restored_sha256'}
+        return (_json({key: value for key, value in draft.items() if key not in allowed})
+                == _json({key: value for key, value in fresh.items() if key not in allowed}))
+    names = handle.mime_names()
+    if registry.MIME_MERGE_CLEANUP not in names:
+        present = names & registry.MIME_MERGE_DRAFT_RECORDS
+        if present not in [set(stage_order[:index]) for index in range(1, len(stage_order) + 1)]:
+            raise MimeRecoveryError('MIME復元計画の作成順序が不正です')
+        staged = {name: handle.read(name) for name in present}
+        fresh = _candidate_restoration_evidence(SourceView())
+        intent_raw, draft = _load_json(handle, registry.MIME_MERGE_INTENT)
+        if (intent_raw != staged[registry.MIME_MERGE_INTENT] or intent_raw[0] != _json(draft)
+                or not same_source(draft, json.loads(fresh[0])) or handle.mime_names() != names
+                or any(handle.read(name) != value for name, value in staged.items())):
+            raise MimeRecoveryError('MIME復元計画と現在の設定または記録が一致しません')
+        for key in ('current_sha256', 'restored_sha256'):
+            try:
+                installation_operation._sha256(draft.get(key), 'MIME復元計画の内容識別')
+            except installation_operation.OperationRecordError as error:
+                raise MimeRecoveryError('MIME復元計画の内容識別が不正です') from error
+        if registry.MIME_MERGE_CURRENT in present:
+            prior_current = staged[registry.MIME_MERGE_CURRENT][0]
+            if hashlib.sha256(prior_current).hexdigest() != draft['current_sha256']:
+                raise MimeRecoveryError('MIME復元計画の変更前内容が一致しません')
+            _, prior_before, prepared = _prepared(handle)
+            prior_applied = handle.read(registry.MIME_APPLIED)[0]
+            original = None if prepared['before_absent'] else prior_before[0]
+            try:
+                prior_plan = plan_candidate_restoration(original, prior_applied, prior_current, DESKTOP_ID)
+            except MimePlanError as error:
+                raise MimeRecoveryError(f'MIME復元計画が不正です: {error}') from error
+            if (prior_plan.status != 'restore-target' or not isinstance(prior_plan.content, bytes)
+                    or hashlib.sha256(prior_plan.content).hexdigest() != draft['restored_sha256']
+                    or (registry.MIME_MERGE_RESTORED in present
+                        and staged[registry.MIME_MERGE_RESTORED][0] != prior_plan.content)):
+                raise MimeRecoveryError('MIME復元計画の復元予定が一致しません')
+        record = {'schema': 1, 'kind': 'candidate-restoration-cancel',
+                  'draft': draft,
+                  'records': {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+                              for name, item in sorted(staged.items())}}
+        handle.create(registry.MIME_MERGE_CLEANUP, _json(record))
+    raw, record = _load_json(handle, registry.MIME_MERGE_CLEANUP)
+    if (not isinstance(record, dict) or set(record) != {'schema', 'kind', 'draft', 'records'}
+            or type(record['schema']) is not int or record['schema'] != 1
+            or record['kind'] != 'candidate-restoration-cancel' or raw[0] != _json(record)
+            or not isinstance(record['draft'], dict) or not isinstance(record['records'], dict)):
+        raise MimeRecoveryError('MIME復元計画の取消し記録が不正です')
+    initial = set(record['records'])
+    if initial not in [set(stage_order[:index]) for index in range(1, len(stage_order) + 1)]:
+        raise MimeRecoveryError('MIME復元計画の取消し記録の対象が不正です')
+    order = tuple(name for name in reversed(stage_order) if name in initial)
+    expected_digests = {registry.MIME_MERGE_INTENT: hashlib.sha256(_json(record['draft'])).hexdigest(),
+                        registry.MIME_MERGE_CURRENT: record['draft'].get('current_sha256'),
+                        registry.MIME_MERGE_RESTORED: record['draft'].get('restored_sha256')}
+    for name, value in record['records'].items():
+        if (not isinstance(value, dict) or set(value) != {'sha256', 'identity'}
+                or not isinstance(value['identity'], list) or len(value['identity']) != 2
+                or any(type(part) is not int or part < 0 for part in value['identity'])):
+            raise MimeRecoveryError('MIME復元計画の記録識別が不正です')
+        try:
+            installation_operation._sha256(value['sha256'], 'MIME復元計画の記録識別')
+        except installation_operation.OperationRecordError as error:
+            raise MimeRecoveryError('MIME復元計画の記録識別が不正です') from error
+        if value['sha256'] != expected_digests[name]:
+            raise MimeRecoveryError('MIME復元計画と取消し記録の内容識別が一致しません')
+    def verify():
+        present = handle.mime_names() & registry.MIME_MERGE_DRAFT_RECORDS
+        if (present not in [set(order[index:]) for index in range(len(order) + 1)]
+                or handle.read(registry.MIME_MERGE_CLEANUP) != raw):
+            raise MimeRecoveryError('MIME復元計画の取消し順序が不正です')
+        fresh = _candidate_restoration_evidence(SourceView())
+        if not same_source(record['draft'], json.loads(fresh[0])):
+            raise MimeRecoveryError('MIME復元計画の取消し中に設定または記録が変更されました')
+        for name in present:
+            item = handle.read(name)
+            expected = record['records'][name]
+            if (item[1] != expected['identity']
+                    or hashlib.sha256(item[0]).hexdigest() != expected['sha256']):
+                raise MimeRecoveryError('取消し対象のMIME復元計画が変更されました')
+        return present
+    for name in order:
+        if name in verify():
+            os.unlink(name, dir_fd=handle.registry)
+            os.fsync(handle.registry)
+    if verify():
+        raise MimeRecoveryError('MIME復元計画の取消しが未完了です')
+    os.unlink(registry.MIME_MERGE_CLEANUP, dir_fd=handle.registry)
+    os.fsync(handle.registry)
+    handle.validate()
+
+
+def _refresh_staged_candidate_restoration_evidence(handle):
+    """Replace an authenticated draft after unrelated changes, without applying it.
+
+    The caller keeps one exclusive lock across cancellation and restaging. If
+    restaging fails after cancellation, no MIME setting has been changed.
+    """
+    if not handle.exclusive or not handle.mime_recovery or not handle.mime_merge_recovery:
+        raise MimeRecoveryError('MIME復元計画の更新には専用の排他ロックが必要です')
+    if not handle.mime_names() & registry.MIME_MERGE_RECORDS:
+        raise MimeRecoveryError('更新するMIME復元計画がありません')
+    _cancel_staged_candidate_restoration_evidence(handle)
+    return _stage_candidate_restoration_evidence(handle)
+
+
 def restore():
     """Restore only unchanged target keys and retire the journal after commit."""
     _require_enabled()

@@ -150,15 +150,36 @@ class RegistryTests(unittest.TestCase):
         # a future implementation must additionally exercise an actual old CLI.
         with registry.initialize():
             pass
-        marker = self.area / 'mime-guard-v1.json'
-        marker.write_bytes(b'{"schema":1}\n')
-        marker.chmod(0o600)
-        original = marker.read_bytes()
-        for options in ({}, {'mime_recovery': True}, {'mime_recovery': True, 'menu_recovery': True}):
-            with self.subTest(options=options), self.assertRaises(registry.RegistryError):
-                registry.acquire(**options)
-            self.assertEqual(marker.read_bytes(), original)
-        self.assertIn('unexpected:mime-guard-v1.json', registry.inspect()['issues'])
+        for name in sorted(registry.MIME_MERGE_RECORDS | {'mime-guard-v1.json'}):
+            marker = self.area / name
+            marker.write_bytes(b'{"schema":1}\n')
+            marker.chmod(0o600)
+            original = marker.read_bytes()
+            for options in ({}, {'mime_recovery': True}, {'mime_recovery': True, 'menu_recovery': True}):
+                with self.subTest(name=name, options=options), self.assertRaises(registry.RegistryError):
+                    registry.acquire(**options)
+                self.assertEqual(marker.read_bytes(), original)
+            expected_issue = ('unverified-mime:' if name in registry.MIME_MERGE_RECORDS else 'unexpected:') + name
+            self.assertIn(expected_issue, registry.inspect()['issues'])
+            if name in registry.MIME_MERGE_RECORDS:
+                with registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    self.assertEqual(handle.read(name)[0], original)
+            marker.unlink()
+
+    def test_merge_records_require_dedicated_mime_recovery_and_exclusive_staging(self):
+        import mime_recovery
+        with registry.initialize():
+            pass
+        with self.assertRaises(registry.RegistryError):
+            registry.acquire(mime_merge_recovery=True)
+        with registry.acquire(mime_recovery=True) as handle:
+            with self.assertRaises(registry.RegistryError):
+                handle.create(registry.MIME_MERGE_INTENT, b'{}')
+            self.assertEqual(handle.mime_names(), set())
+        with registry.acquire(shared=True, mime_recovery=True, mime_merge_recovery=True) as handle:
+            with self.assertRaises(mime_recovery.MimeRecoveryError):
+                mime_recovery._stage_candidate_restoration_evidence(handle)
+            self.assertEqual(handle.mime_names(), set())
 
     def test_shared_handles_coexist_and_cannot_write_or_allow_update(self):
         with registry.initialize() as handle:

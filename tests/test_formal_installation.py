@@ -236,6 +236,36 @@ class FormalInstallationTests(unittest.TestCase):
             with installation_registry.acquire(shared=True) as handle:
                 self.assertEqual(handle.mime_names(), set())
 
+    def test_changed_entry_requires_removal_before_same_version_reinstall(self):
+        """Isolated pre-release transition, not a procedure for an unverified installation."""
+        data = Path(self.tmp.name) / 'data'
+        data.mkdir(mode=0o700)
+        settings = self.home / '.config/dpane'
+        settings.parent.mkdir(mode=0o700)
+        settings.mkdir(mode=0o700)
+        saved = settings / 'settings.json'
+        saved.write_text('{"uiScale":100}\n')
+        saved.chmod(0o600)
+        with patch.dict(os.environ, {'HOME': str(self.home), 'XDG_DATA_HOME': str(data)}):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            installer.install_basic('1.0')
+            installed_entry = self.home / '.local/lib/dpane/entry/dpane-entry'
+            previous = installed_entry.read_bytes()
+            with self.assertRaises(installation_install.InstallationError):
+                installer.update('1.0')
+            entry = self.entry / 'dpane-entry'
+            entry.write_bytes(entry.read_bytes() + b'# changed entry\n')
+            self._candidate('1.1')
+            with self.assertRaises(installation_install.InstallationError):
+                installer.update('1.1')
+            self.assertEqual(installed_entry.read_bytes(), previous)
+            self.assertEqual(saved.read_text(), '{"uiScale":100}\n')
+            self.assertEqual(installer.uninstall(), 'no-candidate')
+            self._candidate('1.0')
+            installer.reinstall('1.0', basic_required=True)
+            self.assertEqual(installed_entry.read_bytes(), entry.read_bytes())
+            self.assertEqual(saved.read_text(), '{"uiScale":100}\n')
+
     def test_basic_menu_lookup_failure_preserves_state_and_resumes(self):
         import menu_registration
         data = Path(self.tmp.name) / 'data'
@@ -583,6 +613,59 @@ class FormalInstallationTests(unittest.TestCase):
             self.assertEqual(installer.uninstall(), 'candidate-restored')
             self.assertEqual(target.read_bytes(), original)
 
+    def test_staged_candidate_draft_cancellation_after_reopening_registry(self):
+        """Use a disposable pre-existing guard; no product command stages it yet."""
+        root = Path(self.tmp.name)
+        data, config, empty = root / 'data', root / 'config', root / 'empty'
+        for path in (data, config, empty):
+            path.mkdir(mode=0o700)
+        apps = data / 'applications'
+        apps.mkdir(mode=0o700)
+        (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                           'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+        target = config / 'mimeapps.list'
+        target.write_bytes(b'[Default Applications]\ninode/directory=other.desktop;\n')
+        target.chmod(0o600)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+        with patch.dict(os.environ, env, clear=True), patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            installer.install_basic('1.0')
+            installer.register_candidate()
+            current = target.read_bytes() + b'text/plain=unrelated.desktop;\n'
+            target.write_bytes(current)
+            with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                create = handle.create
+                def stop_after_intent(name, data):
+                    create(name, data)
+                    if name == installation_registry.MIME_MERGE_INTENT:
+                        raise OSError('interrupted')
+                with patch.object(handle, 'create', side_effect=stop_after_intent):
+                    with self.assertRaises(OSError):
+                        mime_recovery._stage_candidate_restoration_evidence(handle)
+            with self.assertRaises(installation_registry.RegistryError):
+                installation_registry.acquire(mime_recovery=True)
+            with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                self.assertFalse(handle.mime_names() & installation_registry.MIME_MERGE_RECORDS)
+                mime_recovery._stage_candidate_restoration_evidence(handle)
+                unlink = os.unlink
+                def stop_after_current(name, *args, **kwargs):
+                    unlink(name, *args, **kwargs)
+                    if name == installation_registry.MIME_MERGE_CURRENT:
+                        raise OSError('interrupted')
+                with patch.object(mime_recovery.os, 'unlink', side_effect=stop_after_current):
+                    with self.assertRaises(OSError):
+                        mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+            with self.assertRaises(installation_registry.RegistryError):
+                installation_registry.acquire(mime_recovery=True)
+            with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                self.assertFalse(handle.mime_names() & installation_registry.MIME_MERGE_RECORDS)
+            self.assertEqual(target.read_bytes(), current)
+
     def test_guard_model_wraps_separate_candidate_lifecycle(self):
         """Test-only writes model guard ordering; this is not product recovery."""
         import candidate_default_probe
@@ -611,10 +694,336 @@ class FormalInstallationTests(unittest.TestCase):
             target.chmod(0o600)
             installer.register_candidate()
             self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+            def preview_unrelated():
+                recorded = target.read_bytes()
+                changed = recorded + b'text/plain=unrelated.desktop;\n'
+                target.write_bytes(changed)
+                with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                    names = handle.names() | handle.mime_names()
+                    records = {name: handle.read(name) for name in names}
+                    result = mime_recovery._preview_candidate_restoration(handle)
+                    self.assertEqual(result.status, 'restore-target')
+                    self.assertIn(b'text/plain=unrelated.desktop;', result.content)
+                    self.assertNotIn(b'inode/directory=dpane.desktop;', result.content)
+                    draft, snapshot, restored = mime_recovery._candidate_restoration_evidence(handle)
+                    evidence = json.loads(draft)
+                    self.assertFalse(evidence['authorizes_write'])
+                    self.assertEqual(snapshot, changed)
+                    self.assertEqual(restored, result.content)
+                    self.assertEqual(evidence['current_sha256'], hashlib.sha256(snapshot).hexdigest())
+                    self.assertEqual(evidence['restored_sha256'], hashlib.sha256(restored).hexdigest())
+                    self.assertEqual(evidence['record_sha256'],
+                                     {name: hashlib.sha256(handle.read(name)[0]).hexdigest()
+                                      for name in handle.mime_names()})
+                    self.assertEqual(evidence['record_identity'],
+                                     {name: handle.read(name)[1] for name in handle.mime_names()})
+                    self.assertEqual(evidence['committed_identity'],
+                                     handle.read(installation_registry.COMMITTED)[1])
+                    self.assertEqual({name: handle.read(name) for name in names}, records)
+                self.assertEqual(target.read_bytes(), changed)
+                # Only the dedicated recovery handle can stage these records.
+                merge = SimpleNamespace(
+                    INTENT=installation_registry.MIME_MERGE_INTENT,
+                    CURRENT=installation_registry.MIME_MERGE_CURRENT,
+                    RESTORED=installation_registry.MIME_MERGE_RESTORED,
+                    RECORDS=installation_registry.MIME_MERGE_DRAFT_RECORDS,
+                    stage=mime_recovery._stage_candidate_restoration_evidence)
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    base_names = handle.mime_names()
+                    real_create = handle.create
+                    for stop_after in (merge.INTENT, merge.CURRENT, merge.RESTORED):
+                        def interrupt(name, data):
+                            real_create(name, data)
+                            if name == stop_after:
+                                raise OSError('injected staging interruption')
+                        with patch.object(handle, 'create', side_effect=interrupt):
+                            with self.assertRaises(OSError):
+                                merge.stage(handle)
+                        staged_names = handle.mime_names() & merge.RECORDS
+                        self.assertIn(merge.INTENT, staged_names)
+                        self.assertEqual(target.read_bytes(), changed)
+                        with self.assertRaises(mime_recovery.MimeRecoveryError):
+                            mime_recovery.validate_for_launch(handle)
+                        mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                        self.assertEqual(handle.mime_names(), base_names)
+                    def interrupt_after_intent(name, data):
+                        real_create(name, data)
+                        if name == merge.INTENT:
+                            raise OSError('injected intent interruption')
+                    for field, invalid in (('current_identity', 'invalid'), ('schema', True)):
+                        with patch.object(handle, 'create', side_effect=interrupt_after_intent):
+                            with self.assertRaises(OSError):
+                                merge.stage(handle)
+                        intent = self.home / '.local/state' / installation_registry.REGISTRY / merge.INTENT
+                        damaged = json.loads(intent.read_bytes())
+                        damaged[field] = invalid
+                        intent.write_bytes(mime_recovery._json(damaged))
+                        with self.assertRaises(mime_recovery.MimeRecoveryError):
+                            mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                        self.assertEqual(target.read_bytes(), changed)
+                        self.assertEqual(handle.mime_names() & installation_registry.MIME_MERGE_RECORDS,
+                                         {merge.INTENT})
+                        # Isolated test cleanup for intentionally corrupted evidence.
+                        os.unlink(merge.INTENT, dir_fd=handle.registry)
+                        os.fsync(handle.registry)
+                    child = os.fork()
+                    if child == 0:
+                        def exit_after_current(name, data):
+                            real_create(name, data)
+                            if name == merge.CURRENT:
+                                os._exit(73)
+                        handle.create = exit_after_current
+                        try:
+                            merge.stage(handle)
+                        except BaseException:
+                            os._exit(74)
+                        os._exit(75)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 73)
+                    self.assertEqual(handle.mime_names() & merge.RECORDS, {merge.INTENT, merge.CURRENT})
+                    self.assertEqual(target.read_bytes(), changed)
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery.validate_for_launch(handle)
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._validate_staged_candidate_restoration_evidence(handle)
+                    mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                    self.assertEqual(handle.mime_names(), base_names)
+                    def change_while_staging(name, data):
+                        real_create(name, data)
+                        if name == merge.INTENT:
+                            target.write_bytes(changed + b'# external change\n')
+                    with patch.object(handle, 'create', side_effect=change_while_staging):
+                        with self.assertRaises(ValueError):
+                            merge.stage(handle)
+                    self.assertEqual(target.read_bytes(), changed + b'# external change\n')
+                    self.assertTrue(handle.mime_names() & merge.RECORDS)
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery.validate_for_launch(handle)
+                    mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                    self.assertEqual(target.read_bytes(), changed + b'# external change\n')
+                    target.write_bytes(changed)
+                    self.assertEqual(handle.mime_names(), base_names)
+                    held = Path(self.tmp.name) / 'held-mime-applied'
+                    original_applied = handle.read(installation_registry.MIME_APPLIED)
+                    def replace_record_with_same_bytes(name, data):
+                        real_create(name, data)
+                        if name == merge.INTENT:
+                            os.rename(installation_registry.MIME_APPLIED, held,
+                                      src_dir_fd=handle.registry)
+                            fd = os.open(installation_registry.MIME_APPLIED,
+                                         os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600,
+                                         dir_fd=handle.registry)
+                            try:
+                                os.write(fd, original_applied[0])
+                                os.fsync(fd)
+                            finally:
+                                os.close(fd)
+                    with patch.object(handle, 'create', side_effect=replace_record_with_same_bytes):
+                        with self.assertRaises(ValueError):
+                            merge.stage(handle)
+                    self.assertEqual(target.read_bytes(), changed)
+                    self.assertNotEqual(handle.read(installation_registry.MIME_APPLIED)[1],
+                                        original_applied[1])
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                    os.unlink(installation_registry.MIME_APPLIED, dir_fd=handle.registry)
+                    os.rename(held, installation_registry.MIME_APPLIED, dst_dir_fd=handle.registry)
+                    os.fsync(handle.registry)
+                    self.assertEqual(handle.read(installation_registry.MIME_APPLIED), original_applied)
+                    mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                    self.assertEqual(handle.mime_names(), base_names)
+                    merge.stage(handle)
+                    refreshed_source = changed + b'# unrelated after staging\n'
+                    target.write_bytes(refreshed_source)
+                    refreshed = mime_recovery._refresh_staged_candidate_restoration_evidence(handle)
+                    self.assertEqual(refreshed[1], refreshed_source)
+                    self.assertIn(b'# unrelated after staging', refreshed[2])
+                    self.assertEqual(mime_recovery._validate_staged_candidate_restoration_evidence(handle), refreshed)
+                    mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                    self.assertEqual(target.read_bytes(), refreshed_source)
+                    target.write_bytes(changed)
+                    merge.stage(handle)
+                    target.write_bytes(changed.replace(b'inode/directory=dpane.desktop;',
+                                                       b'inode/directory=external.desktop;'))
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._refresh_staged_candidate_restoration_evidence(handle)
+                    self.assertEqual(handle.mime_names() & installation_registry.MIME_MERGE_RECORDS,
+                                     installation_registry.MIME_MERGE_DRAFT_RECORDS)
+                    target.write_bytes(changed)
+                    with patch.object(mime_recovery, '_stage_candidate_restoration_evidence',
+                                      side_effect=OSError('injected restaging failure')):
+                        with self.assertRaises(OSError):
+                            mime_recovery._refresh_staged_candidate_restoration_evidence(handle)
+                    self.assertEqual(handle.mime_names(), base_names)
+                    self.assertEqual(target.read_bytes(), changed)
+                    staged = merge.stage(handle)
+                    self.assertEqual(staged[1], changed)
+                    self.assertIn(b'text/plain=unrelated.desktop;', staged[2])
+                    self.assertEqual(handle.mime_names(), base_names | merge.RECORDS)
+                    self.assertEqual(target.read_bytes(), changed)
+                    self.assertEqual(mime_recovery._validate_staged_candidate_restoration_evidence(handle), staged)
+                    # Model the desired order only in the disposable fixture:
+                    # withdraw the candidate while its guard is still active,
+                    # then remove its association without losing another row.
+                    candidate = apps / 'dpane.desktop'
+                    withheld = root / 'withheld-dpane.desktop'
+                    candidate.rename(withheld)
+                    subprocess.run(['/usr/bin/update-desktop-database', str(apps)],
+                                   check=True, capture_output=True)
+                    self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                    target.write_bytes(staged[2])
+                    self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                    self.assertIn(b'text/plain=unrelated.desktop;', target.read_bytes())
+                    target.write_bytes(changed)
+                    withheld.rename(candidate)
+                    subprocess.run(['/usr/bin/update-desktop-database', str(apps)],
+                                   check=True, capture_output=True)
+                    self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                    self.assertEqual(mime_recovery._validate_staged_candidate_restoration_evidence(handle), staged)
+                    target.write_bytes(changed + b'# later change\n')
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._validate_staged_candidate_restoration_evidence(handle)
+                    self.assertEqual(target.read_bytes(), changed + b'# later change\n')
+                    target.write_bytes(changed)
+                    stored = self.home / '.local/state' / installation_registry.REGISTRY / merge.RESTORED
+                    stored.write_bytes(staged[2] + b'# corrupted\n')
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._validate_staged_candidate_restoration_evidence(handle)
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                    self.assertNotIn(installation_registry.MIME_MERGE_CLEANUP, handle.mime_names())
+                    self.assertEqual(stored.read_bytes(), staged[2] + b'# corrupted\n')
+                    stored.write_bytes(staged[2])
+                    self.assertEqual(mime_recovery._validate_staged_candidate_restoration_evidence(handle), staged)
+                    real_unlink = os.unlink
+                    def interrupt_cleanup(name, *args, **kwargs):
+                        real_unlink(name, *args, **kwargs)
+                        if name == merge.CURRENT:
+                            raise OSError('injected cleanup interruption')
+                    with patch.object(mime_recovery.os, 'unlink', side_effect=interrupt_cleanup):
+                        with self.assertRaises(OSError):
+                            mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                    self.assertIn(installation_registry.MIME_MERGE_CLEANUP, handle.mime_names())
+                    self.assertEqual(target.read_bytes(), changed)
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery.validate_for_launch(handle)
+                    mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                    self.assertEqual(handle.mime_names(), base_names)
+                    staged = merge.stage(handle)
+                    def change_during_cancel(name, data):
+                        real_create(name, data)
+                        if name == installation_registry.MIME_MERGE_CLEANUP:
+                            target.write_bytes(changed + b'# external during cancel\n')
+                    with patch.object(handle, 'create', side_effect=change_during_cancel):
+                        mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                    self.assertEqual(target.read_bytes(), changed + b'# external during cancel\n')
+                    self.assertFalse(handle.mime_names() & installation_registry.MIME_MERGE_RECORDS)
+                    target.write_bytes(changed)
+                    self.assertEqual(handle.mime_names(), base_names)
+                    staged = merge.stage(handle)
+                    target.write_bytes(changed.replace(b'inode/directory=dpane.desktop;',
+                                                       b'inode/directory=external.desktop;'))
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                    self.assertEqual(handle.mime_names() & installation_registry.MIME_MERGE_RECORDS,
+                                     installation_registry.MIME_MERGE_DRAFT_RECORDS)
+                    target.write_bytes(changed)
+                    mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                    self.assertEqual(handle.mime_names(), base_names)
+                    staged = merge.stage(handle)
+                    child = os.fork()
+                    if child == 0:
+                        def exit_after_intent(name, *args, **kwargs):
+                            real_unlink(name, *args, **kwargs)
+                            if name == merge.INTENT:
+                                os._exit(76)
+                        mime_recovery.os.unlink = exit_after_intent
+                        try:
+                            mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                        except BaseException:
+                            os._exit(77)
+                        os._exit(78)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 76)
+                    self.assertEqual(handle.mime_names() & installation_registry.MIME_MERGE_RECORDS,
+                                     {installation_registry.MIME_MERGE_CLEANUP})
+                    self.assertEqual(target.read_bytes(), changed)
+                    mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                    self.assertEqual(handle.mime_names(), base_names)
+                original_preview = mime_recovery._preview_candidate_restoration
+                calls = 0
+                def alter_after_second_preview(handle):
+                    nonlocal calls
+                    result = original_preview(handle)
+                    calls += 1
+                    if calls == 2:
+                        target.write_bytes(changed + b'# concurrent change\n')
+                    return result
+                with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                    with patch.object(mime_recovery, '_preview_candidate_restoration',
+                                      side_effect=alter_after_second_preview):
+                        with self.assertRaises(mime_recovery.MimeRecoveryError):
+                            mime_recovery._candidate_restoration_evidence(handle)
+                self.assertEqual(target.read_bytes(), changed + b'# concurrent change\n')
+                target.write_bytes(recorded)
+                changed_default = recorded.replace(b'inode/directory=other.desktop;',
+                                                   b'inode/directory=external.desktop;', 1)
+                self.assertNotEqual(changed_default, recorded)
+                target.write_bytes(changed_default)
+                with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                    result = mime_recovery._preview_candidate_restoration(handle)
+                    self.assertEqual(result.status, 'restore-target')
+                    self.assertIn(b'inode/directory=external.desktop;', result.content)
+                self.assertEqual(target.read_bytes(), changed_default)
+                target.write_bytes(recorded)
+                conflicting = recorded.replace(b'inode/directory=dpane.desktop;',
+                                               b'inode/directory=external.desktop;')
+                self.assertNotEqual(conflicting, recorded)
+                target.write_bytes(conflicting)
+                with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                    result = mime_recovery._preview_candidate_restoration(handle)
+                    self.assertEqual((result.status, result.content), ('changed-by-others', conflicting))
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._candidate_restoration_evidence(handle)
+                self.assertEqual(target.read_bytes(), conflicting)
+                target.write_bytes(recorded)
+                real_read = mime_recovery._read
+                injected = False
+                def changed_during_read(fd, name='mimeapps.list'):
+                    nonlocal injected
+                    data = real_read(fd, name)
+                    if not injected and name == 'mimeapps.list':
+                        injected = True
+                        target.write_bytes(conflicting)
+                    return data
+                with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                    with patch.object(mime_recovery, '_read', side_effect=changed_during_read):
+                        with self.assertRaises(mime_recovery.MimeRecoveryError):
+                            mime_recovery._preview_candidate_restoration(handle)
+                self.assertTrue(injected)
+                self.assertEqual(target.read_bytes(), conflicting)
+                target.write_bytes(recorded)
+                malformed = recorded + b'[Added Associations]\ninode/directory=duplicate.desktop;\n'
+                target.write_bytes(malformed)
+                with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._preview_candidate_restoration(handle)
+                self.assertEqual(target.read_bytes(), malformed)
+                target.write_bytes(recorded)
+                candidate = apps / 'dpane.desktop'
+                original_candidate = candidate.read_bytes()
+                candidate.write_bytes(original_candidate + b'# external change\n')
+                with installation_registry.acquire(mime_recovery=True, shared=True) as handle:
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._preview_candidate_restoration(handle)
+                self.assertEqual(candidate.read_bytes(), original_candidate + b'# external change\n')
+                candidate.write_bytes(original_candidate)
+            preview_unrelated()
             mime_recovery.set_default_file_manager()
             self.assertEqual(candidate_default_probe._query_effective(), 'dpane.desktop')
             mime_recovery.restore()
             self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+            preview_unrelated()
             self.assertEqual(installer.uninstall(), 'candidate-restored')
             self.assertFalse((apps / 'dpane.desktop').exists())
             self.assertEqual(target.read_bytes(), guard)
@@ -834,6 +1243,99 @@ class FormalInstallationTests(unittest.TestCase):
                          + "os.stat = lambda *a, **kw: _normalize(_real_stat(*a, **kw))\n"
                          + "os.fstat = lambda fd: _normalize(_real_fstat(fd))\n")
         return admin
+
+    def test_legacy_admin_refuses_new_merge_marker_without_changes(self):
+        """Exercise the prior independent CLI against an unknown staged record."""
+        root = Path(__file__).resolve().parents[1]
+        base = Path(self.tmp.name)
+        data, config, empty = base / 'data', base / 'config', base / 'empty'
+        for path in (data, config, empty):
+            path.mkdir(mode=0o700)
+        (data / 'applications').mkdir(mode=0o700)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+        admin = self._independent_admin()
+        try:
+            for item in admin.iterdir():
+                source = 'packaging/release/admin.py' if item.name == 'dpane-admin' else item.name
+                old = subprocess.check_output(['git', 'show', '38b2ac5:' + source],
+                                              cwd=root, stderr=subprocess.DEVNULL)
+                item.write_bytes(old)
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest('旧管理CLIの基準コミットを参照できません')
+        # The isolated account and mapped-root overrides are the only changes
+        # to the old admin bundle; its code and journal rules remain old.
+        paths = admin / 'installation_paths.py'
+        paths.write_text(paths.read_text() + "\nfrom types import SimpleNamespace\n"
+                         + f"pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(self.home)!r})\n"
+                         + "_real_stat, _real_fstat = os.stat, os.fstat\n"
+                         + "_mapped_uid = _real_stat('/').st_uid\n"
+                         + "def _normalize(info):\n"
+                         + "    if _mapped_uid not in (0, os.getuid()) and info.st_uid == _mapped_uid:\n"
+                         + "        values = list(info); values[4] = 0; return os.stat_result(values)\n"
+                         + "    return info\n"
+                         + "os.stat = lambda *a, **kw: _normalize(_real_stat(*a, **kw))\n"
+                         + "os.fstat = lambda fd: _normalize(_real_fstat(fd))\n")
+        with patch.dict(os.environ, env, clear=True):
+            installation_install.FormalInstaller(self.payload, self.entry).install_basic('1.0')
+        area = self.home / '.local/state' / installation_registry.REGISTRY
+        for name in (installation_registry.MIME_MERGE_INTENT, installation_registry.MIME_MERGE_CLEANUP):
+            marker = area / name
+            marker.write_bytes(b'{"schema":1}\n')
+            marker.chmod(0o600)
+            before = {item.name: item.read_bytes() for item in area.iterdir() if item.is_file()}
+            for command in ('register-candidate', 'uninstall', 'restore-default-file-manager'):
+                with self.subTest(name=name, command=command):
+                    result = subprocess.run([str(admin / 'dpane-admin'), command], cwd=self.home,
+                                            env=env, capture_output=True, text=True, timeout=30)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn('管理領域', result.stderr)
+                    self.assertEqual({item.name: item.read_bytes() for item in area.iterdir() if item.is_file()}, before)
+                    self.assertTrue((self.home / '.local/bin/dpane').exists())
+                    self.assertFalse((config / 'mimeapps.list').exists())
+            inspected = subprocess.run([str(admin / 'dpane-admin'), 'inspect'], cwd=self.home,
+                                       env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(inspected.returncode, 0, inspected.stderr)
+            self.assertIn('unexpected:' + name, json.loads(inspected.stdout)['registry']['issues'])
+            self.assertEqual({item.name: item.read_bytes() for item in area.iterdir() if item.is_file()}, before)
+            marker.unlink()
+
+    def test_current_admin_refuses_staged_merge_without_changes(self):
+        base = Path(self.tmp.name)
+        data, config, empty = base / 'data', base / 'config', base / 'empty'
+        for path in (data, config, empty):
+            path.mkdir(mode=0o700)
+        (data / 'applications').mkdir(mode=0o700)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+        admin = self._independent_admin()
+        with patch.dict(os.environ, env, clear=True):
+            installation_install.FormalInstaller(self.payload, self.entry).install_basic('1.0')
+        area = self.home / '.local/state' / installation_registry.REGISTRY
+        for name in (installation_registry.MIME_MERGE_INTENT, installation_registry.MIME_MERGE_CLEANUP):
+            marker = area / name
+            marker.write_bytes(b'{"schema":1}\n')
+            marker.chmod(0o600)
+            before = {item.name: item.read_bytes() for item in area.iterdir() if item.is_file()}
+            for command in ('register-candidate', 'uninstall', 'restore-default-file-manager'):
+                with self.subTest(name=name, command=command):
+                    result = subprocess.run([str(admin / 'dpane-admin'), command], cwd=self.home,
+                                            env=env, capture_output=True, text=True, timeout=30)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertIn('未完了のMIME復元計画', result.stderr)
+                    self.assertEqual({item.name: item.read_bytes() for item in area.iterdir() if item.is_file()}, before)
+                    self.assertTrue((self.home / '.local/bin/dpane').exists())
+                    self.assertFalse((config / 'mimeapps.list').exists())
+            inspected = subprocess.run([str(admin / 'dpane-admin'), 'inspect'], cwd=self.home,
+                                       env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(inspected.returncode, 0, inspected.stderr)
+            self.assertIn('unverified-mime:' + name, json.loads(inspected.stdout)['registry']['issues'])
+            self.assertEqual({item.name: item.read_bytes() for item in area.iterdir() if item.is_file()}, before)
+            marker.unlink()
 
     def test_independent_admin_uninstalls_after_payload_disappears(self):
         admin = self._independent_admin()
