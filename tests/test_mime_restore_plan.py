@@ -1,10 +1,30 @@
 import unittest
 
-from mime_restore_plan import (MimePlanError, plan, plan_associations, plan_default_change,
+from mime_restore_plan import (MimePlanError, plan, plan_associations, plan_default_change, plan_default_guard,
                                plan_candidate_association, candidate_default_preflight)
 
 
 class MimeRestorePlanTests(unittest.TestCase):
+    def test_default_guard_only_adds_missing_directory_default(self):
+        self.assertEqual(plan_default_guard(None, 'other.desktop'),
+                         b'[Default Applications]\ninode/directory=other.desktop;\n')
+        original = b'[Default Applications]\r\ntext/plain=editor.desktop;\r\n'
+        self.assertEqual(plan_default_guard(original, 'other.desktop'),
+                         b'[Default Applications]\r\ninode/directory=other.desktop;\r\n'
+                         b'text/plain=editor.desktop;\r\n')
+        original = b'[Added Associations]\ntext/plain=editor.desktop;\n'
+        self.assertEqual(plan_default_guard(original, 'other.desktop'), original +
+                         b'[Default Applications]\ninode/directory=other.desktop;\n')
+
+    def test_default_guard_rejects_existing_default_and_unsafe_input(self):
+        for original, effective in ((b'[Default Applications]\ninode/directory=other.desktop;\n', 'old.desktop'),
+                (b'[Default Applications]\ninode/directory=old.desktop;\n'
+                 b'inode/directory=other.desktop;\n', 'old.desktop'),
+                (b'[Default Applications]\ninode/directory=', 'old.desktop'),
+                (None, '../old.desktop'), (None, 'old.desktop;evil.desktop'), (None, None)):
+            with self.subTest(original=original, effective=effective), self.assertRaises(MimePlanError):
+                plan_default_guard(original, effective)
+
     def test_candidate_association_does_not_change_default(self):
         before = (b'[Default Applications]\ninode/directory=other.desktop;\n'
                   b'[Removed Associations]\ninode/directory=dpane.desktop;else.desktop;\n')

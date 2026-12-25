@@ -197,6 +197,30 @@ def plan_candidate_association(before, desktop_id):
     return _plan_candidate_change(before, desktop_id, change_default=False)
 
 
+def plan_default_guard(before, effective_id):
+    """Plan a protective explicit default for a missing user default, without I/O.
+
+    The caller must separately establish the effective ID and precedence, and
+    journal the original and planned bytes before applying this proposal.
+    """
+    if (not isinstance(effective_id, str) or not effective_id.endswith('.desktop')
+            or not effective_id or effective_id.strip() != effective_id
+            or any(c in effective_id for c in ';\r\n\0/\\')):
+        raise MimePlanError('実効既定のdesktop IDが不正です')
+    if isinstance(before, bytes) and before and not before.endswith(b'\n'):
+        raise MimePlanError('終端のない設定行を安全に変更できません')
+    lines, sections, targets = _locate_all(before)
+    if 'Default Applications' in targets:
+        raise MimePlanError('既存のフォルダ既定を保護設定で置き換えられません')
+    newline = '\r\n' if before and b'\r\n' in before else '\n'
+    entry = f'inode/directory={effective_id};{newline}'
+    if 'Default Applications' in sections:
+        lines.insert(sections['Default Applications'] + 1, entry)
+    else:
+        lines.extend(('[Default Applications]' + newline, entry))
+    return ''.join(lines).encode('utf-8')
+
+
 def candidate_default_preflight(config, effective_id, candidate_id, *, higher_priority_absent):
     """Narrow prerequisite, not authority to register a candidate.
 
