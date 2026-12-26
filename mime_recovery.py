@@ -7,6 +7,7 @@ operations. GIO observations are kept separate from restoration success.
 import hashlib
 import json
 import os
+import re
 import secrets
 import stat
 
@@ -183,6 +184,56 @@ def _check_parent(fd, prepared):
 def _file_identity(fd):
     info = os.stat('mimeapps.list', dir_fd=fd, follow_symlinks=False)
     return [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)]
+
+
+def _observe_candidate_restoration_replacement(fd, temporary, before, before_identity,
+                                               restored, restored_identity):
+    """Identify two rename states without authorizing replacement or cleanup.
+
+    The caller must authenticate both snapshots, identities, parent and
+    operation journal and must check candidate and GIO state separately.
+    """
+    if (not isinstance(temporary, str) or not re.fullmatch(r'\.dpane-mime-restore-[0-9a-f]{32}', temporary)
+            or not isinstance(before, bytes) or not isinstance(restored, bytes)
+            or len(before) > MAX_BYTES or len(restored) > MAX_BYTES
+            or before == restored):
+        raise MimeRecoveryError('候補復元の置換予定が不正です')
+    for identity in (before_identity, restored_identity):
+        if (not isinstance(identity, list) or len(identity) != 3
+                or any(type(part) is not int or part < 0 for part in identity)
+                or identity[2] > 0o777 or identity[2] & 0o002):
+            raise MimeRecoveryError('候補復元の置換実体が不正です')
+    if before_identity[:2] == restored_identity[:2] or before_identity[2] != restored_identity[2]:
+        raise MimeRecoveryError('候補復元の置換前後の実体または権限が不正です')
+    def read(name):
+        data = _read(fd, name)
+        if data is None:
+            return None
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        identity = [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)]
+        if _read(fd, name) != data:
+            raise MimeRecoveryError('候補復元の実体が読取り中に変更されました')
+        again = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if [again.st_dev, again.st_ino, stat.S_IMODE(again.st_mode)] != identity:
+            raise MimeRecoveryError('候補復元の実体が読取り中に置換されました')
+        return data, identity
+    try:
+        names = {name for name in os.listdir(fd) if name.startswith('.dpane-mime-')}
+        if names - {temporary}:
+            raise MimeRecoveryError('不明なMIME一時ファイルがあります')
+        target, staged = read('mimeapps.list'), read(temporary)
+        if target == (before, before_identity) and staged == (restored, restored_identity):
+            state = 'before-replace'
+        elif target == (restored, restored_identity) and staged is None:
+            state = 'after-replace'
+        else:
+            raise MimeRecoveryError('候補復元の置換前後を識別できません')
+        if (read('mimeapps.list') != target or read(temporary) != staged
+                or {name for name in os.listdir(fd) if name.startswith('.dpane-mime-')} != names):
+            raise MimeRecoveryError('候補復元の確認中に実体が変更されました')
+        return state
+    except OSError as error:
+        raise MimeRecoveryError(f'候補復元の置換状態を確認できません: {error}') from error
 
 
 def _reject_temporaries(fd):
