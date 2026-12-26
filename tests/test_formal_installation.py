@@ -664,6 +664,20 @@ class FormalInstallationTests(unittest.TestCase):
             with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
                 mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
                 self.assertFalse(handle.mime_names() & installation_registry.MIME_MERGE_RECORDS)
+                mime_recovery._stage_candidate_restoration_evidence(handle)
+                candidate = apps / 'dpane.desktop'
+                parked = apps / 'dpane.desktop.parked'
+                candidate.rename(parked)
+                try:
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                    self.assertEqual(handle.mime_names() & installation_registry.MIME_MERGE_RECORDS,
+                                     installation_registry.MIME_MERGE_DRAFT_RECORDS)
+                    self.assertEqual(target.read_bytes(), current)
+                finally:
+                    parked.rename(candidate)
+                mime_recovery._cancel_staged_candidate_restoration_evidence(handle)
+                self.assertFalse(handle.mime_names() & installation_registry.MIME_MERGE_RECORDS)
             self.assertEqual(target.read_bytes(), current)
 
     def test_guard_model_wraps_separate_candidate_lifecycle(self):
