@@ -6,6 +6,7 @@ an incomplete candidate remains recorded and blocks ordinary launch.
 import hashlib
 import json
 import os
+import re
 import stat
 
 import candidate_default_probe
@@ -21,6 +22,72 @@ import mime_recovery
 
 class CandidateDesktopError(ValueError):
     pass
+
+
+def _observe_retired_candidate(directory, candidate_name, retired_name, expected_identity, expected_digest):
+    """Observe two possible names of one candidate; never authorize a write.
+
+    The caller must separately validate the durable intent, directory, MIME
+    settings and GIO state. Absence of both names is deliberately ambiguous.
+    """
+    if (not isinstance(candidate_name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*\.desktop', candidate_name)
+            or not isinstance(retired_name, str) or not re.fullmatch(r'\.dpane-retired-[0-9a-f]{32}', retired_name)
+            or not isinstance(expected_identity, list) or len(expected_identity) != 3
+            or any(type(part) is not int or part < 0 for part in expected_identity)
+            or not isinstance(expected_digest, str) or not re.fullmatch(r'[0-9a-f]{64}', expected_digest)):
+        raise CandidateDesktopError('候補退避の識別が不正です')
+
+    def read(name):
+        try:
+            named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+        try:
+            before = os.fstat(fd)
+            stamp = lambda item: (item.st_dev, item.st_ino, item.st_mode, item.st_uid, item.st_gid,
+                                  item.st_nlink, item.st_size, item.st_mtime_ns, item.st_ctime_ns)
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                    or [before.st_dev, before.st_ino, stat.S_IMODE(before.st_mode)] != expected_identity
+                    or before.st_nlink not in (1, 2) or before.st_size > mime_recovery.MAX_BYTES
+                    or stamp(named) != stamp(before)):
+                raise CandidateDesktopError('候補退避の実体または権限が一致しません')
+            data = bytearray()
+            while len(data) <= mime_recovery.MAX_BYTES:
+                part = os.read(fd, min(65536, mime_recovery.MAX_BYTES + 1 - len(data)))
+                if not part:
+                    break
+                data.extend(part)
+            after = os.fstat(fd)
+            again = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if (len(data) != before.st_size or len(data) > mime_recovery.MAX_BYTES
+                    or hashlib.sha256(data).hexdigest() != expected_digest
+                    or stamp(before) != stamp(after) or stamp(after) != stamp(again)):
+                raise CandidateDesktopError('候補退避の内容または実体が変更されました')
+            return stamp(after)
+        finally:
+            os.close(fd)
+    try:
+        candidate, retired = read(candidate_name), read(retired_name)
+        if candidate is None and retired is None:
+            raise CandidateDesktopError('候補と退避先がともに不在です')
+        if candidate is not None and retired is not None:
+            if candidate != retired or candidate[5] != 2:
+                raise CandidateDesktopError('候補と退避先の実体またはリンク数が一致しません')
+            state = 'linked'
+        elif candidate is not None:
+            if candidate[5] != 1:
+                raise CandidateDesktopError('候補に不明なリンクがあります')
+            state = 'present'
+        else:
+            if retired[5] != 1:
+                raise CandidateDesktopError('退避先に不明なリンクがあります')
+            state = 'retired'
+        if read(candidate_name) != candidate or read(retired_name) != retired:
+            raise CandidateDesktopError('候補退避の確認中に実体が変更されました')
+        return state
+    except OSError as error:
+        raise CandidateDesktopError(f'候補退避を確認できません: {error}') from error
 
 
 def _json(value):

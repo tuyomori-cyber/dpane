@@ -15,6 +15,54 @@ DESKTOP = ('[Desktop Entry]\nType=Application\nName={name}\n'
 
 
 class GuardedCandidateGio(unittest.TestCase):
+    def test_hardlinked_candidate_can_be_hidden_before_guard_is_removed(self):
+        """Ordering probe only: no journal, recovery, or race-safety claim."""
+        with tempfile.TemporaryDirectory(prefix='dpane-candidate-hide-') as temporary:
+            root = Path(temporary)
+            for name in ('home', 'config', 'data', 'system-config', 'system-data', 'cache'):
+                (root / name).mkdir(mode=0o700)
+            apps = root / 'data/applications'
+            system_apps = root / 'system-data/applications'
+            apps.mkdir(mode=0o700)
+            system_apps.mkdir(mode=0o700)
+            env = {'PATH': '/usr/bin:/bin', 'HOME': str(root / 'home'),
+                   'XDG_CONFIG_HOME': str(root / 'config'),
+                   'XDG_CONFIG_DIRS': str(root / 'system-config'),
+                   'XDG_DATA_HOME': str(root / 'data'),
+                   'XDG_DATA_DIRS': str(root / 'system-data'),
+                   'XDG_CACHE_HOME': str(root / 'cache'), 'XDG_CURRENT_DESKTOP': 'XFCE',
+                   'GIO_USE_VFS': 'local',
+                   'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/nonexistent/dpane-isolated-test'}
+            def query(script):
+                return subprocess.check_output(['/usr/bin/python3', '-I', '-c', script], env=env, text=True).strip()
+            associated = ('from gi.repository import Gio; '
+                          'print(";".join(a.get_id() for a in Gio.AppInfo.get_all_for_type("inode/directory")))')
+            def cache(directory):
+                subprocess.run(['/usr/bin/update-desktop-database', str(directory)], env=env, check=True,
+                               capture_output=True)
+            (system_apps / 'other.desktop').write_text(DESKTOP.format(name='Other'))
+            candidate = apps / 'dpane.desktop'
+            retired = apps / '.dpane-retired'
+            candidate.write_text(DESKTOP.format(name='Dpane'))
+            config = root / 'config/mimeapps.list'
+            config.write_text('[Default Applications]\ninode/directory=other.desktop;\n'
+                              '[Added Associations]\ninode/directory=dpane.desktop;\n')
+            cache(system_apps)
+            cache(apps)
+            self.assertIn('dpane.desktop', query(associated).split(';'))
+            os.link(candidate, retired)
+            self.assertEqual(candidate.stat().st_ino, retired.stat().st_ino)
+            self.assertEqual(candidate.stat().st_nlink, 2)
+            self.assertIn('dpane.desktop', query(associated).split(';'))
+            candidate.unlink()
+            self.assertEqual(retired.stat().st_nlink, 1)
+            self.assertNotIn('dpane.desktop', query(associated).split(';'))
+            self.assertEqual(query(QUERY), 'other.desktop')
+            cache(apps)
+            self.assertNotIn('dpane.desktop', query(associated).split(';'))
+            config.unlink()
+            self.assertEqual(query(QUERY), 'other.desktop')
+
     def test_removing_guard_before_candidate_can_change_default(self):
         with tempfile.TemporaryDirectory(prefix='dpane-guard-order-') as temporary:
             root = Path(temporary)
