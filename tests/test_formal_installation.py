@@ -856,6 +856,21 @@ class FormalInstallationTests(unittest.TestCase):
                     self.assertEqual(saved_restored, proposal.content)
                     self.assertEqual(mime_recovery._validate_experimental_retired_plan(handle),
                                      (evidence, saved_current, saved_restored))
+                    temp_name = '.dpane-mime-restore-' + 'a' * 32
+                    intent = json.loads(mime_recovery._experimental_retired_apply_intent(handle, temp_name))
+                    self.assertFalse(intent['authorizes_write'])
+                    self.assertEqual(intent['temporary'], temp_name)
+                    self.assertEqual(intent['before_sha256'], hashlib.sha256(changed).hexdigest())
+                    self.assertEqual(intent['restored_sha256'], hashlib.sha256(saved_restored).hexdigest())
+                    self.assertEqual(set(intent['records']), installation_registry.MIME_RETIRED_PLAN_RECORDS)
+                    self.assertEqual(target.read_bytes(), changed)
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._experimental_retired_apply_intent(handle, '../unsafe')
+                    unknown_temp = config / temp_name
+                    unknown_temp.write_bytes(b'unknown')
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._experimental_retired_apply_intent(handle, temp_name)
+                    unknown_temp.unlink()
                     conflicting = changed.replace(b'inode/directory=dpane.desktop;',
                                                   b'inode/directory=another.desktop;')
                     self.assertNotEqual(conflicting, changed)
@@ -885,6 +900,23 @@ class FormalInstallationTests(unittest.TestCase):
                     self.assertEqual(refreshed[1], newer)
                     self.assertIn(b'text/xml=unrelated.desktop;', refreshed[2])
                     self.assertEqual(target.read_bytes(), newer)
+                    create_intent = handle.create
+                    def interrupt_intent(name, content):
+                        create_intent(name, content)
+                        if name == installation_registry.MIME_RETIRED_APPLY_INTENT:
+                            raise OSError('interrupted after apply intent')
+                    with patch.object(handle, 'create', side_effect=interrupt_intent):
+                        with self.assertRaisesRegex(OSError, 'interrupted after apply intent'):
+                            mime_recovery._stage_experimental_retired_apply_intent(handle)
+                    saved_intent = mime_recovery._validate_experimental_retired_apply_intent(handle)
+                    self.assertFalse(json.loads(saved_intent[0])['authorizes_write'])
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._cancel_experimental_retired_plan(handle)
+                    target.write_bytes(newer + b'text/html=changed.desktop;\n')
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._validate_experimental_retired_apply_intent(handle)
+                    target.write_bytes(newer)
+                    self.assertEqual(mime_recovery._validate_experimental_retired_apply_intent(handle), saved_intent)
                     target.write_bytes(current)
             self.assertFalse((apps / 'dpane.desktop').exists())
             retired = apps / json.loads(marker[0])['retired_name']
