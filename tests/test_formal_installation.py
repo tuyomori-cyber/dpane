@@ -915,8 +915,161 @@ class FormalInstallationTests(unittest.TestCase):
                     target.write_bytes(newer + b'text/html=changed.desktop;\n')
                     with self.assertRaises(mime_recovery.MimeRecoveryError):
                         mime_recovery._validate_experimental_retired_apply_intent(handle)
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._cancel_experimental_retired_apply_intent(handle)
                     target.write_bytes(newer)
                     self.assertEqual(mime_recovery._validate_experimental_retired_apply_intent(handle), saved_intent)
+                    temp = config / json.loads(saved_intent[0])['temporary']
+                    temp.write_bytes(b'unknown')
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._cancel_experimental_retired_apply_intent(handle)
+                    self.assertEqual(temp.read_bytes(), b'unknown')
+                    temp.unlink()
+                    # The single-record cancellation is restartable across a
+                    # process exit immediately after unlink and before fsync.
+                    child = os.fork()
+                    if child == 0:
+                        original_unlink = os.unlink
+                        def exit_after_unlink(name, *args, **kwargs):
+                            original_unlink(name, *args, **kwargs)
+                            if name == installation_registry.MIME_RETIRED_APPLY_INTENT:
+                                os._exit(73)
+                        with patch.object(os, 'unlink', side_effect=exit_after_unlink):
+                            mime_recovery._cancel_experimental_retired_apply_intent(handle)
+                        os._exit(74)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 73)
+                    self.assertNotIn(installation_registry.MIME_RETIRED_APPLY_INTENT, handle.mime_names())
+                    self.assertEqual(mime_recovery._validate_experimental_retired_plan(handle), refreshed)
+                    child = os.fork()
+                    if child == 0:
+                        original_create = handle.create
+                        def exit_after_create(name, data):
+                            original_create(name, data)
+                            if name == installation_registry.MIME_RETIRED_APPLY_INTENT:
+                                os._exit(75)
+                        with patch.object(handle, 'create', side_effect=exit_after_create):
+                            mime_recovery._stage_experimental_retired_apply_intent(handle)
+                        os._exit(76)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 75)
+                    self.assertFalse(json.loads(mime_recovery._validate_experimental_retired_apply_intent(handle)[0])
+                                     ['authorizes_write'])
+                    mime_recovery._cancel_experimental_retired_apply_intent(handle)
+                    self.assertEqual(mime_recovery._validate_experimental_retired_plan(handle), refreshed)
+                    intent = mime_recovery._stage_experimental_retired_apply_intent(handle)
+                    temp = config / json.loads(intent[0])['temporary']
+                    child = os.fork()
+                    if child == 0:
+                        original_create = handle.create
+                        def exit_before_staged(name, data):
+                            if name == installation_registry.MIME_RETIRED_STAGED:
+                                os._exit(79)
+                            return original_create(name, data)
+                        with patch.object(handle, 'create', side_effect=exit_before_staged):
+                            mime_recovery._stage_experimental_retired_temporary(handle)
+                        os._exit(80)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 79)
+                    self.assertEqual(temp.read_bytes(), refreshed[2])
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._stage_experimental_retired_temporary(handle)
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._cancel_experimental_retired_apply_intent(handle)
+                    # Fixture cleanup only: the product does not adopt or remove
+                    # an unrecorded temporary after this interruption.
+                    temp.unlink()
+                    child = os.fork()
+                    if child == 0:
+                        original_create = handle.create
+                        def exit_after_staged(name, data):
+                            original_create(name, data)
+                            if name == installation_registry.MIME_RETIRED_STAGED:
+                                os._exit(77)
+                        with patch.object(handle, 'create', side_effect=exit_after_staged):
+                            mime_recovery._stage_experimental_retired_temporary(handle)
+                        os._exit(78)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 77)
+                    staged = mime_recovery._validate_experimental_retired_temporary(handle)
+                    self.assertFalse(json.loads(staged[0])['authorizes_write'])
+                    self.assertEqual(temp.read_bytes(), refreshed[2])
+                    self.assertEqual(target.read_bytes(), newer)
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._cancel_experimental_retired_apply_intent(handle)
+                    temp.write_bytes(refreshed[2] + b'# changed\n')
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._validate_experimental_retired_temporary(handle)
+                    self.assertEqual(target.read_bytes(), newer)
+                    temp.write_bytes(refreshed[2])
+                    self.assertEqual(mime_recovery._validate_experimental_retired_temporary(handle), staged)
+                    parked = config / 'parked-staged'
+                    temp.rename(parked)
+                    temp.write_bytes(refreshed[2])
+                    temp.chmod(0o600)
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._validate_experimental_retired_temporary(handle)
+                    temp.unlink()
+                    parked.rename(temp)
+                    extra = config / '.dpane-mime-unexpected'
+                    extra.write_bytes(b'unknown')
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._validate_experimental_retired_temporary(handle)
+                    self.assertEqual(extra.read_bytes(), b'unknown')
+                    extra.unlink()
+                    child = os.fork()
+                    if child == 0:
+                        original_create = handle.create
+                        def exit_after_cancel_record(name, data):
+                            original_create(name, data)
+                            if name == installation_registry.MIME_RETIRED_STAGE_CANCEL:
+                                os._exit(85)
+                        with patch.object(handle, 'create', side_effect=exit_after_cancel_record):
+                            mime_recovery._cancel_experimental_retired_temporary(handle)
+                        os._exit(86)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 85)
+                    temp.write_bytes(refreshed[2] + b'# changed after cancel record\n')
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._cancel_experimental_retired_temporary(handle)
+                    self.assertTrue(temp.exists())
+                    temp.write_bytes(refreshed[2])
+                    child = os.fork()
+                    if child == 0:
+                        original_unlink = os.unlink
+                        def exit_after_temp_unlink(name, *args, **kwargs):
+                            original_unlink(name, *args, **kwargs)
+                            if name == temp.name:
+                                os._exit(81)
+                        with patch.object(os, 'unlink', side_effect=exit_after_temp_unlink):
+                            mime_recovery._cancel_experimental_retired_temporary(handle)
+                        os._exit(82)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 81)
+                    self.assertFalse(temp.exists())
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._cancel_experimental_retired_apply_intent(handle)
+                    child = os.fork()
+                    if child == 0:
+                        original_unlink = os.unlink
+                        def exit_after_staged_unlink(name, *args, **kwargs):
+                            original_unlink(name, *args, **kwargs)
+                            if name == installation_registry.MIME_RETIRED_STAGED:
+                                os._exit(83)
+                        with patch.object(os, 'unlink', side_effect=exit_after_staged_unlink):
+                            mime_recovery._cancel_experimental_retired_temporary(handle)
+                        os._exit(84)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 83)
+                    self.assertNotIn(installation_registry.MIME_RETIRED_STAGED, handle.mime_names())
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._cancel_experimental_retired_apply_intent(handle)
+                    mime_recovery._cancel_experimental_retired_temporary(handle)
+                    self.assertNotIn(installation_registry.MIME_RETIRED_STAGED, handle.mime_names())
+                    self.assertNotIn(installation_registry.MIME_RETIRED_STAGE_CANCEL, handle.mime_names())
+                    self.assertEqual(target.read_bytes(), newer)
+                    mime_recovery._cancel_experimental_retired_apply_intent(handle)
+                    self.assertEqual(mime_recovery._validate_experimental_retired_plan(handle), refreshed)
                     target.write_bytes(current)
             self.assertFalse((apps / 'dpane.desktop').exists())
             retired = apps / json.loads(marker[0])['retired_name']
@@ -1596,7 +1749,9 @@ class FormalInstallationTests(unittest.TestCase):
         for name in (installation_registry.MIME_MERGE_INTENT, installation_registry.MIME_MERGE_CLEANUP,
                      installation_registry.MIME_REMOVE_INTENT, installation_registry.MIME_REMOVE_ACTIVE,
                      installation_registry.MIME_RETIRED_PLAN, installation_registry.MIME_RETIRED_CURRENT,
-                     installation_registry.MIME_RETIRED_RESTORED, installation_registry.MIME_RETIRED_CANCEL):
+                     installation_registry.MIME_RETIRED_RESTORED, installation_registry.MIME_RETIRED_CANCEL,
+                     installation_registry.MIME_RETIRED_APPLY_INTENT, installation_registry.MIME_RETIRED_STAGED,
+                     installation_registry.MIME_RETIRED_STAGE_CANCEL):
             marker = area / name
             marker.write_bytes(b'{"schema":1}\n')
             marker.chmod(0o600)
@@ -1634,7 +1789,9 @@ class FormalInstallationTests(unittest.TestCase):
         for name in (installation_registry.MIME_MERGE_INTENT, installation_registry.MIME_MERGE_CLEANUP,
                      installation_registry.MIME_REMOVE_INTENT, installation_registry.MIME_REMOVE_ACTIVE,
                      installation_registry.MIME_RETIRED_PLAN, installation_registry.MIME_RETIRED_CURRENT,
-                     installation_registry.MIME_RETIRED_RESTORED, installation_registry.MIME_RETIRED_CANCEL):
+                     installation_registry.MIME_RETIRED_RESTORED, installation_registry.MIME_RETIRED_CANCEL,
+                     installation_registry.MIME_RETIRED_APPLY_INTENT, installation_registry.MIME_RETIRED_STAGED,
+                     installation_registry.MIME_RETIRED_STAGE_CANCEL):
             marker = area / name
             marker.write_bytes(b'{"schema":1}\n')
             marker.chmod(0o600)

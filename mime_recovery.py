@@ -236,9 +236,24 @@ def _observe_candidate_restoration_replacement(fd, temporary, before, before_ide
         raise MimeRecoveryError(f'候補復元の置換状態を確認できません: {error}') from error
 
 
-def _reject_temporaries(fd):
-    if any(name.startswith('.dpane-mime-') for name in os.listdir(fd)):
+def _reject_temporaries(fd, *, allowed=None):
+    names = {name for name in os.listdir(fd) if name.startswith('.dpane-mime-')}
+    if allowed is None:
+        if names:
+            raise MimeRecoveryError('不明なMIME一時ファイルがあるため停止します')
+        return
+    name, content, identity = allowed
+    if (not isinstance(name, str) or not re.fullmatch(r'\.dpane-mime-restore-[0-9a-f]{32}', name)
+            or not isinstance(content, bytes) or len(content) > MAX_BYTES
+            or not isinstance(identity, list) or len(identity) != 3
+            or any(type(part) is not int or part < 0 for part in identity)
+            or names != {name} or _read(fd, name) != content):
         raise MimeRecoveryError('不明なMIME一時ファイルがあるため停止します')
+    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if ([info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)] != identity
+            or _read(fd, name) != content
+            or {item for item in os.listdir(fd) if item.startswith('.dpane-mime-')} != names):
+        raise MimeRecoveryError('MIME一時ファイルが変更されました')
 
 
 def _environment():
@@ -2419,7 +2434,7 @@ def _validate_staged_candidate_restoration_evidence(handle):
     return fresh
 
 
-def _observe_candidate_removal_intent(handle, *, allow_retired_unrelated=False):
+def _observe_candidate_removal_intent(handle, *, allow_retired_unrelated=False, allowed_temporary=None):
     """Inspect a removal-intent snapshot; this never authorizes removal or recovery.
 
     An absent candidate is an observation, not proof that Dpane removed it.
@@ -2493,7 +2508,7 @@ def _observe_candidate_removal_intent(handle, *, allow_retired_unrelated=False):
                 raise MimeRecoveryError('候補撤去の設定または親が変更されました')
             installation_paths.verify_xdg_directory_path(value['target_directory'], config)
             installation_paths.verify_xdg_directory_path(value['desktop_directory'], apps)
-            _reject_temporaries(config)
+            _reject_temporaries(config, allowed=allowed_temporary)
             candidate_default_probe._desktop_sources_absent(
                 config, (value['environment']['XDG_CURRENT_DESKTOP'] or '').split(':'))
             state = candidate_desktop._observe_retired_candidate(
@@ -2578,7 +2593,7 @@ def _cancel_candidate_removal_intent(handle):
     handle.validate()
 
 
-def _experimental_candidate_removal_state(handle, *, allow_retired_unrelated=False):
+def _experimental_candidate_removal_state(handle, *, allow_retired_unrelated=False, allowed_temporary=None):
     """Validate both records and observe a test-only candidate removal stage."""
     if (not ALLOW_CANDIDATE_REMOVAL_EXPERIMENT or not handle.exclusive
             or not handle.mime_recovery or not handle.mime_merge_recovery):
@@ -2597,16 +2612,18 @@ def _experimental_candidate_removal_state(handle, *, allow_retired_unrelated=Fal
             return getattr(handle, name)
         def mime_names(self):
             return handle.mime_names() - {registry.MIME_REMOVE_ACTIVE}
-    state = _observe_candidate_removal_intent(IntentView(), allow_retired_unrelated=allow_retired_unrelated)
+    state = _observe_candidate_removal_intent(IntentView(), allow_retired_unrelated=allow_retired_unrelated,
+                                              allowed_temporary=allowed_temporary)
     if (handle.read(registry.MIME_REMOVE_INTENT) != intent
             or handle.read(registry.MIME_REMOVE_ACTIVE) != active_raw):
         raise MimeRecoveryError('候補撤去の実験記録が変更されました')
     return state
 
 
-def _preview_experimental_retired_restoration(handle):
+def _preview_experimental_retired_restoration(handle, *, allowed_temporary=None):
     """Read a fresh target-key plan after retirement; never authorize writes."""
-    if _experimental_candidate_removal_state(handle, allow_retired_unrelated=True) != 'retired':
+    if _experimental_candidate_removal_state(handle, allow_retired_unrelated=True,
+                                             allowed_temporary=allowed_temporary) != 'retired':
         raise MimeRecoveryError('候補が退避されていないため復元案を作成できません')
     _, before, prepared = _prepared(handle)
     applied = handle.read(registry.MIME_APPLIED)
@@ -2619,7 +2636,8 @@ def _preview_experimental_retired_restoration(handle):
         identity = _file_identity(config)
         proposal = plan_candidate_restoration(original, applied[0], current, DESKTOP_ID)
         if (proposal.status != 'restore-target' or not isinstance(proposal.content, bytes)
-                or _experimental_candidate_removal_state(handle, allow_retired_unrelated=True) != 'retired'
+                or _experimental_candidate_removal_state(handle, allow_retired_unrelated=True,
+                                                          allowed_temporary=allowed_temporary) != 'retired'
                 or _read(config) != current or _file_identity(config) != identity):
             raise MimeRecoveryError('候補退避後の復元案または設定が変更されました')
         return proposal
@@ -2629,9 +2647,9 @@ def _preview_experimental_retired_restoration(handle):
         os.close(config)
 
 
-def _experimental_retired_plan_evidence(handle):
+def _experimental_retired_plan_evidence(handle, *, allowed_temporary=None):
     """Build an authenticated, non-authorizing plan for an isolated experiment."""
-    proposal = _preview_experimental_retired_restoration(handle)
+    proposal = _preview_experimental_retired_restoration(handle, allowed_temporary=allowed_temporary)
     names = handle.mime_names()
     records = {name: handle.read(name) for name in names}
     committed = handle.read(registry.COMMITTED)
@@ -2642,7 +2660,8 @@ def _experimental_retired_plan_evidence(handle):
         installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
         current = _read(config)
         identity = _file_identity(config)
-        if (not isinstance(current, bytes) or _preview_experimental_retired_restoration(handle) != proposal
+        if (not isinstance(current, bytes)
+                or _preview_experimental_retired_restoration(handle, allowed_temporary=allowed_temporary) != proposal
                 or _read(config) != current or _file_identity(config) != identity
                 or handle.names() != {registry.COMMITTED} or handle.mime_names() != names
                 or handle.read(registry.COMMITTED) != committed
@@ -2706,7 +2725,7 @@ def _resume_experimental_retired_plan(handle):
     return _validate_experimental_retired_plan(handle)
 
 
-def _validate_experimental_retired_plan(handle):
+def _validate_experimental_retired_plan(handle, *, allowed_temporary=None):
     """Recheck a complete draft; incomplete or changed records are retained."""
     if (not ALLOW_CANDIDATE_REMOVAL_EXPERIMENT or not handle.mime_recovery
             or not handle.mime_merge_recovery):
@@ -2720,7 +2739,7 @@ def _validate_experimental_retired_plan(handle):
             return getattr(handle, name)
         def mime_names(self):
             return handle.mime_names() - registry.MIME_RETIRED_PLAN_RECORDS
-    fresh = _experimental_retired_plan_evidence(SourceView())
+    fresh = _experimental_retired_plan_evidence(SourceView(), allowed_temporary=allowed_temporary)
     if (staged[registry.MIME_RETIRED_PLAN][0] != fresh[0]
             or staged[registry.MIME_RETIRED_CURRENT][0] != fresh[1]
             or staged[registry.MIME_RETIRED_RESTORED][0] != fresh[2]
@@ -2730,13 +2749,17 @@ def _validate_experimental_retired_plan(handle):
     return fresh
 
 
-def _experimental_retired_apply_intent(handle, temporary):
+def _experimental_retired_apply_intent(handle, temporary, *, allowed_temporary=None):
     """Describe a proposed staging operation without persisting or authorizing it."""
     if not handle.exclusive:
         raise MimeRecoveryError('候補復元の適用案には排他ロックが必要です')
     if not isinstance(temporary, str) or not re.fullmatch(r'\.dpane-mime-restore-[0-9a-f]{32}', temporary):
         raise MimeRecoveryError('候補復元の一時名が不正です')
-    evidence, current, restored = _validate_experimental_retired_plan(handle)
+    evidence, current, restored = _validate_experimental_retired_plan(handle, allowed_temporary=allowed_temporary)
+    if (allowed_temporary is not None
+            and (not isinstance(allowed_temporary, tuple) or len(allowed_temporary) != 3
+                 or allowed_temporary[0] != temporary or allowed_temporary[1] != restored)):
+        raise MimeRecoveryError('候補復元の一時ファイルが予定と一致しません')
     names = handle.mime_names()
     records = {name: handle.read(name) for name in registry.MIME_RETIRED_PLAN_RECORDS}
     _, _, prepared = _prepared(handle)
@@ -2745,10 +2768,11 @@ def _experimental_retired_apply_intent(handle, temporary):
         _check_environment(prepared)
         _check_parent(config, prepared)
         installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
-        _reject_temporaries(config)
+        _reject_temporaries(config, allowed=allowed_temporary)
         identity = _file_identity(config)
         if (current == restored or _read(config) != current
-                or _validate_experimental_retired_plan(handle) != (evidence, current, restored)
+                or _validate_experimental_retired_plan(handle, allowed_temporary=allowed_temporary)
+                   != (evidence, current, restored)
                 or handle.mime_names() != names
                 or any(handle.read(name) != item for name, item in records.items())
                 or _file_identity(config) != identity):
@@ -2781,7 +2805,7 @@ def _stage_experimental_retired_apply_intent(handle):
     return _validate_experimental_retired_apply_intent(handle)
 
 
-def _validate_experimental_retired_apply_intent(handle):
+def _validate_experimental_retired_apply_intent(handle, *, allowed_temporary=None):
     """Recheck the saved intent while no staging file has been created."""
     if (not ALLOW_CANDIDATE_REMOVAL_EXPERIMENT or not handle.exclusive
             or not handle.mime_recovery or not handle.mime_merge_recovery):
@@ -2801,11 +2825,207 @@ def _validate_experimental_retired_apply_intent(handle):
             return getattr(handle, name)
         def mime_names(self):
             return handle.mime_names() - {registry.MIME_RETIRED_APPLY_INTENT}
-    fresh = _experimental_retired_apply_intent(SourceView(), value.get('temporary'))
+    fresh = _experimental_retired_apply_intent(SourceView(), value.get('temporary'),
+                                               allowed_temporary=allowed_temporary)
     if (fresh != saved[0] or handle.mime_names() != names
             or handle.read(registry.MIME_RETIRED_APPLY_INTENT) != saved):
         raise MimeRecoveryError('候補復元の適用案と現在の状態が一致しません')
     return saved
+
+
+def _cancel_experimental_retired_apply_intent(handle):
+    """Remove an unchanged intent only while no staging file exists.
+
+    The record is a single durable object: before unlink it can be retried,
+    after unlink the unchanged retired plan remains. Unknown staging files,
+    changed configuration and incomplete records are preserved and refused.
+    """
+    if handle.mime_names() & {registry.MIME_RETIRED_STAGED, registry.MIME_RETIRED_STAGE_CANCEL}:
+        raise MimeRecoveryError('候補復元の一時実体の記録があるため取消せません')
+    saved = _validate_experimental_retired_apply_intent(handle)
+    if _validate_experimental_retired_apply_intent(handle) != saved:
+        raise MimeRecoveryError('候補復元の適用案が変更されました')
+    os.unlink(registry.MIME_RETIRED_APPLY_INTENT, dir_fd=handle.registry)
+    os.fsync(handle.registry)
+    handle.validate()
+
+
+def _stage_experimental_retired_temporary(handle):
+    """Create and bind a test-only temporary; never replace the setting.
+
+    A failure between creation and its binding leaves an unknown object and
+    deliberately blocks recovery. It is never adopted by name alone.
+    """
+    intent = _validate_experimental_retired_apply_intent(handle)
+    if registry.MIME_RETIRED_STAGED in handle.mime_names():
+        raise MimeRecoveryError('候補復元の一時実体は記録済みです')
+    value = json.loads(intent[0])
+    restored = handle.read(registry.MIME_RETIRED_RESTORED)[0]
+    _, _, prepared = _prepared(handle)
+    config = _open_target(prepared['target_directory'])
+    temporary = value['temporary']
+    fd = None
+    try:
+        _check_parent(config, prepared)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+        _reject_temporaries(config)
+        if _validate_experimental_retired_apply_intent(handle) != intent:
+            raise MimeRecoveryError('候補復元の適用案が変更されました')
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=config)
+        os.fchmod(fd, value['before_identity'][2])
+        data = memoryview(restored)
+        while data:
+            count = os.write(fd, data)
+            if count <= 0:
+                raise MimeRecoveryError('候補復元の一時ファイルを書込めません')
+            data = data[count:]
+        os.fsync(fd)
+        info = os.fstat(fd)
+        identity = [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)]
+        if identity[:2] == value['before_identity'][:2]:
+            raise MimeRecoveryError('候補復元の一時実体が変更前と一致しています')
+        os.fsync(config)
+        allowed = (temporary, restored, identity)
+        if _validate_experimental_retired_apply_intent(handle, allowed_temporary=allowed) != intent:
+            raise MimeRecoveryError('候補復元の適用案が変更されました')
+        record = {'schema': 1, 'kind': 'retired-restoration-staged', 'authorizes_write': False,
+                  'intent_sha256': hashlib.sha256(intent[0]).hexdigest(), 'intent_identity': intent[1],
+                  'temporary_identity': identity}
+        handle.create(registry.MIME_RETIRED_STAGED, _json(record))
+        return _validate_experimental_retired_temporary(handle)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(config)
+
+
+def _validate_experimental_retired_temporary(handle):
+    """Revalidate a bound temporary and all source evidence without applying it."""
+    if (not ALLOW_CANDIDATE_REMOVAL_EXPERIMENT or not handle.exclusive
+            or not handle.mime_recovery or not handle.mime_merge_recovery):
+        raise MimeRecoveryError('候補復元の一時実体は利用できません')
+    names = handle.mime_names()
+    raw, record = _load_json(handle, registry.MIME_RETIRED_STAGED)
+    if (not isinstance(record, dict) or set(record) != {'schema', 'kind', 'authorizes_write',
+                                                        'intent_sha256', 'intent_identity', 'temporary_identity'}
+            or type(record['schema']) is not int or record['schema'] != 1
+            or record['kind'] != 'retired-restoration-staged' or record['authorizes_write'] is not False
+            or raw[0] != _json(record)):
+        raise MimeRecoveryError('候補復元の一時実体の記録が不正です')
+    intent, value = _load_json(handle, registry.MIME_RETIRED_APPLY_INTENT)
+    if not isinstance(value, dict):
+        raise MimeRecoveryError('候補復元の適用案が不正です')
+    restored = handle.read(registry.MIME_RETIRED_RESTORED)[0]
+    identity = record['temporary_identity']
+    allowed = (value.get('temporary'), restored, identity)
+    class SourceView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - {registry.MIME_RETIRED_STAGED}
+    if (record['intent_sha256'] != hashlib.sha256(intent[0]).hexdigest()
+            or record['intent_identity'] != intent[1]
+            or _validate_experimental_retired_apply_intent(SourceView(), allowed_temporary=allowed) != intent
+            or not isinstance(identity, list) or len(identity) != 3
+            or identity[:2] == value['before_identity'][:2]
+            or identity[2] != value['before_identity'][2]
+            or handle.mime_names() != names or handle.read(registry.MIME_RETIRED_STAGED) != raw):
+        raise MimeRecoveryError('候補復元の一時実体と記録が一致しません')
+    _, _, prepared = _prepared(handle)
+    config = _open_target(prepared['target_directory'])
+    try:
+        _check_parent(config, prepared)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+        before = handle.read(registry.MIME_RETIRED_CURRENT)[0]
+        if (_observe_candidate_restoration_replacement(config, value['temporary'], before,
+                                                       value['before_identity'], restored, identity)
+                != 'before-replace'
+                or handle.mime_names() != names or handle.read(registry.MIME_RETIRED_STAGED) != raw):
+            raise MimeRecoveryError('候補復元の置換前の状態が一致しません')
+    finally:
+        os.close(config)
+    return raw
+
+
+def _cancel_experimental_retired_temporary(handle):
+    """Journal cleanup of a verified staging file without touching the target."""
+    if (not ALLOW_CANDIDATE_REMOVAL_EXPERIMENT or not handle.exclusive
+            or not handle.mime_recovery or not handle.mime_merge_recovery):
+        raise MimeRecoveryError('候補復元の一時実体の取消しは利用できません')
+    marker = registry.MIME_RETIRED_STAGE_CANCEL
+    staged_name = registry.MIME_RETIRED_STAGED
+    class SourceView:
+        def __init__(self, hidden):
+            self.hidden = hidden
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - self.hidden
+    if marker not in handle.mime_names():
+        staged = _validate_experimental_retired_temporary(handle)
+        intent = handle.read(registry.MIME_RETIRED_APPLY_INTENT)
+        staged_value = json.loads(staged[0])
+        value = {'schema': 1, 'kind': 'retired-restoration-stage-cancel',
+                 'intent_sha256': hashlib.sha256(intent[0]).hexdigest(), 'intent_identity': intent[1],
+                 'staged': staged_value, 'staged_identity': staged[1]}
+        handle.create(marker, _json(value))
+    raw, value = _load_json(handle, marker)
+    if (not isinstance(value, dict) or set(value) != {'schema', 'kind', 'intent_sha256',
+                                                       'intent_identity', 'staged', 'staged_identity'}
+            or type(value['schema']) is not int or value['schema'] != 1
+            or value['kind'] != 'retired-restoration-stage-cancel' or raw[0] != _json(value)
+            or not isinstance(value['staged'], dict)):
+        raise MimeRecoveryError('候補復元の一時実体の取消し記録が不正です')
+    intent, intent_value = _load_json(handle, registry.MIME_RETIRED_APPLY_INTENT)
+    if (not isinstance(intent_value, dict) or value['intent_sha256'] != hashlib.sha256(intent[0]).hexdigest()
+            or value['intent_identity'] != intent[1]
+            or value['staged'].get('intent_sha256') != value['intent_sha256']
+            or value['staged'].get('intent_identity') != intent[1]):
+        raise MimeRecoveryError('候補復元の一時実体の取消し元が一致しません')
+    _, _, prepared = _prepared(handle)
+    config = _open_target(prepared['target_directory'])
+    try:
+        def verify():
+            names = handle.mime_names()
+            if handle.read(marker) != raw or handle.read(registry.MIME_RETIRED_APPLY_INTENT) != intent:
+                raise MimeRecoveryError('候補復元の取消し記録が変更されました')
+            _check_parent(config, prepared)
+            installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+            temporary = intent_value.get('temporary')
+            if not isinstance(temporary, str) or not re.fullmatch(r'\.dpane-mime-restore-[0-9a-f]{32}', temporary):
+                raise MimeRecoveryError('候補復元の一時名が不正です')
+            present = _read(config, temporary) is not None
+            has_staged = staged_name in names
+            if has_staged:
+                staged = handle.read(staged_name)
+                if staged != (_json(value['staged']), value['staged_identity']):
+                    raise MimeRecoveryError('候補復元の一時実体の記録が変更されました')
+            if present:
+                if not has_staged or _validate_experimental_retired_temporary(SourceView({marker})) != staged:
+                    raise MimeRecoveryError('候補復元の一時実体を確認できません')
+            elif _validate_experimental_retired_apply_intent(SourceView({marker, staged_name})) != intent:
+                raise MimeRecoveryError('候補復元の適用案が変更されました')
+            if handle.mime_names() != names or handle.read(marker) != raw:
+                raise MimeRecoveryError('候補復元の取消し確認中に記録が変更されました')
+            return present, has_staged
+        present, _ = verify()
+        if present:
+            os.unlink(intent_value['temporary'], dir_fd=config)
+            os.fsync(config)
+        present, has_staged = verify()
+        if present:
+            raise MimeRecoveryError('候補復元の一時実体が残っています')
+        if has_staged:
+            os.unlink(staged_name, dir_fd=handle.registry)
+            os.fsync(handle.registry)
+        if verify() != (False, False):
+            raise MimeRecoveryError('候補復元の一時実体の取消しが未完了です')
+        os.unlink(marker, dir_fd=handle.registry)
+        os.fsync(handle.registry)
+        handle.validate()
+    finally:
+        os.close(config)
 
 
 def _cancel_experimental_retired_plan(handle):
