@@ -995,6 +995,29 @@ class FormalInstallationTests(unittest.TestCase):
                     self.assertFalse(json.loads(staged[0])['authorizes_write'])
                     self.assertEqual(temp.read_bytes(), refreshed[2])
                     self.assertEqual(target.read_bytes(), newer)
+                    # Model a crash after rename using only the isolated fixture.
+                    # The low-level observer recognizes it, but the current
+                    # journal validator must not authorize recovery yet.
+                    parked_target = config / 'parked-before-replace'
+                    before_identity = json.loads(intent[0])['before_identity']
+                    staged_identity = json.loads(staged[0])['temporary_identity']
+                    target.rename(parked_target)
+                    temp.rename(target)
+                    config_fd = os.open(config, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        self.assertEqual(mime_recovery._observe_candidate_restoration_replacement(
+                            config_fd, temp.name, newer, before_identity, refreshed[2], staged_identity),
+                            'after-replace')
+                        with self.assertRaises(mime_recovery.MimeRecoveryError):
+                            mime_recovery._validate_experimental_retired_temporary(handle)
+                        with self.assertRaises(mime_recovery.MimeRecoveryError):
+                            mime_recovery._cancel_experimental_retired_temporary(handle)
+                        self.assertEqual(target.read_bytes(), refreshed[2])
+                    finally:
+                        os.close(config_fd)
+                        target.rename(temp)
+                        parked_target.rename(target)
+                    self.assertEqual(mime_recovery._validate_experimental_retired_temporary(handle), staged)
                     with self.assertRaises(mime_recovery.MimeRecoveryError):
                         mime_recovery._cancel_experimental_retired_apply_intent(handle)
                     temp.write_bytes(refreshed[2] + b'# changed\n')
