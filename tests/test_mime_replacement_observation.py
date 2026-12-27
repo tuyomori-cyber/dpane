@@ -61,5 +61,69 @@ class MimeReplacementObservationTests(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), self.before)
 
 
+class AbsentGuardPublicationObservationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.target = self.root / 'mimeapps.list'
+        self.temporary = self.root / ('.dpane-mime-guard-' + 'b' * 32)
+        self.planned = b'[Default Applications]\ninode/directory=other.desktop;\n'
+        self.temporary.write_bytes(self.planned)
+        self.temporary.chmod(0o600)
+        info = self.temporary.stat()
+        self.identity = [info.st_dev, info.st_ino, info.st_mode & 0o777]
+        self.fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        self.addCleanup(os.close, self.fd)
+
+    def observe(self):
+        return mime_recovery._observe_absent_guard_publication(
+            self.fd, self.temporary.name, self.planned, self.identity)
+
+    def test_observes_exclusive_publication_and_intermediate_link(self):
+        self.assertEqual(self.observe(), 'staged')
+        os.link(self.temporary, self.target)
+        self.assertEqual(self.observe(), 'linked')
+        self.temporary.unlink()
+        self.assertEqual(self.observe(), 'published')
+        self.assertEqual(self.target.read_bytes(), self.planned)
+
+    def test_preserves_unknown_target_and_rejects_extra_links(self):
+        self.target.write_bytes(b'external')
+        with self.assertRaises(mime_recovery.MimeRecoveryError):
+            self.observe()
+        self.assertEqual(self.target.read_bytes(), b'external')
+        self.target.unlink()
+        extra = self.root / 'external-link'
+        os.link(self.temporary, extra)
+        with self.assertRaises(mime_recovery.MimeRecoveryError):
+            self.observe()
+        self.assertEqual(extra.read_bytes(), self.planned)
+        extra.unlink()
+        unknown = self.root / '.dpane-mime-unexpected'
+        unknown.write_bytes(b'unknown')
+        with self.assertRaises(mime_recovery.MimeRecoveryError):
+            self.observe()
+        self.assertEqual(unknown.read_bytes(), b'unknown')
+
+    def test_rejects_same_content_with_another_identity(self):
+        self.temporary.rename(self.root / 'parked')
+        self.temporary.write_bytes(self.planned)
+        self.temporary.chmod(0o600)
+        with self.assertRaises(mime_recovery.MimeRecoveryError):
+            self.observe()
+        self.assertEqual(self.temporary.read_bytes(), self.planned)
+
+    def test_rejects_changed_content_and_permissions(self):
+        self.temporary.write_bytes(self.planned + b'# modified\n')
+        with self.assertRaises(mime_recovery.MimeRecoveryError):
+            self.observe()
+        self.temporary.write_bytes(self.planned)
+        self.temporary.chmod(0o644)
+        with self.assertRaises(mime_recovery.MimeRecoveryError):
+            self.observe()
+        self.assertEqual(self.temporary.read_bytes(), self.planned)
+
+
 if __name__ == '__main__':
     unittest.main()
