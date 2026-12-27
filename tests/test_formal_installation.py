@@ -1072,7 +1072,7 @@ class FormalInstallationTests(unittest.TestCase):
             with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
                 self.assertEqual(mime_recovery._publish_experimental_guard(handle), 'published')
 
-    def _guarded_candidate_desktop(self, existing):
+    def _guarded_candidate_desktop(self, existing, late_change=True, finalize=False):
         import candidate_default_probe
         root = Path(self.tmp.name)
         data, config, empty = root / 'data', root / 'config', root / 'empty'
@@ -1093,8 +1093,10 @@ class FormalInstallationTests(unittest.TestCase):
             target.write_bytes(original)
             target.chmod(0o600)
         with patch.dict(os.environ, env, clear=True), patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'), \
-                patch.object(mime_recovery, 'ALLOW_GUARD_EXPERIMENT', True):
-            installation_install.FormalInstaller(self.payload, self.entry).install_basic('1.0')
+                patch.object(mime_recovery, 'ALLOW_GUARD_EXPERIMENT', True), \
+                patch.object(mime_recovery, 'ALLOW_CANDIDATE_REMOVAL_EXPERIMENT', True):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            installer.install_basic('1.0')
             with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
                 draft = mime_recovery._stage_experimental_guard_draft(handle)
                 mime_recovery._stage_experimental_guard_intent(handle)
@@ -1191,16 +1193,367 @@ class FormalInstallationTests(unittest.TestCase):
                 subprocess.run(['update-desktop-database', str(apps)], check=True, capture_output=True)
                 self.assertEqual(mime_recovery._resume_experimental_guarded_association(handle), 'applied')
                 self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
-            with self.assertRaises(installation_registry.RegistryError):
-                installation_registry.acquire(mime_recovery=True)
-            with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
-                self.assertEqual(mime_recovery._resume_experimental_guarded_association(handle), 'applied')
+                self.assertEqual(mime_recovery._stage_experimental_guarded_default(handle), 'association')
+                child = os.fork()
+                if child == 0:
+                    create = handle.create
+                    def exit_after_default_active(name, content):
+                        create(name, content)
+                        if name == installation_registry.MIME_GUARD_DEFAULT_ACTIVE:
+                            os._exit(121)
+                    with patch.object(handle, 'create', side_effect=exit_after_default_active):
+                        mime_recovery._resume_experimental_guarded_default(handle)
+                    os._exit(122)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 121)
+                self.assertEqual(mime_recovery._observe_experimental_guarded_default(handle), 'prepared')
+                applied_before_default = target.read_bytes()
+                target.write_bytes(applied_before_default + b'# external change\n')
+                with self.assertRaises(ValueError):
+                    mime_recovery._resume_experimental_guarded_default(handle)
+                target.write_bytes(applied_before_default)
+                child = os.fork()
+                if child == 0:
+                    commit = handle.commit_staged
+                    def exit_after_default_commit(*args, **kwargs):
+                        commit(*args, **kwargs)
+                        os._exit(123)
+                    with patch.object(handle, 'commit_staged', side_effect=exit_after_default_commit):
+                        mime_recovery._resume_experimental_guarded_default(handle)
+                    os._exit(124)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 123)
+                self.assertEqual(mime_recovery._resume_experimental_guarded_default(handle), 'default')
+                self.assertEqual(candidate_default_probe._query_effective(), 'dpane.desktop')
+                current_default = target.read_bytes()
+                target.write_bytes(current_default + b'# external change\n')
+                with self.assertRaises(ValueError):
+                    mime_recovery._resume_experimental_guarded_default_restore(handle)
+                target.write_bytes(current_default)
+                child = os.fork()
+                if child == 0:
+                    create = handle.create
+                    def exit_after_restore_marker(name, content):
+                        create(name, content)
+                        if name == installation_registry.MIME_GUARD_DEFAULT_RESTORE:
+                            os._exit(125)
+                    with patch.object(handle, 'create', side_effect=exit_after_restore_marker):
+                        mime_recovery._resume_experimental_guarded_default_restore(handle)
+                    os._exit(126)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 125)
+                self.assertEqual(mime_recovery._observe_experimental_guarded_default(handle), 'default')
+                child = os.fork()
+                if child == 0:
+                    commit = handle.commit_staged
+                    def exit_after_restore_commit(*args, **kwargs):
+                        commit(*args, **kwargs)
+                        os._exit(127)
+                    with patch.object(handle, 'commit_staged', side_effect=exit_after_restore_commit):
+                        mime_recovery._resume_experimental_guarded_default_restore(handle)
+                    os._exit(128)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 127)
+                self.assertEqual(mime_recovery._resume_experimental_guarded_default_restore(handle), 'restored')
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                self.assertIn('dpane.desktop', candidate_default_probe._query_associated())
+                before_removal = b'text/plain=before-removal.desktop;\n'
+                if late_change:
+                    target.write_bytes(target.read_bytes() + before_removal)
+                mime_recovery._stage_experimental_guarded_removal(handle)
+                unrelated = b'text/html=additional.desktop;\n'
+                if late_change:
+                    target.write_bytes(target.read_bytes() + unrelated)
+                child = os.fork()
+                if child == 0:
+                    unlink = os.unlink
+                    def exit_after_candidate_unlink(name, *args, **kwargs):
+                        unlink(name, *args, **kwargs)
+                        if name == 'dpane.desktop':
+                            os._exit(129)
+                    with patch.object(os, 'unlink', side_effect=exit_after_candidate_unlink):
+                        mime_recovery._resume_experimental_guarded_removal(handle)
+                    os._exit(130)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 129)
+                self.assertFalse((apps / 'dpane.desktop').exists())
+                self.assertEqual(mime_recovery._resume_experimental_guarded_removal(handle), 'after-replace')
+                if late_change:
+                    self.assertIn(unrelated, target.read_bytes())
+                    self.assertIn(before_removal, target.read_bytes())
+                self.assertIn(b'inode/directory=other.desktop;', target.read_bytes())
+                if original is not None:
+                    self.assertIn(b'text/plain=unrelated.desktop;', target.read_bytes())
+                subprocess.run(['update-desktop-database', str(apps)], check=True, capture_output=True)
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                self.assertNotIn('dpane.desktop', candidate_default_probe._query_associated())
+                post_removal = b'text/xml=after-removal.desktop;\n'
+                if late_change:
+                    target.write_bytes(target.read_bytes() + post_removal)
+                release = mime_recovery._stage_experimental_guard_release_plan(handle)
+                should_be_absent = not existing and not late_change
+                self.assertEqual(release[2] == mime_recovery.ABSENT, should_be_absent)
+                self.assertEqual(mime_recovery._stage_experimental_guard_release_intent(handle),
+                                 'before' if should_be_absent else 'intent')
+                child = os.fork()
+                if child == 0:
+                    create = handle.create
+                    def exit_after_release_active(name, content):
+                        create(name, content)
+                        if name == installation_registry.MIME_GUARD_RELEASE_ACTIVE:
+                            os._exit(131)
+                    with patch.object(handle, 'create', side_effect=exit_after_release_active):
+                        mime_recovery._resume_experimental_guard_release(handle)
+                    os._exit(132)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 131)
+                self.assertEqual(mime_recovery._observe_experimental_guard_release(handle), 'before')
+                release_before = target.read_bytes()
+                changed_after_plan = release_before + b'# external change after plan\n'
+                target.write_bytes(changed_after_plan)
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery._resume_experimental_guard_release(handle)
+                if late_change:
+                    target.write_bytes(changed_after_plan + b'inode/directory=foreign.desktop;\n')
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._cancel_experimental_guard_release(handle)
+                    self.assertTrue(target.read_bytes().endswith(b'foreign.desktop;\n'))
+                    target.write_bytes(changed_after_plan)
+                    child = os.fork()
+                    if child == 0:
+                        create = handle.create
+                        def exit_after_release_cancel(name, content):
+                            create(name, content)
+                            if name == installation_registry.MIME_GUARD_RELEASE_CANCEL:
+                                os._exit(141)
+                        with patch.object(handle, 'create', side_effect=exit_after_release_cancel):
+                            mime_recovery._cancel_experimental_guard_release(handle)
+                        os._exit(142)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 141)
+                    _, cancel_marker = mime_recovery._load_json(handle, installation_registry.MIME_GUARD_RELEASE_CANCEL)
+                    release_temp = config / cancel_marker['observation']['temporary']
+                    release_bytes = release_temp.read_bytes()
+                    release_temp.write_bytes(release_bytes + b'# changed\n')
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._cancel_experimental_guard_release(handle)
+                    self.assertTrue(release_temp.exists())
+                    release_temp.write_bytes(release_bytes)
+                    child = os.fork()
+                    if child == 0:
+                        unlink = os.unlink
+                        def exit_after_release_active_unlink(name, *args, **kwargs):
+                            unlink(name, *args, **kwargs)
+                            if name == installation_registry.MIME_GUARD_RELEASE_ACTIVE:
+                                os._exit(143)
+                        with patch.object(os, 'unlink', side_effect=exit_after_release_active_unlink):
+                            mime_recovery._cancel_experimental_guard_release(handle)
+                        os._exit(144)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 143)
+                    mime_recovery._cancel_experimental_guard_release(handle)
+                    self.assertEqual(target.read_bytes(), changed_after_plan)
+                    release = mime_recovery._stage_experimental_guard_release_plan(handle)
+                    self.assertIn(b'# external change after plan\n', release[2])
+                    mime_recovery._stage_experimental_guard_release_intent(handle)
+                else:
+                    mime_recovery._cancel_experimental_guard_release(handle)
+                    self.assertEqual(target.read_bytes(), changed_after_plan)
+                    revised = mime_recovery._stage_experimental_guard_release_plan(handle)
+                    self.assertIn(b'# external change after plan\n', revised[2])
+                    mime_recovery._stage_experimental_guard_release_intent(handle)
+                    mime_recovery._cancel_experimental_guard_release(handle)
+                    # Restore the fixture to cover an actually absent result.
+                    target.write_bytes(release_before)
+                    release = mime_recovery._stage_experimental_guard_release_plan(handle)
+                    self.assertEqual(release[2], mime_recovery.ABSENT)
+                    mime_recovery._stage_experimental_guard_release_intent(handle)
+                child = os.fork()
+                if child == 0:
+                    if should_be_absent:
+                        unlink = os.unlink
+                        def exit_after_target_unlink(name, *args, **kwargs):
+                            unlink(name, *args, **kwargs)
+                            if name == 'mimeapps.list':
+                                os._exit(133)
+                        with patch.object(os, 'unlink', side_effect=exit_after_target_unlink):
+                            mime_recovery._resume_experimental_guard_release(handle)
+                    else:
+                        replace = os.replace
+                        def exit_after_guard_replace(*args, **kwargs):
+                            replace(*args, **kwargs)
+                            os._exit(133)
+                        with patch.object(os, 'replace', side_effect=exit_after_guard_replace):
+                            mime_recovery._resume_experimental_guard_release(handle)
+                    os._exit(134)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 133)
+                self.assertEqual(mime_recovery._resume_experimental_guard_release(handle), 'after')
+                if should_be_absent:
+                    self.assertFalse(target.exists())
+                else:
+                    self.assertEqual(target.read_bytes(), release[2])
+                    self.assertNotIn(b'inode/directory=other.desktop;', target.read_bytes())
+                    if late_change:
+                        self.assertIn(unrelated, target.read_bytes())
+                        self.assertIn(post_removal, target.read_bytes())
+                        self.assertIn(before_removal, target.read_bytes())
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                if finalize:
+                    self.assertEqual(mime_recovery._stage_experimental_guard_finalize(handle),
+                                     ('before-commit', 'retired'))
+                    child = os.fork()
+                    if child == 0:
+                        commit = handle.commit_staged
+                        def exit_after_final_commit(*args, **kwargs):
+                            commit(*args, **kwargs)
+                            os._exit(135)
+                        with patch.object(handle, 'commit_staged', side_effect=exit_after_final_commit):
+                            mime_recovery._resume_experimental_guard_finalize(handle)
+                        os._exit(136)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 135)
+                    self.assertEqual(mime_recovery._observe_experimental_guard_finalize(handle),
+                                     ('committed', 'retired'))
+                    previous = target.read_bytes() if target.exists() else None
+                    if previous is None:
+                        target.write_bytes(b'[Default Applications]\ninode/directory=foreign.desktop;\n')
+                        target.chmod(0o600)
+                    else:
+                        target.write_bytes(previous + b'inode/directory=foreign.desktop;\n')
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._resume_experimental_guard_finalize(handle)
+                    if previous is None:
+                        target.unlink()
+                    else:
+                        target.write_bytes(previous)
+                    if target.exists():
+                        target.write_bytes(target.read_bytes() + b'# unrelated after release\n')
+                    _, final_marker = mime_recovery._load_json(handle, installation_registry.MIME_GUARD_FINALIZE)
+                    retired_name = final_marker['observation']['retired_name']
+                    retired = apps / retired_name
+                    parked_retired = apps / 'parked-retired'
+                    retired.rename(parked_retired)
+                    retired.write_bytes(parked_retired.read_bytes())
+                    retired.chmod(0o600)
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._resume_experimental_guard_finalize(handle)
+                    retired.unlink()
+                    parked_retired.rename(retired)
+                    child = os.fork()
+                    if child == 0:
+                        unlink = os.unlink
+                        def exit_after_retired_unlink(name, *args, **kwargs):
+                            unlink(name, *args, **kwargs)
+                            if name == retired_name:
+                                os._exit(137)
+                        with patch.object(os, 'unlink', side_effect=exit_after_retired_unlink):
+                            mime_recovery._resume_experimental_guard_finalize(handle)
+                        os._exit(138)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 137)
+                    self.assertEqual(mime_recovery._observe_experimental_guard_finalize(handle),
+                                     ('committed', 'removed'))
+                    first_record = final_marker['order'][0]
+                    child = os.fork()
+                    if child == 0:
+                        unlink = os.unlink
+                        def exit_after_record_unlink(name, *args, **kwargs):
+                            unlink(name, *args, **kwargs)
+                            if name == first_record:
+                                os._exit(139)
+                        with patch.object(os, 'unlink', side_effect=exit_after_record_unlink):
+                            mime_recovery._resume_experimental_guard_finalize(handle)
+                        os._exit(140)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 139)
+                    self.assertEqual(mime_recovery._resume_experimental_guard_finalize(handle), 'completed')
+                    self.assertFalse(handle.mime_names())
+                    self.assertIsNone(json.loads(handle.read(installation_registry.COMMITTED)[0])['mime_recovery'])
+                    if target.exists():
+                        self.assertIn(b'# unrelated after release\n', target.read_bytes())
+            if not finalize:
+                with self.assertRaises(installation_registry.RegistryError):
+                    installation_registry.acquire(mime_recovery=True)
+            if finalize:
+                with installation_registry.acquire(mime_recovery=True) as handle:
+                    self.assertFalse(handle.mime_names())
+                saved_config = target.read_bytes() if target.exists() else None
+                installer.uninstall()
+                self.assertEqual(target.read_bytes() if target.exists() else None, saved_config)
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+            else:
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    self.assertEqual(mime_recovery._resume_experimental_guard_release(handle), 'after')
 
     def test_guarded_candidate_desktop_with_absent_config(self):
         self._guarded_candidate_desktop(False)
 
     def test_guarded_candidate_desktop_with_existing_config(self):
         self._guarded_candidate_desktop(True)
+
+    def test_guarded_candidate_desktop_restores_absent_config(self):
+        self._guarded_candidate_desktop(False, late_change=False)
+
+    def test_guarded_candidate_finalization_preserves_unrelated_config(self):
+        self._guarded_candidate_desktop(True, finalize=True)
+
+    def test_guarded_candidate_finalization_restores_absent_config(self):
+        self._guarded_candidate_desktop(False, late_change=False, finalize=True)
+
+    def _guarded_removal_without_default_change(self, unrelated=False):
+        import candidate_default_probe
+        root = Path(self.tmp.name)
+        data, config, empty = root / 'data', root / 'config', root / 'empty'
+        for path in (data, config, empty):
+            path.mkdir(mode=0o700)
+        apps = data / 'applications'
+        apps.mkdir(mode=0o700)
+        (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                           'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+        subprocess.run(['update-desktop-database', str(apps)], check=True, capture_output=True)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+        target = config / 'mimeapps.list'
+        with patch.dict(os.environ, env, clear=True), patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'), \
+                patch.object(mime_recovery, 'ALLOW_GUARD_EXPERIMENT', True), \
+                patch.object(mime_recovery, 'ALLOW_CANDIDATE_REMOVAL_EXPERIMENT', True):
+            installation_install.FormalInstaller(self.payload, self.entry).install_basic('1.0')
+            with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                mime_recovery._stage_experimental_guard_draft(handle)
+                mime_recovery._stage_experimental_guard_intent(handle)
+                mime_recovery._stage_experimental_guard_temporary(handle)
+                mime_recovery._publish_experimental_guard(handle)
+                mime_recovery._experimental_guarded_candidate_step(handle)
+                mime_recovery._experimental_guarded_candidate_step(handle)
+                mime_recovery._stage_experimental_guarded_association(handle)
+                self.assertEqual(mime_recovery._resume_experimental_guarded_association(handle), 'applied')
+                if unrelated:
+                    target.write_bytes(target.read_bytes() + b'text/plain=external.desktop;\n')
+                mime_recovery._stage_experimental_guarded_removal(handle)
+                self.assertEqual(mime_recovery._resume_experimental_guarded_removal(handle), 'after-replace')
+                release = mime_recovery._stage_experimental_guard_release_plan(handle)
+                if unrelated:
+                    self.assertIn(b'text/plain=external.desktop;', release[2])
+                else:
+                    self.assertEqual(release[2], mime_recovery.ABSENT)
+                mime_recovery._stage_experimental_guard_release_intent(handle)
+                self.assertEqual(mime_recovery._resume_experimental_guard_release(handle), 'after')
+                if unrelated:
+                    self.assertIn(b'text/plain=external.desktop;', target.read_bytes())
+                    self.assertNotIn(b'inode/directory=', target.read_bytes())
+                else:
+                    self.assertFalse(target.exists())
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+
+    def test_guarded_removal_without_default_change_restores_absence(self):
+        self._guarded_removal_without_default_change()
+
+    def test_guarded_removal_preserves_unrelated_changes_before_planning(self):
+        self._guarded_removal_without_default_change(unrelated=True)
+
 
     def test_experimental_retired_replacement_resumes_and_preserves_conflicts(self):
         import candidate_default_probe
@@ -2373,7 +2726,14 @@ class FormalInstallationTests(unittest.TestCase):
                      installation_registry.MIME_GUARD_INTENT, installation_registry.MIME_GUARD_STAGED,
                      installation_registry.MIME_GUARD_PUBLISH, installation_registry.MIME_GUARD_STAGE_CANCEL,
                      installation_registry.MIME_GUARD_SOURCE, installation_registry.MIME_GUARD_ASSOC_INTENT,
-                     installation_registry.MIME_GUARD_ASSOC_ACTIVE):
+                     installation_registry.MIME_GUARD_ASSOC_ACTIVE, installation_registry.MIME_GUARD_DEFAULT_SOURCE,
+                     installation_registry.MIME_GUARD_DEFAULT_INTENT, installation_registry.MIME_GUARD_DEFAULT_ACTIVE,
+                     installation_registry.MIME_GUARD_DEFAULT_RESTORE, installation_registry.MIME_GUARD_REMOVE_SOURCE,
+                     installation_registry.MIME_GUARD_REMOVE_INTENT, installation_registry.MIME_GUARD_RELEASE_PLAN,
+                     installation_registry.MIME_GUARD_RELEASE_CURRENT, installation_registry.MIME_GUARD_RELEASE_RESULT,
+                     installation_registry.MIME_GUARD_RELEASE_INTENT, installation_registry.MIME_GUARD_RELEASE_STAGED,
+                     installation_registry.MIME_GUARD_RELEASE_ACTIVE, installation_registry.MIME_GUARD_RELEASE_CANCEL,
+                     installation_registry.MIME_GUARD_FINALIZE):
             marker = area / name
             marker.write_bytes(b'{"schema":1}\n')
             marker.chmod(0o600)
@@ -2419,7 +2779,14 @@ class FormalInstallationTests(unittest.TestCase):
                      installation_registry.MIME_GUARD_INTENT, installation_registry.MIME_GUARD_STAGED,
                      installation_registry.MIME_GUARD_PUBLISH, installation_registry.MIME_GUARD_STAGE_CANCEL,
                      installation_registry.MIME_GUARD_SOURCE, installation_registry.MIME_GUARD_ASSOC_INTENT,
-                     installation_registry.MIME_GUARD_ASSOC_ACTIVE):
+                     installation_registry.MIME_GUARD_ASSOC_ACTIVE, installation_registry.MIME_GUARD_DEFAULT_SOURCE,
+                     installation_registry.MIME_GUARD_DEFAULT_INTENT, installation_registry.MIME_GUARD_DEFAULT_ACTIVE,
+                     installation_registry.MIME_GUARD_DEFAULT_RESTORE, installation_registry.MIME_GUARD_REMOVE_SOURCE,
+                     installation_registry.MIME_GUARD_REMOVE_INTENT, installation_registry.MIME_GUARD_RELEASE_PLAN,
+                     installation_registry.MIME_GUARD_RELEASE_CURRENT, installation_registry.MIME_GUARD_RELEASE_RESULT,
+                     installation_registry.MIME_GUARD_RELEASE_INTENT, installation_registry.MIME_GUARD_RELEASE_STAGED,
+                     installation_registry.MIME_GUARD_RELEASE_ACTIVE, installation_registry.MIME_GUARD_RELEASE_CANCEL,
+                     installation_registry.MIME_GUARD_FINALIZE):
             marker = area / name
             marker.write_bytes(b'{"schema":1}\n')
             marker.chmod(0o600)

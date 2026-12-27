@@ -332,4 +332,52 @@ def plan_candidate_restoration(before, applied, current, desktop_id):
     expected = plan_candidate_association(before, desktop_id)
     if applied != expected or applied == before:
         raise MimePlanError('候補の関連付け記録が一致しません')
+    proposal = plan_associations(before, applied, current)
+    if proposal.status != 'restore-target' or proposal.content is None:
+        return proposal
+    _, before_sections, _ = _locate_all(before)
+    _, applied_sections, _ = _locate_all(applied)
+    lines, _, _ = _locate_all(proposal.content)
+    # Candidate registration may have introduced a section as well as its
+    # target key. Remove only that section's now-empty header; later comments
+    # and unrelated entries belong to the current configuration.
+    for section in set(applied_sections) - set(before_sections):
+        _, sections, _ = _locate_all(''.join(lines).encode('utf-8'))
+        if section not in sections:
+            continue
+        index = sections[section]
+        end = next((i for i in range(index + 1, len(lines)) if lines[i].strip().startswith('[')), len(lines))
+        if end == index + 1:
+            del lines[index]
+    return Plan(proposal.status, ''.join(lines).encode('utf-8'), proposal.prior_file_absent)
+
+
+def _directory_targets(data):
+    lines, _, targets = _locate_all(data)
+    return {section: (None if section not in targets else lines[targets[section]].rstrip('\r\n'))
+            for section in _SECTIONS}
+
+
+def plan_guarded_default_change(associated, current, desktop_id):
+    """Plan selecting a guarded candidate while preserving unrelated changes.
+
+    The caller must authenticate the association, target identity, environment,
+    candidate and GIO state. This function does not authorize a write.
+    """
+    if not isinstance(associated, bytes) or not isinstance(current, bytes):
+        raise MimePlanError('候補付きの設定がありません')
+    if _directory_targets(associated) != _directory_targets(current):
+        return Plan('changed-by-others', current, False)
+    return Plan('change-target', plan_default_change(current, desktop_id), False)
+
+
+def plan_guarded_default_restore(before, applied, current, desktop_id):
+    """Plan undoing a guarded default while preserving unrelated changes."""
+    if not all(isinstance(item, bytes) for item in (before, applied, current)):
+        raise MimePlanError('既定変更の設定がありません')
+    if applied != plan_default_change(before, desktop_id):
+        raise MimePlanError('既定変更の予定が一致しません')
+    applied_targets, current_targets = _directory_targets(applied), _directory_targets(current)
+    if any(applied_targets[section] != current_targets[section] for section in _SECTIONS):
+        return Plan('changed-by-others', current, False)
     return plan_associations(before, applied, current)

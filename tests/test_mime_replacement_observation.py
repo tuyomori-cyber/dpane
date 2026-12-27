@@ -60,6 +60,33 @@ class MimeReplacementObservationTests(unittest.TestCase):
             self.observe()
         self.assertEqual(self.target.read_bytes(), self.before)
 
+    def test_after_replace_can_preserve_unrelated_rows_but_not_target_changes(self):
+        os.replace(self.temporary, self.target)
+        self.target.write_bytes(self.restored + b'text/xml=viewer.desktop;\n')
+        with self.assertRaises(mime_recovery.MimeRecoveryError):
+            self.observe()
+        self.assertEqual(mime_recovery._observe_candidate_restoration_replacement(
+            self.fd, self.temporary.name, self.before, self.before_identity, self.restored,
+            self.restored_identity, allow_after_unrelated=True), 'after-replace')
+        self.target.write_bytes(self.restored + b'inode/directory=other.desktop;\n')
+        with self.assertRaises(mime_recovery.MimeRecoveryError):
+            mime_recovery._observe_candidate_restoration_replacement(
+                self.fd, self.temporary.name, self.before, self.before_identity, self.restored,
+                self.restored_identity, allow_after_unrelated=True)
+
+    def test_before_replace_can_observe_unrelated_rows_for_cancellation(self):
+        self.target.write_bytes(self.before + b'text/plain=editor.desktop;\n')
+        with self.assertRaises(mime_recovery.MimeRecoveryError):
+            self.observe()
+        self.assertEqual(mime_recovery._observe_candidate_restoration_replacement(
+            self.fd, self.temporary.name, self.before, self.before_identity, self.restored,
+            self.restored_identity, allow_before_unrelated=True), 'before-replace')
+        self.target.write_bytes(self.before.replace(b'dpane.desktop', b'other.desktop'))
+        with self.assertRaises(mime_recovery.MimeRecoveryError):
+            mime_recovery._observe_candidate_restoration_replacement(
+                self.fd, self.temporary.name, self.before, self.before_identity, self.restored,
+                self.restored_identity, allow_before_unrelated=True)
+
 
 class AbsentGuardPublicationObservationTests(unittest.TestCase):
     def setUp(self):

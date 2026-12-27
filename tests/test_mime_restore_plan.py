@@ -2,7 +2,8 @@ import unittest
 
 from mime_restore_plan import (MimePlanError, plan, plan_associations, plan_default_change, plan_default_guard,
                                plan_guard_restore,
-                               plan_candidate_association, plan_candidate_restoration, candidate_default_preflight)
+                               plan_candidate_association, plan_candidate_restoration, candidate_default_preflight,
+                               plan_guarded_default_change, plan_guarded_default_restore)
 
 
 class MimeRestorePlanTests(unittest.TestCase):
@@ -73,6 +74,48 @@ class MimeRestorePlanTests(unittest.TestCase):
                     mime_recovery._verify_candidate_association_planned(before, bad)
         with self.assertRaises(MimePlanError):
             plan_candidate_association(b'[Other]\ntext/plain=unchanged', 'dpane.desktop')
+
+    def test_candidate_restoration_removes_only_its_empty_added_section(self):
+        guard = plan_default_guard(None, 'other.desktop')
+        applied = plan_candidate_association(guard, 'dpane.desktop')
+        restored = plan_candidate_restoration(guard, applied, applied, 'dpane.desktop')
+        self.assertEqual(restored.content, guard)
+        self.assertIsNone(plan_guard_restore(None, 'other.desktop', restored.content).content)
+        with_comment = applied + b'# kept\n'
+        restored = plan_candidate_restoration(guard, applied, with_comment, 'dpane.desktop')
+        self.assertIn(b'[Added Associations]\n# kept\n', restored.content)
+        with_other = applied + b'text/plain=editor.desktop;\n'
+        restored = plan_candidate_restoration(guard, applied, with_other, 'dpane.desktop')
+        self.assertIn(b'[Added Associations]\ntext/plain=editor.desktop;\n', restored.content)
+        existing = guard + b'[Added Associations]\n'
+        applied_existing = plan_candidate_association(existing, 'dpane.desktop')
+        restored = plan_candidate_restoration(existing, applied_existing, applied_existing, 'dpane.desktop')
+        self.assertEqual(restored.content, existing)
+
+    def test_guarded_default_plans_preserve_unrelated_changes_and_refuse_target_conflicts(self):
+        guard = plan_default_guard(None, 'other.desktop')
+        associated = plan_candidate_association(guard, 'dpane.desktop')
+        current = associated + b'text/plain=editor.desktop;\n'
+        change = plan_guarded_default_change(associated, current, 'dpane.desktop')
+        self.assertEqual(change.status, 'change-target')
+        self.assertIn(b'text/plain=editor.desktop;', change.content)
+        self.assertIn(b'inode/directory=dpane.desktop;other.desktop;', change.content)
+        later = change.content + b'text/xml=viewer.desktop;\n'
+        restore = plan_guarded_default_restore(current, change.content, later, 'dpane.desktop')
+        self.assertEqual(restore.status, 'restore-target')
+        self.assertIn(b'inode/directory=other.desktop;', restore.content)
+        self.assertIn(b'text/plain=editor.desktop;', restore.content)
+        self.assertIn(b'text/xml=viewer.desktop;', restore.content)
+        changed_association = current.replace(b'inode/directory=dpane.desktop;',
+                                              b'inode/directory=another.desktop;')
+        self.assertEqual(plan_guarded_default_change(associated, changed_association, 'dpane.desktop').status,
+                         'changed-by-others')
+        changed_default = later.replace(b'inode/directory=dpane.desktop;other.desktop;',
+                                        b'inode/directory=foreign.desktop;')
+        self.assertEqual(plan_guarded_default_restore(current, change.content, changed_default, 'dpane.desktop').status,
+                         'changed-by-others')
+        with self.assertRaises(MimePlanError):
+            plan_guarded_default_restore(current, change.content + b'# invalid plan\n', later, 'dpane.desktop')
 
     def test_candidate_preflight_requires_known_highest_explicit_default(self):
         config = b'[Default Applications]\ninode/directory=other.desktop;fallback.desktop;\n'

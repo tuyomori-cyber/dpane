@@ -78,10 +78,34 @@ MIME_GUARD_STAGE_CANCEL = 'mime-guard-stage-cancel-v1.json'
 MIME_GUARD_SOURCE = 'mime-guard-source-v1.snapshot'
 MIME_GUARD_ASSOC_INTENT = 'mime-guard-assoc-intent-v1.json'
 MIME_GUARD_ASSOC_ACTIVE = 'mime-guard-assoc-active-v1.json'
+MIME_GUARD_DEFAULT_SOURCE = 'mime-guard-default-source-v1.snapshot'
+MIME_GUARD_DEFAULT_INTENT = 'mime-guard-default-intent-v1.json'
+MIME_GUARD_DEFAULT_ACTIVE = 'mime-guard-default-active-v1.json'
+MIME_GUARD_DEFAULT_RESTORE = 'mime-guard-default-restore-v1.json'
+MIME_GUARD_REMOVE_SOURCE = 'mime-guard-remove-source-v1.snapshot'
+MIME_GUARD_REMOVE_INTENT = 'mime-guard-remove-intent-v1.json'
+MIME_GUARD_RELEASE_PLAN = 'mime-guard-release-plan-v1.json'
+MIME_GUARD_RELEASE_CURRENT = 'mime-guard-release-current-v1.snapshot'
+MIME_GUARD_RELEASE_RESULT = 'mime-guard-release-result-v1.snapshot'
+MIME_GUARD_RELEASE_INTENT = 'mime-guard-release-intent-v1.json'
+MIME_GUARD_RELEASE_STAGED = 'mime-guard-release-staged-v1.json'
+MIME_GUARD_RELEASE_ACTIVE = 'mime-guard-release-active-v1.json'
+MIME_GUARD_RELEASE_CANCEL = 'mime-guard-release-cancel-v1.json'
+MIME_GUARD_FINALIZE = 'mime-guard-finalize-v1.json'
+MIME_GUARD_RELEASE_PLAN_RECORDS = frozenset({MIME_GUARD_RELEASE_PLAN, MIME_GUARD_RELEASE_CURRENT,
+                                             MIME_GUARD_RELEASE_RESULT})
+MIME_GUARD_RELEASE_RECORDS = MIME_GUARD_RELEASE_PLAN_RECORDS | {MIME_GUARD_RELEASE_INTENT,
+                                                               MIME_GUARD_RELEASE_STAGED,
+                                                               MIME_GUARD_RELEASE_ACTIVE,
+                                                               MIME_GUARD_RELEASE_CANCEL}
 MIME_GUARD_DRAFT_RECORDS = frozenset({MIME_GUARD_PLAN, MIME_GUARD_BEFORE, MIME_GUARD_PLANNED})
 MIME_GUARD_RECORDS = MIME_GUARD_DRAFT_RECORDS | {MIME_GUARD_CANCEL, MIME_GUARD_INTENT,
                                                 MIME_GUARD_STAGED, MIME_GUARD_PUBLISH, MIME_GUARD_STAGE_CANCEL,
-                                                MIME_GUARD_SOURCE, MIME_GUARD_ASSOC_INTENT, MIME_GUARD_ASSOC_ACTIVE}
+                                                MIME_GUARD_SOURCE, MIME_GUARD_ASSOC_INTENT, MIME_GUARD_ASSOC_ACTIVE,
+                                                MIME_GUARD_DEFAULT_SOURCE, MIME_GUARD_DEFAULT_INTENT,
+                                                MIME_GUARD_DEFAULT_ACTIVE, MIME_GUARD_DEFAULT_RESTORE,
+                                                MIME_GUARD_REMOVE_SOURCE, MIME_GUARD_REMOVE_INTENT,
+                                                MIME_GUARD_FINALIZE} | MIME_GUARD_RELEASE_RECORDS
 MIME_MERGE_DRAFT_RECORDS = frozenset({MIME_MERGE_INTENT, MIME_MERGE_CURRENT, MIME_MERGE_RESTORED})
 MIME_RETIRED_PLAN_RECORDS = frozenset({MIME_RETIRED_PLAN, MIME_RETIRED_CURRENT, MIME_RETIRED_RESTORED})
 MIME_RETIRED_ALL_RECORDS = MIME_RETIRED_PLAN_RECORDS | {MIME_RETIRED_CANCEL, MIME_RETIRED_APPLY_INTENT,
