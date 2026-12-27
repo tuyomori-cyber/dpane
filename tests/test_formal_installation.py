@@ -709,6 +709,201 @@ class FormalInstallationTests(unittest.TestCase):
                 self.assertFalse(handle.mime_names() & installation_registry.MIME_MERGE_RECORDS)
             self.assertEqual(target.read_bytes(), current)
 
+    def test_guard_proposal_observes_implicit_default_without_registering(self):
+        import candidate_default_probe
+        root = Path(self.tmp.name)
+        data, config, empty = root / 'data', root / 'config', root / 'empty'
+        for path in (data, config, empty):
+            path.mkdir(mode=0o700)
+        apps = data / 'applications'
+        apps.mkdir(mode=0o700)
+        (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                           'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+        subprocess.run(['update-desktop-database', str(apps)], check=True, capture_output=True)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+        target = config / 'mimeapps.list'
+        with patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(candidate_default_probe.CandidateProbeError):
+                candidate_default_probe.observe('dpane.desktop')
+            observed, proposal = candidate_default_probe._observe_guard_proposal('dpane.desktop')
+            self.assertEqual(observed['effective_id'], 'other.desktop')
+            self.assertIsNone(observed['config'])
+            self.assertIn(b'inode/directory=other.desktop;', proposal)
+            self.assertFalse(target.exists())
+            with patch.object(candidate_default_probe, '_query_effective', return_value='dpane.desktop'):
+                with self.assertRaises(candidate_default_probe.CandidateProbeError):
+                    candidate_default_probe._observe_guard_proposal('dpane.desktop')
+            with patch.object(candidate_default_probe, '_query_effective', side_effect=['other.desktop', 'changed.desktop']):
+                with self.assertRaises(candidate_default_probe.CandidateProbeError):
+                    candidate_default_probe._observe_guard_proposal('dpane.desktop')
+            unrelated = b'[Added Associations]\ntext/plain=unrelated.desktop;\n'
+            target.write_bytes(unrelated)
+            target.chmod(0o600)
+            observed, proposal = candidate_default_probe._observe_guard_proposal('dpane.desktop')
+            self.assertEqual(observed['config'], unrelated)
+            self.assertIn(unrelated, proposal)
+            self.assertEqual(target.read_bytes(), unrelated)
+            target.write_bytes(b'[Default Applications]\ninode/directory=another.desktop;\n')
+            target.chmod(0o600)
+            with self.assertRaises(candidate_default_probe.CandidateProbeError):
+                candidate_default_probe._observe_guard_proposal('dpane.desktop')
+            target.unlink()
+            (config / 'xfce-mimeapps.list').write_bytes(b'')
+            with self.assertRaises(candidate_default_probe.CandidateProbeError):
+                candidate_default_probe._observe_guard_proposal('dpane.desktop')
+            self.assertFalse(target.exists())
+
+    def test_guard_draft_resumes_after_interruption_and_rejects_changes(self):
+        root = Path(self.tmp.name)
+        data, config, empty = root / 'data', root / 'config', root / 'empty'
+        for path in (data, config, empty):
+            path.mkdir(mode=0o700)
+        apps = data / 'applications'
+        apps.mkdir(mode=0o700)
+        (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                           'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+        subprocess.run(['update-desktop-database', str(apps)], check=True, capture_output=True)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+        target = config / 'mimeapps.list'
+        with patch.dict(os.environ, env, clear=True), patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'), \
+                patch.object(mime_recovery, 'ALLOW_GUARD_EXPERIMENT', True):
+            installation_install.FormalInstaller(self.payload, self.entry).install_basic('1.0')
+            with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                child = os.fork()
+                if child == 0:
+                    create = handle.create
+                    def exit_after_plan(name, content):
+                        create(name, content)
+                        if name == installation_registry.MIME_GUARD_PLAN:
+                            os._exit(95)
+                    with patch.object(handle, 'create', side_effect=exit_after_plan):
+                        mime_recovery._stage_experimental_guard_draft(handle)
+                    os._exit(96)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 95)
+                self.assertFalse(target.exists())
+            with self.assertRaises(installation_registry.RegistryError):
+                installation_registry.acquire(mime_recovery=True)
+            with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                target.write_bytes(b'[Added Associations]\ntext/plain=unrelated.desktop;\n')
+                target.chmod(0o600)
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery._resume_experimental_guard_draft(handle)
+                self.assertIn(b'unrelated.desktop', target.read_bytes())
+                target.unlink()
+                evidence, before, planned = mime_recovery._resume_experimental_guard_draft(handle)
+                self.assertFalse(json.loads(evidence)['authorizes_write'])
+                self.assertEqual(before, mime_recovery.ABSENT)
+                self.assertIn(b'inode/directory=other.desktop;', planned)
+                self.assertFalse(target.exists())
+                self.assertEqual(mime_recovery._resume_experimental_guard_draft(handle), (evidence, before, planned))
+
+    def test_experimental_retired_replacement_resumes_and_preserves_conflicts(self):
+        import candidate_default_probe
+        root = Path(self.tmp.name)
+        data, config, empty = root / 'data', root / 'config', root / 'empty'
+        for path in (data, config, empty):
+            path.mkdir(mode=0o700)
+        apps = data / 'applications'
+        apps.mkdir(mode=0o700)
+        (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                           'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+        target = config / 'mimeapps.list'
+        original = b'[Default Applications]\ninode/directory=other.desktop;\n'
+        target.write_bytes(original)
+        target.chmod(0o600)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+        with patch.dict(os.environ, env, clear=True), patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'), \
+                patch.object(mime_recovery, 'ALLOW_CANDIDATE_REMOVAL_EXPERIMENT', True):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            installer.install_basic('1.0')
+            installer.register_candidate()
+            target.write_bytes(target.read_bytes() + b'text/plain=unrelated.desktop;\n')
+            with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                mime_recovery._stage_candidate_restoration_evidence(handle)
+                mime_recovery._stage_candidate_removal_intent(handle)
+                mime_recovery._begin_experimental_candidate_removal(handle)
+                plan = mime_recovery._stage_experimental_retired_plan(handle)
+                mime_recovery._stage_experimental_retired_apply_intent(handle)
+                mime_recovery._stage_experimental_retired_temporary(handle)
+                child = os.fork()
+                if child == 0:
+                    create = handle.create
+                    def exit_after_marker(name, content):
+                        create(name, content)
+                        if name == installation_registry.MIME_RETIRED_REPLACE:
+                            os._exit(91)
+                    with patch.object(handle, 'create', side_effect=exit_after_marker):
+                        mime_recovery._stage_experimental_retired_replacement(handle)
+                    os._exit(92)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 91)
+                self.assertEqual(mime_recovery._observe_experimental_retired_replacement(handle), 'before-replace')
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery._cancel_experimental_retired_temporary(handle)
+                with patch.object(candidate_default_probe, '_query_effective', return_value='changed.desktop'):
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._resume_experimental_retired_replacement(handle)
+                self.assertEqual(target.read_bytes(), plan[1])
+                child = os.fork()
+                if child == 0:
+                    replace = os.replace
+                    def exit_after_replace(*args, **kwargs):
+                        replace(*args, **kwargs)
+                        os._exit(93)
+                    with patch.object(os, 'replace', side_effect=exit_after_replace):
+                        mime_recovery._resume_experimental_retired_replacement(handle)
+                    os._exit(94)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 93)
+                self.assertEqual(target.read_bytes(), plan[2])
+                self.assertIn(b'text/plain=unrelated.desktop;', target.read_bytes())
+                self.assertEqual(mime_recovery._resume_experimental_retired_replacement(handle), 'after-replace')
+                cache_tool = shutil.which('update-desktop-database')
+                if cache_tool:
+                    subprocess.run([cache_tool, str(apps)], check=True, capture_output=True, timeout=30)
+                    self.assertEqual(mime_recovery._observe_experimental_retired_replacement(handle), 'after-replace')
+                target.write_bytes(plan[2] + b'# external change\n')
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery._resume_experimental_retired_replacement(handle)
+                self.assertTrue(target.read_bytes().endswith(b'# external change\n'))
+                target.write_bytes(plan[2])
+                self.assertEqual(mime_recovery._observe_experimental_retired_replacement(handle), 'after-replace')
+                unexpected = config / '.dpane-mime-unexpected'
+                unexpected.write_bytes(b'unknown')
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery._resume_experimental_retired_replacement(handle)
+                self.assertEqual(unexpected.read_bytes(), b'unknown')
+                unexpected.unlink()
+                retired_name = json.loads(handle.read(installation_registry.MIME_REMOVE_INTENT)[0])['retired_name']
+                os.link(apps / retired_name, apps / 'dpane.desktop')
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery._resume_experimental_retired_replacement(handle)
+                (apps / 'dpane.desktop').unlink()
+                with patch.object(candidate_default_probe, '_query_effective', return_value='changed.desktop'):
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        mime_recovery._resume_experimental_retired_replacement(handle)
+                staged_record = self.home / '.local/state' / installation_registry.REGISTRY / installation_registry.MIME_RETIRED_STAGED
+                staged_bytes = staged_record.read_bytes()
+                staged_record.write_bytes(staged_bytes + b' ')
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery._resume_experimental_retired_replacement(handle)
+                staged_record.write_bytes(staged_bytes)
+                self.assertEqual(target.read_bytes(), plan[2])
+            with self.assertRaises(installation_registry.RegistryError):
+                installation_registry.acquire(mime_recovery=True)
+            with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                self.assertEqual(mime_recovery._resume_experimental_retired_replacement(handle), 'after-replace')
+
     def test_candidate_removal_observation_survives_interruption_and_rejects_changes(self):
         import candidate_default_probe
         root = Path(self.tmp.name)
@@ -1774,7 +1969,9 @@ class FormalInstallationTests(unittest.TestCase):
                      installation_registry.MIME_RETIRED_PLAN, installation_registry.MIME_RETIRED_CURRENT,
                      installation_registry.MIME_RETIRED_RESTORED, installation_registry.MIME_RETIRED_CANCEL,
                      installation_registry.MIME_RETIRED_APPLY_INTENT, installation_registry.MIME_RETIRED_STAGED,
-                     installation_registry.MIME_RETIRED_STAGE_CANCEL):
+                     installation_registry.MIME_RETIRED_STAGE_CANCEL, installation_registry.MIME_RETIRED_REPLACE,
+                     installation_registry.MIME_GUARD_PLAN, installation_registry.MIME_GUARD_BEFORE,
+                     installation_registry.MIME_GUARD_PLANNED):
             marker = area / name
             marker.write_bytes(b'{"schema":1}\n')
             marker.chmod(0o600)
@@ -1814,7 +2011,9 @@ class FormalInstallationTests(unittest.TestCase):
                      installation_registry.MIME_RETIRED_PLAN, installation_registry.MIME_RETIRED_CURRENT,
                      installation_registry.MIME_RETIRED_RESTORED, installation_registry.MIME_RETIRED_CANCEL,
                      installation_registry.MIME_RETIRED_APPLY_INTENT, installation_registry.MIME_RETIRED_STAGED,
-                     installation_registry.MIME_RETIRED_STAGE_CANCEL):
+                     installation_registry.MIME_RETIRED_STAGE_CANCEL, installation_registry.MIME_RETIRED_REPLACE,
+                     installation_registry.MIME_GUARD_PLAN, installation_registry.MIME_GUARD_BEFORE,
+                     installation_registry.MIME_GUARD_PLANNED):
             marker = area / name
             marker.write_bytes(b'{"schema":1}\n')
             marker.chmod(0o600)

@@ -29,6 +29,7 @@ ENABLED = True  # Restore only; recording and application are separately disable
 APPLY_ENABLED = False  # Legacy unscoped application remains disabled.
 ALLOW_LEGACY_FOR_TEST = False  # Never authorize the unplanned experimental journal.
 ALLOW_CANDIDATE_REMOVAL_EXPERIMENT = False  # Isolated tests only; not a product command.
+ALLOW_GUARD_EXPERIMENT = False  # Isolated tests only; not a product command.
 DESKTOP_ID = 'io.github.tuyomori_cyber.Dpane.desktop'
 CONTEXT_KEYS = ('HOME', 'XDG_CONFIG_HOME', 'XDG_CONFIG_DIRS', 'XDG_DATA_HOME',
                 'XDG_DATA_DIRS', 'XDG_CURRENT_DESKTOP')
@@ -263,6 +264,74 @@ def _environment():
 def _check_environment(value):
     if value['environment'] != _environment():
         raise MimeRecoveryError('記録時とXDG環境が異なるため実効既定を確認できません')
+
+
+def _experimental_guard_evidence(handle):
+    """Describe a guard without authorizing a setting or candidate write."""
+    import candidate_default_probe
+    import candidate_desktop
+    import installation_entry
+    import installation_install
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery or handle.names() != {registry.COMMITTED}
+            or handle.mime_names()):
+        raise MimeRecoveryError('保護設定の実験案は利用できません')
+    try:
+        committed, _, _ = candidate_desktop._validated_committed(handle)
+        observed, planned = candidate_default_probe._observe_guard_proposal(DESKTOP_ID)
+        snapshot = ABSENT if observed['config'] is None else observed['config']
+        evidence = {'schema': 1, 'kind': 'default-guard-draft', 'authorizes_write': False,
+                    'committed_sha256': hashlib.sha256(committed[0]).hexdigest(),
+                    'committed_identity': committed[1],
+                    'observation': candidate_desktop._observed_record(observed),
+                    'before_sha256': hashlib.sha256(snapshot).hexdigest(),
+                    'planned_sha256': hashlib.sha256(planned).hexdigest()}
+        if (candidate_default_probe._observe_guard_proposal(DESKTOP_ID) != (observed, planned)
+                or handle.names() != {registry.COMMITTED} or handle.mime_names()
+                or handle.read(registry.COMMITTED) != committed):
+            raise MimeRecoveryError('保護設定の実験案の検査中に状態が変更されました')
+        return _json(evidence), snapshot, planned
+    except (OSError, registry.RegistryError, candidate_default_probe.CandidateProbeError,
+            candidate_desktop.CandidateDesktopError, installation_entry.EntryError,
+            installation_install.InstallationError,
+            installation_paths.InstallationPathError, installation_launch.LaunchError,
+            installation_operation.OperationRecordError) as error:
+        raise MimeRecoveryError(f'保護設定の実験案を確認できません: {error}') from error
+
+
+def _resume_experimental_guard_draft(handle):
+    """Complete only an unchanged prefix of a non-authorizing guard draft."""
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery):
+        raise MimeRecoveryError('保護設定の実験案は利用できません')
+    order = (registry.MIME_GUARD_PLAN, registry.MIME_GUARD_BEFORE, registry.MIME_GUARD_PLANNED)
+    class SourceView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - registry.MIME_GUARD_RECORDS
+    present = handle.mime_names()
+    if present not in [set(order[:i]) for i in range(1, len(order) + 1)]:
+        raise MimeRecoveryError('保護設定の実験案の記録順序が一致しません')
+    for index in range(len(present), len(order) + 1):
+        if handle.mime_names() != set(order[:index]):
+            raise MimeRecoveryError('保護設定の実験案の記録順序が一致しません')
+        saved = {name: handle.read(name) for name in order[:index]}
+        fresh = _experimental_guard_evidence(SourceView())
+        if (any(saved[name][0] != fresh[position] for position, name in enumerate(order[:index]))
+                or handle.mime_names() != set(order[:index])
+                or any(handle.read(name) != item for name, item in saved.items())):
+            raise MimeRecoveryError('保護設定の実験案と現在の状態が一致しません')
+        if index < len(order):
+            handle.create(order[index], fresh[index])
+    return fresh
+
+
+def _stage_experimental_guard_draft(handle):
+    """Start a guard draft; no MIME configuration is modified."""
+    evidence, _, _ = _experimental_guard_evidence(handle)
+    handle.create(registry.MIME_GUARD_PLAN, evidence)
+    return _resume_experimental_guard_draft(handle)
 
 
 def _reference(metadata, *, restored=False):
@@ -2948,8 +3017,155 @@ def _validate_experimental_retired_temporary(handle):
     return raw
 
 
+def _stage_experimental_retired_replacement(handle):
+    """Record a test-only replacement authority after validating every source."""
+    if registry.MIME_RETIRED_REPLACE in handle.mime_names():
+        raise MimeRecoveryError('候補復元の置換記録が既にあります')
+    staged = _validate_experimental_retired_temporary(handle)
+    names = handle.mime_names()
+    records = {name: handle.read(name) for name in names}
+    committed = handle.read(registry.COMMITTED)
+    if (_validate_experimental_retired_temporary(handle) != staged
+            or handle.names() != {registry.COMMITTED} or handle.mime_names() != names
+            or handle.read(registry.COMMITTED) != committed
+            or any(handle.read(name) != item for name, item in records.items())):
+        raise MimeRecoveryError('候補復元の置換前に記録が変更されました')
+    record = {'schema': 1, 'kind': 'retired-restoration-replace-experiment',
+              'authorizes_replace': True,
+              'committed': {'sha256': hashlib.sha256(committed[0]).hexdigest(), 'identity': committed[1]},
+              'records': {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+                          for name, item in records.items()}}
+    handle.create(registry.MIME_RETIRED_REPLACE, _json(record))
+    return _observe_experimental_retired_replacement(handle)
+
+
+def _observe_experimental_retired_replacement(handle):
+    """Verify the experiment's journal and target on either side of rename."""
+    import candidate_default_probe
+    import candidate_desktop
+    if (not ALLOW_CANDIDATE_REMOVAL_EXPERIMENT or not handle.exclusive
+            or not handle.mime_recovery or not handle.mime_merge_recovery):
+        raise MimeRecoveryError('候補復元の置換実験は利用できません')
+    raw, marker = _load_json(handle, registry.MIME_RETIRED_REPLACE)
+    if (not isinstance(marker, dict) or set(marker) != {'schema', 'kind', 'authorizes_replace',
+                                                        'committed', 'records'}
+            or type(marker['schema']) is not int or marker['schema'] != 1
+            or marker['kind'] != 'retired-restoration-replace-experiment'
+            or marker['authorizes_replace'] is not True or not isinstance(marker['records'], dict)
+            or raw[0] != _json(marker)):
+        raise MimeRecoveryError('候補復元の置換記録が不正です')
+    names = handle.mime_names()
+    source_names = names - {registry.MIME_RETIRED_REPLACE}
+    if (set(marker['records']) != source_names or handle.names() != {registry.COMMITTED}
+            or registry.MIME_RETIRED_STAGE_CANCEL in names
+            or registry.MIME_RETIRED_CANCEL in names):
+        raise MimeRecoveryError('候補復元の置換記録の集合が一致しません')
+    records = {name: handle.read(name) for name in source_names}
+    committed = handle.read(registry.COMMITTED)
+    if (marker['committed'] != {'sha256': hashlib.sha256(committed[0]).hexdigest(), 'identity': committed[1]}
+            or marker['records'] != {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+                                      for name, item in records.items()}):
+        raise MimeRecoveryError('候補復元の置換元記録が変更されました')
+    try:
+        intent = json.loads(records[registry.MIME_RETIRED_APPLY_INTENT][0])
+        staged = json.loads(records[registry.MIME_RETIRED_STAGED][0])
+        removal = json.loads(records[registry.MIME_REMOVE_INTENT][0])
+        before = records[registry.MIME_RETIRED_CURRENT][0]
+        restored = records[registry.MIME_RETIRED_RESTORED][0]
+        _, snapshot, prepared = _prepared(handle)
+        original = None if prepared['before_absent'] else snapshot[0]
+        proposal = plan_candidate_restoration(original, records[registry.MIME_APPLIED][0], before, DESKTOP_ID)
+        if proposal.status != 'restore-target' or proposal.content != restored:
+            raise MimeRecoveryError('候補復元の置換内容が計画と一致しません')
+        _check_environment(prepared)
+        config = _open_target(prepared['target_directory'])
+        try:
+            apps = installation_paths.open_xdg_directory(removal['desktop_directory'])
+            try:
+                def check():
+                    _check_environment(prepared)
+                    _check_parent(config, prepared)
+                    installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+                    installation_paths.verify_xdg_directory_path(removal['desktop_directory'], apps)
+                    app_info = os.fstat(apps)
+                    if [app_info.st_dev, app_info.st_ino] != removal['desktop_parent_identity']:
+                        raise MimeRecoveryError('候補の親ディレクトリが変更されました')
+                    candidate_default_probe._desktop_sources_absent(
+                        config, (prepared['environment']['XDG_CURRENT_DESKTOP'] or '').split(':'))
+                    state = _observe_candidate_restoration_replacement(
+                        config, intent['temporary'], before, intent['before_identity'],
+                        restored, staged['temporary_identity'])
+                    if candidate_desktop._observe_retired_candidate(
+                            apps, DESKTOP_ID, removal['retired_name'], removal['candidate_identity'],
+                            removal['candidate_sha256']) != 'retired':
+                        raise MimeRecoveryError('候補が退避されていません')
+                    content = before if state == 'before-replace' else restored
+                    if not candidate_default_probe.candidate_preflight(content, removal['effective_id'], DESKTOP_ID):
+                        raise MimeRecoveryError('候補復元の既定維持を確認できません')
+                    return state
+                state = check()
+                if state == 'before-replace':
+                    class SourceView:
+                        def __getattr__(self, name):
+                            return getattr(handle, name)
+                        def mime_names(self):
+                            return handle.mime_names() - {registry.MIME_RETIRED_REPLACE}
+                    if _validate_experimental_retired_temporary(SourceView()) != records[registry.MIME_RETIRED_STAGED]:
+                        raise MimeRecoveryError('候補復元の置換元を再照合できません')
+                if (candidate_default_probe._query_effective() != removal['effective_id']
+                        or DESKTOP_ID in candidate_default_probe._query_associated()
+                        or check() != state or candidate_default_probe._query_effective() != removal['effective_id']
+                        or handle.mime_names() != names or handle.names() != {registry.COMMITTED}
+                        or handle.read(registry.MIME_RETIRED_REPLACE) != raw
+                        or handle.read(registry.COMMITTED) != committed
+                        or any(handle.read(name) != item for name, item in records.items())):
+                    raise MimeRecoveryError('候補復元の置換確認中に状態が変更されました')
+                return state
+            finally:
+                os.close(apps)
+        finally:
+            os.close(config)
+    except (KeyError, TypeError, ValueError, OSError, installation_paths.InstallationPathError,
+            candidate_desktop.CandidateDesktopError, candidate_default_probe.CandidateProbeError) as error:
+        raise MimeRecoveryError(f'候補復元の置換状態を確認できません: {error}') from error
+
+
+def _resume_experimental_retired_replacement(handle):
+    """Apply only the recorded experiment, or observe an already moved object."""
+    state = _observe_experimental_retired_replacement(handle)
+    if state == 'after-replace':
+        _, _, prepared = _prepared(handle)
+        config = _open_target(prepared['target_directory'])
+        try:
+            _check_parent(config, prepared)
+            installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+            os.fsync(config)
+        finally:
+            os.close(config)
+        if _observe_experimental_retired_replacement(handle) != state:
+            raise MimeRecoveryError('候補復元の置換後が変更されました')
+        return state
+    intent = json.loads(handle.read(registry.MIME_RETIRED_APPLY_INTENT)[0])
+    _, _, prepared = _prepared(handle)
+    config = _open_target(prepared['target_directory'])
+    try:
+        _check_parent(config, prepared)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+        if _observe_experimental_retired_replacement(handle) != 'before-replace':
+            raise MimeRecoveryError('候補復元の置換前の状態が変更されました')
+        os.replace(intent['temporary'], 'mimeapps.list', src_dir_fd=config, dst_dir_fd=config)
+        os.fsync(config)
+    finally:
+        os.close(config)
+    if _observe_experimental_retired_replacement(handle) != 'after-replace':
+        raise MimeRecoveryError('候補復元の置換後を確認できません')
+    return 'after-replace'
+
+
 def _cancel_experimental_retired_temporary(handle):
     """Journal cleanup of a verified staging file without touching the target."""
+    if registry.MIME_RETIRED_REPLACE in handle.mime_names():
+        raise MimeRecoveryError('候補復元の置換記録があるため取消せません')
     if (not ALLOW_CANDIDATE_REMOVAL_EXPERIMENT or not handle.exclusive
             or not handle.mime_recovery or not handle.mime_merge_recovery):
         raise MimeRecoveryError('候補復元の一時実体の取消しは利用できません')

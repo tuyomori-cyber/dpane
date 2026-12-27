@@ -11,7 +11,7 @@ import subprocess
 
 import installation_paths
 import mime_recovery
-from mime_restore_plan import MimePlanError, _locate_all, candidate_default_preflight
+from mime_restore_plan import MimePlanError, _locate_all, candidate_default_preflight, plan_default_guard
 
 
 class CandidateProbeError(ValueError):
@@ -113,8 +113,8 @@ def _query_associated():
     return value
 
 
-def observe(candidate_id):
-    """Return a preliminary read-only snapshot or refuse an unclear case."""
+def _observe(candidate_id, *, allow_guard_proposal=False):
+    """Return a preliminary snapshot; optionally accept a possible guard plan."""
     if (not isinstance(candidate_id, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*\.desktop', candidate_id)):
         raise CandidateProbeError('候補desktop IDが不正です')
     environment = mime_recovery._environment()
@@ -168,7 +168,13 @@ def observe(candidate_id):
                 or _query_effective() != effective):
             raise CandidateProbeError('既定値または設定が検査中に変わりました')
         if not candidate_preflight(config, effective, candidate_id):
-            raise CandidateProbeError('既定維持の必要条件を確認できません')
+            if not allow_guard_proposal:
+                raise CandidateProbeError('既定維持の必要条件を確認できません')
+            # This is only a proposal. No guard exists and the observation
+            # must never be used as authority to publish a candidate.
+            proposal = plan_default_guard(config, effective)
+            if not candidate_preflight(proposal, effective, candidate_id):
+                raise CandidateProbeError('保護設定の既定値を確認できません')
         return {'environment': environment, 'target_directory': target,
                 'parent_identity': [parent.st_dev, parent.st_ino], 'file_identity': identity,
                 'config': config, 'effective_id': effective, 'desktop_directory': desktop_path,
@@ -179,3 +185,20 @@ def observe(candidate_id):
     finally:
         os.close(desktop_directory)
         os.close(directory)
+
+
+def observe(candidate_id):
+    """Return the existing strict candidate preflight observation."""
+    return _observe(candidate_id)
+
+
+def _observe_guard_proposal(candidate_id):
+    """Observe a missing user default and return a read-only guard proposal."""
+    observed = _observe(candidate_id, allow_guard_proposal=True)
+    if candidate_preflight(observed['config'], observed['effective_id'], candidate_id):
+        raise CandidateProbeError('保護設定が不要な既定値です')
+    try:
+        proposal = plan_default_guard(observed['config'], observed['effective_id'])
+    except MimePlanError as error:
+        raise CandidateProbeError(f'保護設定を計画できません: {error}') from error
+    return observed, proposal
