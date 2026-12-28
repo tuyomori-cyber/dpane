@@ -28,6 +28,43 @@ def record(kind='install'):
 
 
 class OperationRecordTests(unittest.TestCase):
+    def test_maintenance_observation_binds_all_unchanged_fields(self):
+        source = record('mime-change')
+        source['mime_recovery'] = {'schema': 2, 'target_directory': '/home/test/.config',
+                                  'file_name': 'mimeapps.list', 'before_sha256': HASH,
+                                  'applied_sha256': 'b' * 64, 'metadata_sha256': 'c' * 64}
+        source['retained'] = {'0.9': inventory('old')}
+        raw = json.dumps(source, sort_keys=True).encode()
+        updated = dict(source, operation='update',
+                       contract=dict(source['contract'], version='1.1'),
+                       runtime_files=inventory('new'),
+                       retained={**source['retained'], '1.0': source['runtime_files']},
+                       previous={'sha256': operation.previous_digest(raw)})
+        pruned = dict(source, operation='prune', retained={},
+                      prune={'version': '0.9', 'files': inventory('old')},
+                      previous={'sha256': operation.previous_digest(raw)})
+        for candidate in (updated, pruned):
+            data = json.dumps(candidate, sort_keys=True).encode()
+            self.assertEqual(operation.observe_maintenance_transition(
+                raw, data, parent=PARENT, forwarder_dir=FORWARDER), candidate['operation'])
+            for field, value in (('config_directory', '/home/test/.config/other'),
+                                 ('mime_recovery', None), ('forwarder',
+                                  {'name': 'dpane', 'mode': 0o700, 'sha256': 'f' * 64}),
+                                 ('previous', {'sha256': HASH})):
+                altered = dict(candidate, **{field: value})
+                with self.subTest(operation=candidate['operation'], field=field), \
+                        self.assertRaises(operation.OperationRecordError):
+                    operation.observe_maintenance_transition(raw, json.dumps(altered).encode(),
+                                                             parent=PARENT, forwarder_dir=FORWARDER)
+        altered = copy.deepcopy(pruned)
+        altered['prune']['files'] = inventory('different')
+        with self.assertRaises(operation.OperationRecordError):
+            operation.observe_maintenance_transition(raw, json.dumps(altered).encode(),
+                                                     parent=PARENT, forwarder_dir=FORWARDER)
+        with self.assertRaises(operation.OperationRecordError):
+            operation.observe_maintenance_transition(raw + b' ', json.dumps(updated).encode(),
+                                                     parent=PARENT, forwarder_dir=FORWARDER)
+
     def test_parse_and_exact_previous_digest(self):
         value = record()
         data = json.dumps(value, sort_keys=True).encode()

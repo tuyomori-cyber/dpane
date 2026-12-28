@@ -442,7 +442,7 @@ def _validate_candidate(handle, *, prepared=False, after_config=None, after_iden
     expected_names = {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
     if (type(prepared) is not bool or type(metadata_ready) is not bool or type(active) is not bool
             or type(new_default) is not bool or type(verify_gio) is not bool or type(independent) is not bool
-            or (independent and verify_gio) or (metadata_ready and not after)
+            or (metadata_ready and not after)
             or (active and not metadata_ready) or (new_default and not active)):
         raise CandidateDesktopError('候補の検証状態が不正です')
     allowed_extra = {registry.MIME_DEFAULT_PREPARE, registry.MIME_DEFAULT_APPLIED,

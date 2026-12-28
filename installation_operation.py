@@ -205,3 +205,41 @@ def previous_digest(committed_bytes):
     if not isinstance(committed_bytes, bytes):
         raise OperationRecordError('確定記録が不正です')
     return hashlib.sha256(committed_bytes).hexdigest()
+
+
+def observe_maintenance_transition(source_bytes, successor_bytes, *, parent, forwarder_dir):
+    """Check an update/prune record pair without authorizing any filesystem change.
+
+    The caller must independently authenticate both records and the candidate,
+    settings and runtime state; syntactic lineage alone is not ownership proof.
+    """
+    source = parse(source_bytes, parent=parent, forwarder_dir=forwarder_dir)
+    successor = parse(successor_bytes, parent=parent, forwarder_dir=forwarder_dir)
+    if source['operation'] == 'uninstall' or successor['operation'] not in ('update', 'prune'):
+        raise OperationRecordError('更新または旧版整理の前後関係ではありません')
+    previous = {'sha256': previous_digest(source_bytes)}
+    if successor['operation'] == 'update':
+        try:
+            installation_contract.validate_update(source['contract'], successor['contract'])
+        except installation_contract.ContractError as error:
+            raise OperationRecordError('更新契約が一致しません') from error
+        version = successor['contract']['version']
+        retained = dict(source['retained'])
+        retained[source['contract']['version']] = source['runtime_files']
+        if version in retained:
+            raise OperationRecordError('更新先は稼働中または保持中の版です')
+        expected = dict(source, operation='update', contract=successor['contract'],
+                        runtime_files=successor['runtime_files'], retained=retained,
+                        prune=None, uninstall=None, previous=previous)
+    else:
+        detail = successor['prune']
+        version = detail['version']
+        if source['retained'].get(version) != detail['files']:
+            raise OperationRecordError('削除対象が元の保持版と一致しません')
+        retained = dict(source['retained'])
+        del retained[version]
+        expected = dict(source, operation='prune', retained=retained, prune=detail,
+                        uninstall=None, previous=previous)
+    if successor != expected:
+        raise OperationRecordError('更新または旧版整理の記録の前後関係が一致しません')
+    return successor['operation']
