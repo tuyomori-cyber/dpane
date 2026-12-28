@@ -1101,6 +1101,25 @@ class FormalInstallationTests(unittest.TestCase):
                 patch.object(mime_recovery, 'ALLOW_CANDIDATE_REMOVAL_EXPERIMENT', True):
             installer = installation_install.FormalInstaller(self.payload, self.entry)
             installer.install_basic('1.0')
+            if default_draft == 'update-prune-guard':
+                self._candidate('1.1')
+                installer.update('1.1')
+                installer.register_candidate(_experimental_guard=True)
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    names = handle.names() | handle.mime_names() | handle.menu_names()
+                    records = {name: handle.read(name) for name in names}
+                config_before = target.read_bytes()
+                self._candidate('1.2')
+                with self.assertRaises(installation_install.InstallationError):
+                    installer.update('1.2')
+                with self.assertRaises(installation_install.InstallationError):
+                    installer.prune('1.0')
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    self.assertEqual(handle.names() | handle.mime_names() | handle.menu_names(), names)
+                    self.assertEqual({name: handle.read(name) for name in names}, records)
+                self.assertEqual(target.read_bytes(), config_before)
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                return
             if default_draft == 'explicit-driver':
                 installer.register_candidate()
                 target.write_bytes(target.read_bytes() + b'text/css=explicit-change.desktop;\n')
@@ -1960,6 +1979,9 @@ class FormalInstallationTests(unittest.TestCase):
 
     def test_guarded_candidate_registration_driver(self):
         self._guarded_candidate_desktop(False, default_draft='registration-driver')
+
+    def test_guarded_candidate_blocks_update_and_prune_without_changes(self):
+        self._guarded_candidate_desktop(False, default_draft='update-prune-guard')
 
     def test_explicit_default_driver_preserves_unrelated_changes(self):
         self._guarded_candidate_desktop(True, default_draft='explicit-driver')
