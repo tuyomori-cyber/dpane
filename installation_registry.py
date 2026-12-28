@@ -82,6 +82,37 @@ MIME_GUARD_DEFAULT_SOURCE = 'mime-guard-default-source-v1.snapshot'
 MIME_GUARD_DEFAULT_INTENT = 'mime-guard-default-intent-v1.json'
 MIME_GUARD_DEFAULT_ACTIVE = 'mime-guard-default-active-v1.json'
 MIME_GUARD_DEFAULT_RESTORE = 'mime-guard-default-restore-v1.json'
+MIME_GUARD_DEFAULT_DRAFT = 'mime-guard-default-draft-v1.json'
+MIME_GUARD_DEFAULT_CURRENT = 'mime-guard-default-current-v1.snapshot'
+MIME_GUARD_DEFAULT_PROPOSED = 'mime-guard-default-proposed-v1.snapshot'
+MIME_GUARD_DEFAULT_APPLY_INTENT = 'mime-guard-default-apply-intent-v1.json'
+MIME_GUARD_DEFAULT_STAGED = 'mime-guard-default-staged-v1.json'
+MIME_GUARD_DEFAULT_REPLACE = 'mime-guard-default-replace-v1.json'
+MIME_GUARD_DEFAULT_UNDO_DRAFT = 'mime-guard-default-undo-draft-v1.json'
+MIME_GUARD_DEFAULT_UNDO_CURRENT = 'mime-guard-default-undo-current-v1.snapshot'
+MIME_GUARD_DEFAULT_UNDO_PROPOSED = 'mime-guard-default-undo-proposed-v1.snapshot'
+MIME_GUARD_DEFAULT_UNDO_INTENT = 'mime-guard-default-undo-intent-v1.json'
+MIME_GUARD_DEFAULT_UNDO_STAGED = 'mime-guard-default-undo-staged-v1.json'
+MIME_GUARD_DEFAULT_UNDO_REPLACE = 'mime-guard-default-undo-replace-v1.json'
+MIME_GUARD_DEFAULT_CANCEL = 'mime-guard-default-cancel-v1.json'
+MIME_GUARD_DEFAULT_UNDO_CANCEL = 'mime-guard-default-undo-cancel-v1.json'
+MIME_GUARD_DEFAULT_STAGE_CANCEL = 'mime-guard-default-stage-cancel-v1.json'
+MIME_GUARD_DEFAULT_UNDO_STAGE_CANCEL = 'mime-guard-default-undo-stage-cancel-v1.json'
+MIME_GUARD_DEFAULT_REPLACE_CANCEL = 'mime-guard-default-replace-cancel-v1.json'
+MIME_GUARD_DEFAULT_UNDO_REPLACE_CANCEL = 'mime-guard-default-undo-replace-cancel-v1.json'
+MIME_GUARD_ANCHOR_A = 'mime-guard-anchor-a-v1.json'
+MIME_GUARD_ANCHOR_B = 'mime-guard-anchor-b-v1.json'
+MIME_GUARD_REARM_PLAN = 'mime-guard-rearm-plan-v1.json'
+MIME_GUARD_REARM_STAGED = 'mime-guard-rearm-staged-v1.json'
+MIME_GUARD_ANCHORS = frozenset({MIME_GUARD_ANCHOR_A, MIME_GUARD_ANCHOR_B})
+MIME_GUARD_REARM_RECORDS = MIME_GUARD_ANCHORS | {MIME_GUARD_REARM_PLAN, MIME_GUARD_REARM_STAGED}
+MIME_GUARD_DEFAULT_UNDO_RECORDS = frozenset({MIME_GUARD_DEFAULT_UNDO_DRAFT, MIME_GUARD_DEFAULT_UNDO_CURRENT,
+                                             MIME_GUARD_DEFAULT_UNDO_PROPOSED})
+MIME_GUARD_DEFAULT_DRAFT_RECORDS = frozenset({MIME_GUARD_DEFAULT_DRAFT, MIME_GUARD_DEFAULT_CURRENT,
+                                              MIME_GUARD_DEFAULT_PROPOSED})
+MIME_GUARD_DEFAULT_MERGED_RECORDS = (MIME_GUARD_DEFAULT_DRAFT_RECORDS | MIME_GUARD_DEFAULT_UNDO_RECORDS |
+    {MIME_GUARD_DEFAULT_APPLY_INTENT, MIME_GUARD_DEFAULT_STAGED, MIME_GUARD_DEFAULT_REPLACE,
+     MIME_GUARD_DEFAULT_UNDO_INTENT, MIME_GUARD_DEFAULT_UNDO_STAGED, MIME_GUARD_DEFAULT_UNDO_REPLACE})
 MIME_GUARD_REMOVE_SOURCE = 'mime-guard-remove-source-v1.snapshot'
 MIME_GUARD_REMOVE_INTENT = 'mime-guard-remove-intent-v1.json'
 MIME_GUARD_RELEASE_PLAN = 'mime-guard-release-plan-v1.json'
@@ -91,13 +122,15 @@ MIME_GUARD_RELEASE_INTENT = 'mime-guard-release-intent-v1.json'
 MIME_GUARD_RELEASE_STAGED = 'mime-guard-release-staged-v1.json'
 MIME_GUARD_RELEASE_ACTIVE = 'mime-guard-release-active-v1.json'
 MIME_GUARD_RELEASE_CANCEL = 'mime-guard-release-cancel-v1.json'
+MIME_GUARD_RELEASE_DRAFT_CANCEL = 'mime-guard-release-draft-cancel-v1.json'
 MIME_GUARD_FINALIZE = 'mime-guard-finalize-v1.json'
 MIME_GUARD_RELEASE_PLAN_RECORDS = frozenset({MIME_GUARD_RELEASE_PLAN, MIME_GUARD_RELEASE_CURRENT,
                                              MIME_GUARD_RELEASE_RESULT})
 MIME_GUARD_RELEASE_RECORDS = MIME_GUARD_RELEASE_PLAN_RECORDS | {MIME_GUARD_RELEASE_INTENT,
                                                                MIME_GUARD_RELEASE_STAGED,
                                                                MIME_GUARD_RELEASE_ACTIVE,
-                                                               MIME_GUARD_RELEASE_CANCEL}
+                                                               MIME_GUARD_RELEASE_CANCEL,
+                                                               MIME_GUARD_RELEASE_DRAFT_CANCEL}
 MIME_GUARD_DRAFT_RECORDS = frozenset({MIME_GUARD_PLAN, MIME_GUARD_BEFORE, MIME_GUARD_PLANNED})
 MIME_GUARD_RECORDS = MIME_GUARD_DRAFT_RECORDS | {MIME_GUARD_CANCEL, MIME_GUARD_INTENT,
                                                 MIME_GUARD_STAGED, MIME_GUARD_PUBLISH, MIME_GUARD_STAGE_CANCEL,
@@ -105,7 +138,13 @@ MIME_GUARD_RECORDS = MIME_GUARD_DRAFT_RECORDS | {MIME_GUARD_CANCEL, MIME_GUARD_I
                                                 MIME_GUARD_DEFAULT_SOURCE, MIME_GUARD_DEFAULT_INTENT,
                                                 MIME_GUARD_DEFAULT_ACTIVE, MIME_GUARD_DEFAULT_RESTORE,
                                                 MIME_GUARD_REMOVE_SOURCE, MIME_GUARD_REMOVE_INTENT,
-                                                MIME_GUARD_FINALIZE} | MIME_GUARD_RELEASE_RECORDS
+                                                MIME_GUARD_FINALIZE, MIME_GUARD_DEFAULT_APPLY_INTENT,
+                                                MIME_GUARD_DEFAULT_STAGED, MIME_GUARD_DEFAULT_REPLACE,
+                                                MIME_GUARD_DEFAULT_UNDO_INTENT, MIME_GUARD_DEFAULT_UNDO_STAGED,
+                                                MIME_GUARD_DEFAULT_UNDO_REPLACE, MIME_GUARD_DEFAULT_CANCEL,
+                                                MIME_GUARD_DEFAULT_UNDO_CANCEL, MIME_GUARD_DEFAULT_STAGE_CANCEL,
+                                                MIME_GUARD_DEFAULT_UNDO_STAGE_CANCEL, MIME_GUARD_DEFAULT_REPLACE_CANCEL,
+                                                MIME_GUARD_DEFAULT_UNDO_REPLACE_CANCEL} | MIME_GUARD_RELEASE_RECORDS | MIME_GUARD_DEFAULT_DRAFT_RECORDS | MIME_GUARD_DEFAULT_UNDO_RECORDS | MIME_GUARD_REARM_RECORDS
 MIME_MERGE_DRAFT_RECORDS = frozenset({MIME_MERGE_INTENT, MIME_MERGE_CURRENT, MIME_MERGE_RESTORED})
 MIME_RETIRED_PLAN_RECORDS = frozenset({MIME_RETIRED_PLAN, MIME_RETIRED_CURRENT, MIME_RETIRED_RESTORED})
 MIME_RETIRED_ALL_RECORDS = MIME_RETIRED_PLAN_RECORDS | {MIME_RETIRED_CANCEL, MIME_RETIRED_APPLY_INTENT,

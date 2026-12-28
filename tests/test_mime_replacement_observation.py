@@ -89,6 +89,31 @@ class MimeReplacementObservationTests(unittest.TestCase):
                 self.fd, self.temporary.name, self.before, self.before_identity, self.restored,
                 self.restored_identity, allow_before_unrelated=True)
 
+    def test_after_replace_accepts_only_recorded_future_temporary(self):
+        future = self.root / ('.dpane-mime-restore-' + 'b' * 32)
+        future.write_bytes(b'next')
+        future.chmod(0o600)
+        info = future.stat()
+        allowed = (future.name, b'next', [info.st_dev, info.st_ino, info.st_mode & 0o777])
+        with self.assertRaises(mime_recovery.MimeRecoveryError):
+            mime_recovery._observe_candidate_restoration_replacement(
+                self.fd, self.temporary.name, self.before, self.before_identity, self.restored,
+                self.restored_identity, allowed_after_temporary=allowed)
+        future.unlink()
+        os.replace(self.temporary, self.target)
+        future.write_bytes(b'next')
+        future.chmod(0o600)
+        info = future.stat()
+        allowed = (future.name, b'next', [info.st_dev, info.st_ino, info.st_mode & 0o777])
+        self.assertEqual(mime_recovery._observe_candidate_restoration_replacement(
+            self.fd, self.temporary.name, self.before, self.before_identity, self.restored,
+            self.restored_identity, allowed_after_temporary=allowed), 'after-replace')
+        future.write_bytes(b'other')
+        with self.assertRaises(mime_recovery.MimeRecoveryError):
+            mime_recovery._observe_candidate_restoration_replacement(
+                self.fd, self.temporary.name, self.before, self.before_identity, self.restored,
+                self.restored_identity, allowed_after_temporary=allowed)
+
 
 class GuardedDefaultReplacementObservationTests(unittest.TestCase):
     def test_change_and_restore_verify_plan_and_identity_without_writes(self):

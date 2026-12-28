@@ -264,7 +264,7 @@ class FormalInstaller:
                 menu_registration.MenuError, InstallationError) as error:
             raise InstallationError(f'基本導入のメニュー登録を停止しました: {error}') from error
 
-    def register_candidate(self):
+    def register_candidate(self, *, _experimental_guard=False):
         """Explicitly register or resume a directory candidate for an installed app."""
         import candidate_desktop
         import menu_registration
@@ -274,6 +274,23 @@ class FormalInstaller:
         base = {installation_registry.MIME_BEFORE, installation_registry.MIME_PREPARE,
                 installation_registry.MIME_APPLIED}
         try:
+            if _experimental_guard:
+                if not mime_recovery.ALLOW_GUARD_EXPERIMENT:
+                    raise InstallationError('保護付き候補登録の実験は利用できません')
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    self._verify_menu(handle)
+                    if not handle.menu_names():
+                        raise InstallationError('候補登録には基本導入のメニューが必要です')
+                    menu_registration.verify(handle)
+                    if (handle.mime_names() & (installation_registry.MIME_GUARD_ANCHORS |
+                            {installation_registry.MIME_GUARD_ASSOC_ACTIVE, installation_registry.MIME_GUARD_DEFAULT_DRAFT})
+                            and installation_registry.MIME_METADATA in handle.mime_names()):
+                        _, current = mime_recovery._record(handle)
+                        if isinstance(current.get('mime_recovery'), dict):
+                            mime_recovery._validate_experimental_guarded_ready(handle)
+                            return
+                    mime_recovery._resume_guarded_candidate_experiment(handle)
+                return
             for _ in range(8):
                 action = None
                 with installation_registry.acquire(mime_recovery=True) as handle:
@@ -831,19 +848,25 @@ class FormalInstaller:
             os.close(forwarder_fd)
             os.close(parent_fd)
 
-    def uninstall(self):
+    def uninstall(self, *, _experimental_guard=False):
         """Restore the candidate and remove only the recorded installation."""
         import mime_recovery
         import menu_registration
         layout = installation_paths.release_layout()
         restored = False
         try:
-            with installation_registry.acquire(mime_recovery=True, menu_recovery=True) as handle:
+            if _experimental_guard and (not mime_recovery.ALLOW_GUARD_EXPERIMENT
+                                        or not mime_recovery.ALLOW_CANDIDATE_REMOVAL_EXPERIMENT):
+                raise InstallationError('保護付き候補撤去の実験は利用できません')
+            with installation_registry.acquire(mime_recovery=True, menu_recovery=True,
+                                               mime_merge_recovery=_experimental_guard) as handle:
                 if handle.names() & {installation_registry.CANDIDATE_PENDING,
                                      installation_registry.CANDIDATE_CANCEL}:
                     self._uninstall_candidate_pending_locked(handle, layout)
                     return 'no-candidate'
-                if handle.names() != {installation_registry.COMMITTED}:
+                if (handle.names() != {installation_registry.COMMITTED}
+                        and not (_experimental_guard and installation_registry.MIME_GUARD_FINALIZE in handle.mime_names()
+                                 and handle.names() == {installation_registry.COMMITTED, installation_registry.PENDING})):
                     raise InstallationError('未完了または不明な操作記録があります')
                 parent_fd = installation_paths.open_release_directory(layout.parent)
                 try:
@@ -864,9 +887,14 @@ class FormalInstaller:
                         raise InstallationError('メニュー操作の未完了記録があります')
                     if handle.mime_names():
                         mime_recovery._require_enabled()
-                        if not mime_recovery._is_candidate_journal(handle):
+                        if (not mime_recovery._is_candidate_journal(handle)
+                                and not (_experimental_guard and
+                                         installation_registry.MIME_GUARD_FINALIZE in handle.mime_names())):
                             raise InstallationError('候補取消しの記録を確認できません')
-                        mime_recovery._restore_candidate(handle)
+                        if _experimental_guard:
+                            mime_recovery._resume_guarded_candidate_removal_experiment(handle)
+                        else:
+                            mime_recovery._restore_candidate(handle)
                         restored = True
                     committed = handle.read(installation_registry.COMMITTED)
                     old = installation_operation.parse(committed[0], parent=layout.parent,

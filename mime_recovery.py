@@ -191,7 +191,7 @@ def _file_identity(fd):
 
 def _observe_candidate_restoration_replacement(fd, temporary, before, before_identity,
                                                restored, restored_identity, *, allow_after_unrelated=False,
-                                               allow_before_unrelated=False):
+                                               allow_before_unrelated=False, allowed_after_temporary=None):
     """Identify two rename states without authorizing replacement or cleanup.
 
     The caller must authenticate both snapshots, identities, parent and
@@ -224,10 +224,14 @@ def _observe_candidate_restoration_replacement(fd, temporary, before, before_ide
         return data, identity
     try:
         names = {name for name in os.listdir(fd) if name.startswith('.dpane-mime-')}
-        if names - {temporary}:
+        allowed_names = {temporary}
+        if allowed_after_temporary is not None:
+            _reject_temporaries(fd, allowed=allowed_after_temporary)
+            allowed_names.add(allowed_after_temporary[0])
+        if names - allowed_names:
             raise MimeRecoveryError('不明なMIME一時ファイルがあります')
         target, staged = read('mimeapps.list'), read(temporary)
-        if (target is not None and target[1] == before_identity and staged == (restored, restored_identity)
+        if (allowed_after_temporary is None and target is not None and target[1] == before_identity and staged == (restored, restored_identity)
                 and (target[0] == before or (allow_before_unrelated
                      and _directory_target_lines(target[0]) == _directory_target_lines(before)))):
             state = 'before-replace'
@@ -259,14 +263,15 @@ def _observe_candidate_restoration_replacement(fd, temporary, before, before_ide
 
 def _observe_guarded_default_replacement(fd, temporary, associated, before, after,
                                          before_identity, after_identity, *, restore=False,
-                                         default_applied=None):
+                                         default_applied=None, allow_after_unrelated=False,
+                                         allow_before_unrelated=False, allowed_after_temporary=None):
     """Check a guarded default plan and its rename state; authorize no writes.
 
     Journal, parent, candidate, higher priority settings and GIO must be
-    authenticated separately by the caller. No unrelated change is accepted
-    during the observed replacement.
+    authenticated separately by the caller. The optional relaxed observation
+    is for replanning after replacement, not permission to perform a write.
     """
-    if type(restore) is not bool:
+    if type(restore) is not bool or type(allow_after_unrelated) is not bool or type(allow_before_unrelated) is not bool:
         raise MimeRecoveryError('保護付き既定変更の操作が不正です')
     try:
         if restore:
@@ -280,7 +285,9 @@ def _observe_guarded_default_replacement(fd, temporary, associated, before, afte
         if proposal.status != expected_status or proposal.content != after:
             raise MimeRecoveryError('保護付き既定変更の置換予定が一致しません')
         return _observe_candidate_restoration_replacement(
-            fd, temporary, before, before_identity, after, after_identity)
+            fd, temporary, before, before_identity, after, after_identity,
+            allow_after_unrelated=allow_after_unrelated, allow_before_unrelated=allow_before_unrelated,
+            allowed_after_temporary=allowed_after_temporary)
     except MimePlanError as error:
         raise MimeRecoveryError(f'保護付き既定変更の置換予定が不正です: {error}') from error
 
@@ -763,12 +770,16 @@ def _stage_experimental_guarded_association(handle):
     return _observe_experimental_guarded_association(handle)
 
 
-def _observe_experimental_guarded_association(handle, *, allow_unrelated=False):
+def _observe_experimental_guarded_association(handle, *, allow_unrelated=False, allowed_temporary=None,
+                                              _rearmed_identity=None):
     """Observe an association before or after its separately journalled apply."""
     import candidate_desktop
     if (type(allow_unrelated) is not bool or not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
             or not handle.mime_merge_recovery or handle.names() != {registry.COMMITTED}):
         raise MimeRecoveryError('保護付き候補の関連付け実験は利用できません')
+    if (_rearmed_identity is not None and (not allow_unrelated or not isinstance(_rearmed_identity, list)
+            or len(_rearmed_identity) != 3 or any(type(part) is not int or part < 0 for part in _rearmed_identity))):
+        raise MimeRecoveryError('保護付き候補の再利用実体が不正です')
     guard = (registry.MIME_GUARD_DRAFT_RECORDS |
              {registry.MIME_GUARD_INTENT, registry.MIME_GUARD_STAGED, registry.MIME_GUARD_PUBLISH})
     desktop = {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
@@ -851,13 +862,15 @@ def _observe_experimental_guarded_association(handle, *, allow_unrelated=False):
                                     applied_identity=identity, planned=True)
                 or metadata_raw[0] != _json(metadata) or record['mime_recovery'] != _reference(metadata)):
             raise MimeRecoveryError('保護付き候補の確定記録が一致しません')
+        if _rearmed_identity is not None:
+            identity = _rearmed_identity
         candidate_config = planned
         if allow_unrelated:
             config = _open_target(prepared['target_directory'])
             try:
                 _check_parent(config, prepared)
                 installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
-                _reject_temporaries(config)
+                _reject_temporaries(config, allowed=allowed_temporary)
                 candidate_config = _read(config)
                 if (candidate_config is None or _file_identity(config) != identity
                         or _directory_target_lines(candidate_config) != _directory_target_lines(planned)):
@@ -906,6 +919,1187 @@ def _resume_experimental_guarded_association(handle):
         apply_planned(_candidate_registration=True, _separate_candidate=True, _experimental_handle=CandidateView())
         state = _observe_experimental_guarded_association(handle)
     return state
+
+
+def _observe_unguarded_candidate(handle, *, allowed_temporary=None, rearmed_identity=None):
+    """Authenticate an explicit-default candidate before a target-key plan."""
+    import candidate_desktop
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery or handle.names() != {registry.COMMITTED}
+            or handle.mime_names() != registry.MIME_RECORDS | {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}):
+        raise MimeRecoveryError('明示既定の候補状態を確認できません')
+    committed, record = _record(handle)
+    _, _, prepared = _prepared(handle)
+    metadata_raw, metadata = _load_json(handle, registry.MIME_METADATA)
+    applied = handle.read(registry.MIME_APPLIED)
+    saved_identity = metadata.get('applied_identity') if isinstance(metadata, dict) else None
+    if (not isinstance(saved_identity, list) or len(saved_identity) != 3
+            or any(type(part) is not int or part < 0 for part in saved_identity)
+            or metadata_raw[0] != _json(metadata)
+            or metadata != dict(prepared, applied_sha256=hashlib.sha256(applied[0]).hexdigest(),
+                                applied_identity=saved_identity, planned=True)
+            or record['operation'] not in ('mime-change', 'update', 'prune')
+            or record['mime_recovery'] != _reference(metadata)):
+        raise MimeRecoveryError('明示既定の候補記録が一致しません')
+    identity = saved_identity if rearmed_identity is None else rearmed_identity
+    if (not isinstance(identity, list) or len(identity) != 3
+            or any(type(part) is not int or part < 0 for part in identity)):
+        raise MimeRecoveryError('明示既定の候補設定の実体が不正です')
+    names = handle.mime_names()
+    records = {name: handle.read(name) for name in names}
+    config = _open_target(prepared['target_directory'])
+    try:
+        _check_environment(prepared)
+        _check_parent(config, prepared)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+        _reject_temporaries(config, allowed=allowed_temporary)
+        current = _read(config)
+        if (current is None or _file_identity(config) != identity
+                or _directory_target_lines(current) != _directory_target_lines(applied[0])):
+            raise MimeRecoveryError('明示既定の候補設定が変更されました')
+        candidate_desktop._validate_candidate(handle, after_config=current, after_identity=identity,
+                                              metadata_ready=True, active=True)
+        if (handle.names() != {registry.COMMITTED} or handle.mime_names() != names
+                or handle.read(registry.COMMITTED) != committed or _read(config) != current
+                or _file_identity(config) != identity
+                or any(handle.read(name) != item for name, item in records.items())):
+            raise MimeRecoveryError('明示既定の候補検査中に状態が変更されました')
+        return 'applied'
+    finally:
+        os.close(config)
+
+
+def _validate_guarded_candidate_anchor(handle, anchor_name, *, allowed_temporary=None):
+    """Validate a compacted candidate identity against its original guard."""
+    if anchor_name not in registry.MIME_GUARD_ANCHORS:
+        raise MimeRecoveryError('保護付き候補の再利用記録名が不正です')
+    raw, value = _load_json(handle, anchor_name)
+    if (not isinstance(value, dict) or set(value) != {'schema', 'kind', 'committed', 'base_records', 'target_identity'}
+            or type(value['schema']) is not int or value['schema'] != 1 or value['kind'] != 'guarded-candidate-anchor'
+            or raw[0] != _json(value) or not isinstance(value['base_records'], dict)):
+        raise MimeRecoveryError('保護付き候補の再利用記録が不正です')
+    committed = handle.read(registry.COMMITTED)
+    base = set(value['base_records'])
+    if not base <= handle.mime_names():
+        raise MimeRecoveryError('保護付き候補の再利用元記録が不足しています')
+    records = {name: handle.read(name) for name in base}
+    if (value['committed'] != {'sha256': hashlib.sha256(committed[0]).hexdigest(), 'identity': committed[1]}
+            or value['base_records'] != {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+                                         for name, item in records.items()}):
+        raise MimeRecoveryError('保護付き候補の再利用元記録が変更されました')
+    class BaseView:
+        def __getattr__(self, item):
+            return getattr(handle, item)
+        def mime_names(self):
+            return handle.mime_names() & base
+    if registry.MIME_GUARD_ASSOC_INTENT in base:
+        observed = _observe_experimental_guarded_association(BaseView(), allow_unrelated=True,
+                     allowed_temporary=allowed_temporary, _rearmed_identity=value['target_identity'])
+    else:
+        observed = _observe_unguarded_candidate(BaseView(), allowed_temporary=allowed_temporary,
+                                                rearmed_identity=value['target_identity'])
+    if (observed != 'applied'
+            or handle.read(anchor_name) != raw or handle.read(registry.COMMITTED) != committed
+            or any(handle.read(name) != item for name, item in records.items())):
+        raise MimeRecoveryError('保護付き候補の再利用状態が変更されました')
+    return raw, value
+
+
+def _observe_guarded_candidate_base(handle, *, allowed_temporary=None):
+    anchors = handle.mime_names() & registry.MIME_GUARD_ANCHORS
+    if not anchors:
+        if registry.MIME_GUARD_ASSOC_INTENT in handle.mime_names():
+            return _observe_experimental_guarded_association(handle, allow_unrelated=True,
+                                                              allowed_temporary=allowed_temporary)
+        return _observe_unguarded_candidate(handle, allowed_temporary=allowed_temporary)
+    if len(anchors) != 1:
+        raise MimeRecoveryError('保護付き候補の再利用状態を確認できません')
+    anchor = next(iter(anchors))
+    _, value = _validate_guarded_candidate_anchor(handle, anchor, allowed_temporary=allowed_temporary)
+    if handle.mime_names() != set(value['base_records']) | {anchor}:
+        raise MimeRecoveryError('保護付き候補の再利用記録に未完了の状態があります')
+    return 'applied'
+
+
+def _resume_guarded_candidate_experiment(handle):
+    """Drive a guarded candidate registration under the experimental lock."""
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery):
+        raise MimeRecoveryError('保護付き候補登録の実験は利用できません')
+    guard = registry.MIME_GUARD_DRAFT_RECORDS
+    desktop = {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
+    published = guard | {registry.MIME_GUARD_INTENT, registry.MIME_GUARD_STAGED, registry.MIME_GUARD_PUBLISH}
+    for _ in range(12):
+        names = handle.mime_names()
+        if not names:
+            _stage_experimental_guard_draft(handle)
+        elif names in [set((registry.MIME_GUARD_PLAN, registry.MIME_GUARD_BEFORE,
+                            registry.MIME_GUARD_PLANNED)[:i]) for i in range(1, 4)]:
+            _resume_experimental_guard_draft(handle)
+            _stage_experimental_guard_intent(handle)
+        elif names == guard | {registry.MIME_GUARD_INTENT}:
+            _stage_experimental_guard_temporary(handle)
+        elif names in (guard | {registry.MIME_GUARD_INTENT, registry.MIME_GUARD_STAGED}, published):
+            if names == published and _observe_experimental_guard_application(handle) == 'published':
+                _experimental_guarded_candidate_step(handle)
+            else:
+                _publish_experimental_guard(handle)
+        elif names in (published | {registry.DESKTOP_PREPARE}, published | desktop):
+            if _experimental_guarded_candidate_step(handle) == 'created':
+                _stage_experimental_guarded_association(handle)
+        elif registry.MIME_GUARD_ASSOC_INTENT in names:
+            if _resume_experimental_guarded_association(handle) == 'applied':
+                return 'applied'
+        else:
+            raise MimeRecoveryError('保護付き候補登録の途中状態を自動再開できません')
+    raise MimeRecoveryError('保護付き候補登録の実験が未完了です')
+
+
+def _guarded_default_draft_evidence(handle, *, allowed_temporary=None):
+    """Observe a change proposal over an authenticated guarded candidate."""
+    if _observe_guarded_candidate_base(handle, allowed_temporary=allowed_temporary) != 'applied':
+        raise MimeRecoveryError('保護付き候補の関連付けが未完成です')
+    names = handle.mime_names()
+    if names & registry.MIME_GUARD_DEFAULT_DRAFT_RECORDS:
+        raise MimeRecoveryError('保護付き既定変更の案が既にあります')
+    records = {name: handle.read(name) for name in names}
+    committed = handle.read(registry.COMMITTED)
+    _, _, prepared = _prepared(handle)
+    config = _open_target(prepared['target_directory'])
+    try:
+        _check_environment(prepared)
+        _check_parent(config, prepared)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+        _reject_temporaries(config, allowed=allowed_temporary)
+        current = _read(config)
+        identity = _file_identity(config)
+        proposal = plan_guarded_default_change(records[registry.MIME_APPLIED][0], current, DESKTOP_ID)
+        if (proposal.status != 'change-target' or proposal.content == current
+                or _observe_guarded_candidate_base(handle, allowed_temporary=allowed_temporary) != 'applied'
+                or _read(config) != current or _file_identity(config) != identity
+                or handle.names() != {registry.COMMITTED} or handle.mime_names() != names
+                or handle.read(registry.COMMITTED) != committed
+                or any(handle.read(name) != item for name, item in records.items())):
+            raise MimeRecoveryError('保護付き既定変更の案または記録が変更されました')
+        value = {'schema': 1, 'kind': 'guarded-default-change-draft', 'authorizes_write': False,
+                 'committed_sha256': hashlib.sha256(committed[0]).hexdigest(), 'committed_identity': committed[1],
+                 'records': {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+                             for name, item in records.items()},
+                 'current_identity': identity, 'current_sha256': hashlib.sha256(current).hexdigest(),
+                 'proposed_sha256': hashlib.sha256(proposal.content).hexdigest()}
+        return _json(value), current, proposal.content
+    except (OSError, MimePlanError, installation_paths.InstallationPathError) as error:
+        raise MimeRecoveryError(f'保護付き既定変更の案を確認できません: {error}') from error
+    finally:
+        os.close(config)
+
+
+def _resume_guarded_default_draft(handle, *, allowed_temporary=None):
+    """Complete an unchanged prefix of a draft; authorize no setting writes."""
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery):
+        raise MimeRecoveryError('保護付き既定変更の案は利用できません')
+    order = (registry.MIME_GUARD_DEFAULT_DRAFT, registry.MIME_GUARD_DEFAULT_CURRENT,
+             registry.MIME_GUARD_DEFAULT_PROPOSED)
+    class SourceView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - registry.MIME_GUARD_DEFAULT_DRAFT_RECORDS
+    initial = handle.mime_names() & registry.MIME_GUARD_DEFAULT_DRAFT_RECORDS
+    if initial not in [set(order[:i]) for i in range(1, len(order) + 1)]:
+        raise MimeRecoveryError('保護付き既定変更の案の作成順序が一致しません')
+    for index in range(len(initial), len(order) + 1):
+        names = handle.mime_names()
+        if names & registry.MIME_GUARD_DEFAULT_DRAFT_RECORDS != set(order[:index]):
+            raise MimeRecoveryError('保護付き既定変更の案の作成順序が変更されました')
+        saved = {name: handle.read(name) for name in order[:index]}
+        fresh = _guarded_default_draft_evidence(SourceView(), allowed_temporary=allowed_temporary)
+        if (any(saved[name][0] != fresh[position] for position, name in enumerate(order[:index]))
+                or handle.mime_names() != names or any(handle.read(name) != item for name, item in saved.items())):
+            raise MimeRecoveryError('保護付き既定変更の案と現在の状態が一致しません')
+        if index < len(order):
+            handle.create(order[index], fresh[index])
+    return fresh
+
+
+def _stage_guarded_default_draft(handle):
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery or handle.mime_names() & registry.MIME_GUARD_DEFAULT_DRAFT_RECORDS):
+        raise MimeRecoveryError('保護付き既定変更の案を開始できません')
+    evidence, _, _ = _guarded_default_draft_evidence(handle)
+    handle.create(registry.MIME_GUARD_DEFAULT_DRAFT, evidence)
+    return _resume_guarded_default_draft(handle)
+
+
+def _guarded_default_apply_intent(handle, temporary, *, allowed_temporary=None):
+    """Build a non-authorizing intent for an unchanged complete draft."""
+    if not isinstance(temporary, str) or not re.fullmatch(r'\.dpane-mime-restore-[0-9a-f]{32}', temporary):
+        raise MimeRecoveryError('保護付き既定変更の一時名が不正です')
+    names = handle.mime_names()
+    if not registry.MIME_GUARD_DEFAULT_DRAFT_RECORDS <= names:
+        raise MimeRecoveryError('保護付き既定変更の案が未完成です')
+    draft = _resume_guarded_default_draft(handle, allowed_temporary=allowed_temporary)
+    if (allowed_temporary is not None and
+            (not isinstance(allowed_temporary, tuple) or len(allowed_temporary) != 3
+             or allowed_temporary[0] != temporary or allowed_temporary[1] != draft[2])):
+        raise MimeRecoveryError('保護付き既定変更の一時実体が予定と一致しません')
+    records = {name: handle.read(name) for name in names}
+    committed = handle.read(registry.COMMITTED)
+    if (_resume_guarded_default_draft(handle, allowed_temporary=allowed_temporary) != draft or handle.mime_names() != names
+            or handle.read(registry.COMMITTED) != committed
+            or any(handle.read(name) != item for name, item in records.items())):
+        raise MimeRecoveryError('保護付き既定変更の適用案が変更されました')
+    return _json({'schema': 1, 'kind': 'guarded-default-change-apply-intent', 'authorizes_write': False,
+                  'temporary': temporary,
+                  'committed_sha256': hashlib.sha256(committed[0]).hexdigest(), 'committed_identity': committed[1],
+                  'records': {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+                              for name, item in records.items()}})
+
+
+def _validate_guarded_default_apply_intent(handle, *, allowed_temporary=None):
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery):
+        raise MimeRecoveryError('保護付き既定変更の適用案は利用できません')
+    name = registry.MIME_GUARD_DEFAULT_APPLY_INTENT
+    saved, value = _load_json(handle, name)
+    if not isinstance(value, dict) or saved[0] != _json(value):
+        raise MimeRecoveryError('保護付き既定変更の適用案が不正です')
+    class SourceView:
+        def __getattr__(self, item):
+            return getattr(handle, item)
+        def mime_names(self):
+            return handle.mime_names() - {name}
+    names = handle.mime_names()
+    if (_guarded_default_apply_intent(SourceView(), value.get('temporary'), allowed_temporary=allowed_temporary) != saved[0]
+            or handle.mime_names() != names or handle.read(name) != saved):
+        raise MimeRecoveryError('保護付き既定変更の適用案が変更されました')
+    return saved
+
+
+def _stage_guarded_default_apply_intent(handle):
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery or registry.MIME_GUARD_DEFAULT_APPLY_INTENT in handle.mime_names()):
+        raise MimeRecoveryError('保護付き既定変更の適用案を開始できません')
+    intent = _guarded_default_apply_intent(handle, '.dpane-mime-restore-' + secrets.token_hex(16))
+    handle.create(registry.MIME_GUARD_DEFAULT_APPLY_INTENT, intent)
+    return _validate_guarded_default_apply_intent(handle)
+
+
+def _stage_guarded_default_temporary(handle):
+    """Create and record an experimental temporary; never replace the target."""
+    intent = _validate_guarded_default_apply_intent(handle)
+    if registry.MIME_GUARD_DEFAULT_STAGED in handle.mime_names():
+        raise MimeRecoveryError('保護付き既定変更の一時実体は記録済みです')
+    value = json.loads(intent[0])
+    draft = json.loads(handle.read(registry.MIME_GUARD_DEFAULT_DRAFT)[0])
+    proposed = handle.read(registry.MIME_GUARD_DEFAULT_PROPOSED)[0]
+    _, _, prepared = _prepared(handle)
+    config = _open_target(prepared['target_directory'])
+    try:
+        _check_parent(config, prepared)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+        _reject_temporaries(config)
+        if _validate_guarded_default_apply_intent(handle) != intent:
+            raise MimeRecoveryError('保護付き既定変更の適用案が変更されました')
+        fd = os.open(value['temporary'], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=config)
+        try:
+            os.fchmod(fd, draft['current_identity'][2])
+            data = memoryview(proposed)
+            while data:
+                written = os.write(fd, data)
+                if written <= 0:
+                    raise MimeRecoveryError('保護付き既定変更の一時実体を書込めません')
+                data = data[written:]
+            os.fsync(fd)
+            info = os.fstat(fd)
+            identity = [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)]
+        finally:
+            os.close(fd)
+        os.fsync(config)
+        if identity[:2] == draft['current_identity'][:2]:
+            raise MimeRecoveryError('保護付き既定変更の実体が変更前と一致しています')
+        allowed = (value['temporary'], proposed, identity)
+        if _validate_guarded_default_apply_intent(handle, allowed_temporary=allowed) != intent:
+            raise MimeRecoveryError('保護付き既定変更の一時実体作成中に状態が変更されました')
+        staged = {'schema': 1, 'kind': 'guarded-default-change-staged', 'authorizes_write': False,
+                  'intent_sha256': hashlib.sha256(intent[0]).hexdigest(), 'intent_identity': intent[1],
+                  'temporary_identity': identity}
+        handle.create(registry.MIME_GUARD_DEFAULT_STAGED, _json(staged))
+        return _validate_guarded_default_temporary(handle)
+    finally:
+        os.close(config)
+
+
+def _validate_guarded_default_temporary(handle):
+    name = registry.MIME_GUARD_DEFAULT_STAGED
+    staged, value = _load_json(handle, name)
+    intent = handle.read(registry.MIME_GUARD_DEFAULT_APPLY_INTENT)
+    intent_value = json.loads(intent[0])
+    identity = value.get('temporary_identity') if isinstance(value, dict) else None
+    expected = {'schema': 1, 'kind': 'guarded-default-change-staged', 'authorizes_write': False,
+                'intent_sha256': hashlib.sha256(intent[0]).hexdigest(), 'intent_identity': intent[1],
+                'temporary_identity': identity}
+    if value != expected or staged[0] != _json(expected):
+        raise MimeRecoveryError('保護付き既定変更の一時実体記録が不正です')
+    proposed = handle.read(registry.MIME_GUARD_DEFAULT_PROPOSED)[0]
+    class SourceView:
+        def __getattr__(self, item):
+            return getattr(handle, item)
+        def mime_names(self):
+            return handle.mime_names() - {name}
+    names = handle.mime_names()
+    if (_validate_guarded_default_apply_intent(SourceView(),
+            allowed_temporary=(intent_value.get('temporary'), proposed, identity)) != intent
+            or handle.mime_names() != names or handle.read(name) != staged):
+        raise MimeRecoveryError('保護付き既定変更の一時実体が変更されました')
+    return staged
+
+
+def _stage_guarded_default_replace(handle):
+    """Bind an experimental replacement authority to all existing records."""
+    name = registry.MIME_GUARD_DEFAULT_REPLACE
+    if name in handle.mime_names():
+        raise MimeRecoveryError('保護付き既定変更の置換記録が既にあります')
+    staged = _validate_guarded_default_temporary(handle)
+    names = handle.mime_names()
+    records = {item: handle.read(item) for item in names}
+    committed = handle.read(registry.COMMITTED)
+    if (_validate_guarded_default_temporary(handle) != staged or handle.mime_names() != names
+            or handle.read(registry.COMMITTED) != committed
+            or any(handle.read(item) != value for item, value in records.items())):
+        raise MimeRecoveryError('保護付き既定変更の置換前に記録が変更されました')
+    value = {'schema': 1, 'kind': 'guarded-default-change-replace', 'authorizes_replace': True,
+             'committed': {'sha256': hashlib.sha256(committed[0]).hexdigest(), 'identity': committed[1]},
+             'records': {item: {'sha256': hashlib.sha256(raw[0]).hexdigest(), 'identity': raw[1]}
+                         for item, raw in records.items()}}
+    handle.create(name, _json(value))
+    return _observe_guarded_default_replace(handle)
+
+
+def _observe_guarded_default_replace(handle, *, allow_after_unrelated=False, allow_before_unrelated=False,
+                                     allowed_after_temporary=None):
+    """Authenticate and observe either side of the experimental rename."""
+    import candidate_desktop
+    if (type(allow_after_unrelated) is not bool or type(allow_before_unrelated) is not bool
+            or not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery or handle.names() != {registry.COMMITTED}):
+        raise MimeRecoveryError('保護付き既定変更の置換実験は利用できません')
+    name = registry.MIME_GUARD_DEFAULT_REPLACE
+    raw, marker = _load_json(handle, name)
+    names = handle.mime_names()
+    source_names = names - {name}
+    committed = handle.read(registry.COMMITTED)
+    records = {item: handle.read(item) for item in source_names}
+    expected = {'schema': 1, 'kind': 'guarded-default-change-replace', 'authorizes_replace': True,
+                'committed': {'sha256': hashlib.sha256(committed[0]).hexdigest(), 'identity': committed[1]},
+                'records': {item: {'sha256': hashlib.sha256(value[0]).hexdigest(), 'identity': value[1]}
+                            for item, value in records.items()}}
+    if marker != expected or raw[0] != _json(expected):
+        raise MimeRecoveryError('保護付き既定変更の置換記録が一致しません')
+    try:
+        draft = json.loads(records[registry.MIME_GUARD_DEFAULT_DRAFT][0])
+        intent = json.loads(records[registry.MIME_GUARD_DEFAULT_APPLY_INTENT][0])
+        staged = json.loads(records[registry.MIME_GUARD_DEFAULT_STAGED][0])
+        before = records[registry.MIME_GUARD_DEFAULT_CURRENT][0]
+        after = records[registry.MIME_GUARD_DEFAULT_PROPOSED][0]
+        associated = records[registry.MIME_APPLIED][0]
+        _, _, prepared = _prepared(handle)
+        class CandidateView:
+            def __getattr__(self, item):
+                return getattr(handle, item)
+            def mime_names(self):
+                return handle.mime_names() - registry.MIME_GUARD_RECORDS
+        class SourceView:
+            def __getattr__(self, item):
+                return getattr(handle, item)
+            def mime_names(self):
+                return handle.mime_names() - {name}
+        config = _open_target(prepared['target_directory'])
+        try:
+            def check():
+                _check_environment(prepared)
+                _check_parent(config, prepared)
+                installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+                state = _observe_guarded_default_replacement(config, intent['temporary'], associated, before, after,
+                                                            draft['current_identity'], staged['temporary_identity'],
+                                                            allow_after_unrelated=allow_after_unrelated,
+                                                            allow_before_unrelated=allow_before_unrelated,
+                                                            allowed_after_temporary=allowed_after_temporary)
+                if state == 'before-replace':
+                    if allow_before_unrelated:
+                        _validate_guarded_default_cancel_source(SourceView(), staged=True)
+                    elif _validate_guarded_default_temporary(SourceView()) != records[registry.MIME_GUARD_DEFAULT_STAGED]:
+                        raise MimeRecoveryError('保護付き既定変更の置換元が一致しません')
+                else:
+                    current = _read(config) if allow_after_unrelated else after
+                    candidate_desktop._validate_candidate(CandidateView(), after_config=current,
+                        after_identity=staged['temporary_identity'], metadata_ready=True, active=True, new_default=True)
+                return state
+            state = check()
+            if (check() != state or handle.names() != {registry.COMMITTED} or handle.mime_names() != names
+                    or handle.read(name) != raw or handle.read(registry.COMMITTED) != committed
+                    or any(handle.read(item) != value for item, value in records.items())):
+                raise MimeRecoveryError('保護付き既定変更の置換確認中に状態が変更されました')
+            return state
+        finally:
+            os.close(config)
+    except (KeyError, TypeError, ValueError, OSError, installation_paths.InstallationPathError) as error:
+        raise MimeRecoveryError(f'保護付き既定変更の置換状態を確認できません: {error}') from error
+
+
+def _resume_guarded_default_replace(handle):
+    state = _observe_guarded_default_replace(handle)
+    _, _, prepared = _prepared(handle)
+    config = _open_target(prepared['target_directory'])
+    try:
+        _check_parent(config, prepared)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+        if state == 'before-replace':
+            intent = json.loads(handle.read(registry.MIME_GUARD_DEFAULT_APPLY_INTENT)[0])
+            if _observe_guarded_default_replace(handle) != state:
+                raise MimeRecoveryError('保護付き既定変更の置換前に状態が変更されました')
+            os.replace(intent['temporary'], 'mimeapps.list', src_dir_fd=config, dst_dir_fd=config)
+        os.fsync(config)
+    finally:
+        os.close(config)
+    if _observe_guarded_default_replace(handle) != 'after-replace':
+        raise MimeRecoveryError('保護付き既定変更の置換後を確認できません')
+    return 'after-replace'
+
+
+def _guarded_default_undo_evidence(handle, *, allowed_temporary=None):
+    """Build an undo proposal over a validated, applied experimental change."""
+    if _observe_guarded_default_replace(handle, allow_after_unrelated=True, allowed_after_temporary=allowed_temporary) != 'after-replace':
+        raise MimeRecoveryError('保護付き既定変更が未適用です')
+    names = handle.mime_names()
+    records = {item: handle.read(item) for item in names}
+    committed = handle.read(registry.COMMITTED)
+    _, _, prepared = _prepared(handle)
+    config = _open_target(prepared['target_directory'])
+    try:
+        _check_environment(prepared)
+        _check_parent(config, prepared)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+        _reject_temporaries(config, allowed=allowed_temporary)
+        current = _read(config)
+        identity = _file_identity(config)
+        proposal = plan_guarded_default_restore(records[registry.MIME_GUARD_DEFAULT_CURRENT][0],
+                    records[registry.MIME_GUARD_DEFAULT_PROPOSED][0], current, DESKTOP_ID)
+        if (proposal.status != 'restore-target' or proposal.content == current
+                or _observe_guarded_default_replace(handle, allow_after_unrelated=True, allowed_after_temporary=allowed_temporary) != 'after-replace'
+                or _read(config) != current or _file_identity(config) != identity
+                or handle.names() != {registry.COMMITTED} or handle.mime_names() != names
+                or handle.read(registry.COMMITTED) != committed
+                or any(handle.read(item) != value for item, value in records.items())):
+            raise MimeRecoveryError('保護付き既定解除の案または記録が変更されました')
+        value = {'schema': 1, 'kind': 'guarded-default-undo-draft', 'authorizes_write': False,
+                 'committed_sha256': hashlib.sha256(committed[0]).hexdigest(), 'committed_identity': committed[1],
+                 'records': {item: {'sha256': hashlib.sha256(raw[0]).hexdigest(), 'identity': raw[1]}
+                             for item, raw in records.items()},
+                 'current_identity': identity, 'current_sha256': hashlib.sha256(current).hexdigest(),
+                 'proposed_sha256': hashlib.sha256(proposal.content).hexdigest()}
+        return _json(value), current, proposal.content
+    except (OSError, MimePlanError, installation_paths.InstallationPathError) as error:
+        raise MimeRecoveryError(f'保護付き既定解除の案を確認できません: {error}') from error
+    finally:
+        os.close(config)
+
+
+def _resume_guarded_default_undo_draft(handle, *, allowed_temporary=None):
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery):
+        raise MimeRecoveryError('保護付き既定解除の案は利用できません')
+    order = (registry.MIME_GUARD_DEFAULT_UNDO_DRAFT, registry.MIME_GUARD_DEFAULT_UNDO_CURRENT,
+             registry.MIME_GUARD_DEFAULT_UNDO_PROPOSED)
+    class SourceView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - registry.MIME_GUARD_DEFAULT_UNDO_RECORDS
+    initial = handle.mime_names() & registry.MIME_GUARD_DEFAULT_UNDO_RECORDS
+    if initial not in [set(order[:i]) for i in range(1, len(order) + 1)]:
+        raise MimeRecoveryError('保護付き既定解除の案の作成順序が一致しません')
+    for index in range(len(initial), len(order) + 1):
+        names = handle.mime_names()
+        if names & registry.MIME_GUARD_DEFAULT_UNDO_RECORDS != set(order[:index]):
+            raise MimeRecoveryError('保護付き既定解除の案の作成順序が変更されました')
+        saved = {name: handle.read(name) for name in order[:index]}
+        fresh = _guarded_default_undo_evidence(SourceView(), allowed_temporary=allowed_temporary)
+        if (any(saved[name][0] != fresh[position] for position, name in enumerate(order[:index]))
+                or handle.mime_names() != names or any(handle.read(name) != item for name, item in saved.items())):
+            raise MimeRecoveryError('保護付き既定解除の案と現在の状態が一致しません')
+        if index < len(order):
+            handle.create(order[index], fresh[index])
+    return fresh
+
+
+def _stage_guarded_default_undo_draft(handle):
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery or handle.mime_names() & registry.MIME_GUARD_DEFAULT_UNDO_RECORDS):
+        raise MimeRecoveryError('保護付き既定解除の案を開始できません')
+    evidence, _, _ = _guarded_default_undo_evidence(handle)
+    handle.create(registry.MIME_GUARD_DEFAULT_UNDO_DRAFT, evidence)
+    return _resume_guarded_default_undo_draft(handle)
+
+
+def _cancel_guarded_default_draft(handle, *, undo=False):
+    """Cancel a non-authorizing draft in a recorded, restartable order."""
+    if (type(undo) is not bool or not ALLOW_GUARD_EXPERIMENT or not handle.exclusive
+            or not handle.mime_recovery or not handle.mime_merge_recovery):
+        raise MimeRecoveryError('保護付き既定変更の案の取消しは利用できません')
+    if undo:
+        order = (registry.MIME_GUARD_DEFAULT_UNDO_DRAFT, registry.MIME_GUARD_DEFAULT_UNDO_CURRENT,
+                 registry.MIME_GUARD_DEFAULT_UNDO_PROPOSED)
+        marker = registry.MIME_GUARD_DEFAULT_UNDO_CANCEL
+        later = {registry.MIME_GUARD_DEFAULT_UNDO_INTENT, registry.MIME_GUARD_DEFAULT_UNDO_STAGED,
+                 registry.MIME_GUARD_DEFAULT_UNDO_REPLACE}
+        evidence = _guarded_default_undo_evidence
+        kind = 'guarded-default-undo-cancel'
+    else:
+        order = (registry.MIME_GUARD_DEFAULT_DRAFT, registry.MIME_GUARD_DEFAULT_CURRENT,
+                 registry.MIME_GUARD_DEFAULT_PROPOSED)
+        marker = registry.MIME_GUARD_DEFAULT_CANCEL
+        later = {registry.MIME_GUARD_DEFAULT_APPLY_INTENT, registry.MIME_GUARD_DEFAULT_STAGED,
+                 registry.MIME_GUARD_DEFAULT_REPLACE}
+        evidence = _guarded_default_draft_evidence
+        kind = 'guarded-default-change-cancel'
+    if handle.mime_names() & later:
+        raise MimeRecoveryError('適用予定または一時実体があるため案を取消せません')
+    class SourceView:
+        def __getattr__(self, item):
+            return getattr(handle, item)
+        def mime_names(self):
+            return handle.mime_names() - set(order) - {marker}
+    def same_source(old, fresh):
+        if not isinstance(old, dict) or not isinstance(fresh, dict) or set(old) != set(fresh):
+            return False
+        changed = {'current_sha256', 'proposed_sha256'}
+        return ({key: value for key, value in old.items() if key not in changed}
+                == {key: value for key, value in fresh.items() if key not in changed})
+    names = handle.mime_names()
+    if marker not in names:
+        present = names & set(order)
+        if present not in [set(order[:index]) for index in range(1, len(order) + 1)]:
+            raise MimeRecoveryError('保護付き既定変更の案の作成順序が不正です')
+        saved = {name: handle.read(name) for name in present}
+        raw, draft = _load_json(handle, order[0])
+        fresh = evidence(SourceView())
+        if (raw != saved[order[0]] or raw[0] != _json(draft)
+                or not same_source(draft, json.loads(fresh[0])) or handle.mime_names() != names
+                or any(handle.read(name) != item for name, item in saved.items())):
+            raise MimeRecoveryError('保護付き既定変更の案の取消し元が一致しません')
+        if order[1] in present:
+            current = saved[order[1]][0]
+            if undo:
+                proposal = plan_guarded_default_restore(handle.read(registry.MIME_GUARD_DEFAULT_CURRENT)[0],
+                           handle.read(registry.MIME_GUARD_DEFAULT_PROPOSED)[0], current, DESKTOP_ID)
+                status = 'restore-target'
+            else:
+                proposal = plan_guarded_default_change(handle.read(registry.MIME_APPLIED)[0], current, DESKTOP_ID)
+                status = 'change-target'
+            if (hashlib.sha256(current).hexdigest() != draft['current_sha256'] or proposal.status != status
+                    or hashlib.sha256(proposal.content).hexdigest() != draft['proposed_sha256']
+                    or (order[2] in present and saved[order[2]][0] != proposal.content)):
+                raise MimeRecoveryError('保護付き既定変更の取消し対象が一致しません')
+        value = {'schema': 1, 'kind': kind, 'draft': draft,
+                 'records': {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+                             for name, item in saved.items()}}
+        handle.create(marker, _json(value))
+    raw, value = _load_json(handle, marker)
+    if (not isinstance(value, dict) or set(value) != {'schema', 'kind', 'draft', 'records'}
+            or type(value['schema']) is not int or value['schema'] != 1 or value['kind'] != kind
+            or raw[0] != _json(value) or not isinstance(value['draft'], dict)
+            or not isinstance(value['records'], dict)):
+        raise MimeRecoveryError('保護付き既定変更の取消し記録が不正です')
+    initial = set(value['records'])
+    if initial not in [set(order[:index]) for index in range(1, len(order) + 1)]:
+        raise MimeRecoveryError('保護付き既定変更の取消し対象が不正です')
+    reverse = tuple(name for name in reversed(order) if name in initial)
+    expected_hash = {order[0]: hashlib.sha256(_json(value['draft'])).hexdigest(),
+                     order[1]: value['draft'].get('current_sha256'), order[2]: value['draft'].get('proposed_sha256')}
+    for name, item in value['records'].items():
+        if (not isinstance(item, dict) or set(item) != {'sha256', 'identity'}
+                or item['sha256'] != expected_hash[name] or not isinstance(item['identity'], list)
+                or len(item['identity']) != 2 or any(type(part) is not int or part < 0 for part in item['identity'])
+                or not isinstance(item['sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', item['sha256'])):
+            raise MimeRecoveryError('保護付き既定変更の取消し対象の識別が不正です')
+    def verify():
+        present = handle.mime_names() & set(order)
+        if (present not in [set(reverse[index:]) for index in range(len(reverse) + 1)]
+                or handle.read(marker) != raw or handle.mime_names() & later):
+            raise MimeRecoveryError('保護付き既定変更の取消し順序が不正です')
+        if not same_source(value['draft'], json.loads(evidence(SourceView())[0])):
+            raise MimeRecoveryError('保護付き既定変更の取消し中に状態が変更されました')
+        for name in present:
+            item = handle.read(name)
+            if (item[1] != value['records'][name]['identity']
+                    or hashlib.sha256(item[0]).hexdigest() != value['records'][name]['sha256']):
+                raise MimeRecoveryError('保護付き既定変更の取消し対象が変更されました')
+        return present
+    for name in reverse:
+        if name in verify():
+            os.unlink(name, dir_fd=handle.registry)
+            os.fsync(handle.registry)
+    if verify():
+        raise MimeRecoveryError('保護付き既定変更の案の取消しが未完了です')
+    os.unlink(marker, dir_fd=handle.registry)
+    os.fsync(handle.registry)
+    handle.validate()
+
+
+def _guarded_default_undo_intent(handle, temporary, *, allowed_temporary=None):
+    if not isinstance(temporary, str) or not re.fullmatch(r'\.dpane-mime-restore-[0-9a-f]{32}', temporary):
+        raise MimeRecoveryError('保護付き既定解除の一時名が不正です')
+    names = handle.mime_names()
+    if not registry.MIME_GUARD_DEFAULT_UNDO_RECORDS <= names:
+        raise MimeRecoveryError('保護付き既定解除の案が未完成です')
+    draft = _resume_guarded_default_undo_draft(handle, allowed_temporary=allowed_temporary)
+    if (allowed_temporary is not None and
+            (not isinstance(allowed_temporary, tuple) or len(allowed_temporary) != 3
+             or allowed_temporary[0] != temporary or allowed_temporary[1] != draft[2])):
+        raise MimeRecoveryError('保護付き既定解除の一時実体が予定と一致しません')
+    records = {name: handle.read(name) for name in names}
+    committed = handle.read(registry.COMMITTED)
+    if (_resume_guarded_default_undo_draft(handle, allowed_temporary=allowed_temporary) != draft
+            or handle.mime_names() != names or handle.read(registry.COMMITTED) != committed
+            or any(handle.read(name) != item for name, item in records.items())):
+        raise MimeRecoveryError('保護付き既定解除の適用案が変更されました')
+    return _json({'schema': 1, 'kind': 'guarded-default-undo-intent', 'authorizes_write': False,
+                  'temporary': temporary, 'committed_sha256': hashlib.sha256(committed[0]).hexdigest(),
+                  'committed_identity': committed[1],
+                  'records': {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+                              for name, item in records.items()}})
+
+
+def _validate_guarded_default_undo_intent(handle, *, allowed_temporary=None):
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery):
+        raise MimeRecoveryError('保護付き既定解除の適用案は利用できません')
+    name = registry.MIME_GUARD_DEFAULT_UNDO_INTENT
+    saved, value = _load_json(handle, name)
+    if not isinstance(value, dict) or saved[0] != _json(value):
+        raise MimeRecoveryError('保護付き既定解除の適用案が不正です')
+    class SourceView:
+        def __getattr__(self, item):
+            return getattr(handle, item)
+        def mime_names(self):
+            return handle.mime_names() - {name}
+    names = handle.mime_names()
+    if (_guarded_default_undo_intent(SourceView(), value.get('temporary'), allowed_temporary=allowed_temporary) != saved[0]
+            or handle.mime_names() != names or handle.read(name) != saved):
+        raise MimeRecoveryError('保護付き既定解除の適用案が変更されました')
+    return saved
+
+
+def _stage_guarded_default_undo_intent(handle):
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery or registry.MIME_GUARD_DEFAULT_UNDO_INTENT in handle.mime_names()):
+        raise MimeRecoveryError('保護付き既定解除の適用案を開始できません')
+    intent = _guarded_default_undo_intent(handle, '.dpane-mime-restore-' + secrets.token_hex(16))
+    handle.create(registry.MIME_GUARD_DEFAULT_UNDO_INTENT, intent)
+    return _validate_guarded_default_undo_intent(handle)
+
+
+def _stage_guarded_default_undo_temporary(handle):
+    intent = _validate_guarded_default_undo_intent(handle)
+    if registry.MIME_GUARD_DEFAULT_UNDO_STAGED in handle.mime_names():
+        raise MimeRecoveryError('保護付き既定解除の一時実体は記録済みです')
+    value = json.loads(intent[0])
+    draft = json.loads(handle.read(registry.MIME_GUARD_DEFAULT_UNDO_DRAFT)[0])
+    proposed = handle.read(registry.MIME_GUARD_DEFAULT_UNDO_PROPOSED)[0]
+    _, _, prepared = _prepared(handle)
+    config = _open_target(prepared['target_directory'])
+    try:
+        _check_parent(config, prepared)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+        _reject_temporaries(config)
+        if _validate_guarded_default_undo_intent(handle) != intent:
+            raise MimeRecoveryError('保護付き既定解除の適用案が変更されました')
+        fd = os.open(value['temporary'], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=config)
+        try:
+            os.fchmod(fd, draft['current_identity'][2])
+            data = memoryview(proposed)
+            while data:
+                written = os.write(fd, data)
+                if written <= 0:
+                    raise MimeRecoveryError('保護付き既定解除の一時実体を書込めません')
+                data = data[written:]
+            os.fsync(fd)
+            info = os.fstat(fd)
+            identity = [info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)]
+        finally:
+            os.close(fd)
+        os.fsync(config)
+        if identity[:2] == draft['current_identity'][:2]:
+            raise MimeRecoveryError('保護付き既定解除の実体が変更前と一致しています')
+        allowed = (value['temporary'], proposed, identity)
+        if _validate_guarded_default_undo_intent(handle, allowed_temporary=allowed) != intent:
+            raise MimeRecoveryError('保護付き既定解除の一時実体作成中に状態が変更されました')
+        staged = {'schema': 1, 'kind': 'guarded-default-undo-staged', 'authorizes_write': False,
+                  'intent_sha256': hashlib.sha256(intent[0]).hexdigest(), 'intent_identity': intent[1],
+                  'temporary_identity': identity}
+        handle.create(registry.MIME_GUARD_DEFAULT_UNDO_STAGED, _json(staged))
+        return _validate_guarded_default_undo_temporary(handle)
+    finally:
+        os.close(config)
+
+
+def _validate_guarded_default_undo_temporary(handle):
+    name = registry.MIME_GUARD_DEFAULT_UNDO_STAGED
+    staged, value = _load_json(handle, name)
+    intent = handle.read(registry.MIME_GUARD_DEFAULT_UNDO_INTENT)
+    intent_value = json.loads(intent[0])
+    identity = value.get('temporary_identity') if isinstance(value, dict) else None
+    expected = {'schema': 1, 'kind': 'guarded-default-undo-staged', 'authorizes_write': False,
+                'intent_sha256': hashlib.sha256(intent[0]).hexdigest(), 'intent_identity': intent[1],
+                'temporary_identity': identity}
+    if value != expected or staged[0] != _json(expected):
+        raise MimeRecoveryError('保護付き既定解除の一時実体記録が不正です')
+    proposed = handle.read(registry.MIME_GUARD_DEFAULT_UNDO_PROPOSED)[0]
+    class SourceView:
+        def __getattr__(self, item):
+            return getattr(handle, item)
+        def mime_names(self):
+            return handle.mime_names() - {name}
+    names = handle.mime_names()
+    if (_validate_guarded_default_undo_intent(SourceView(),
+            allowed_temporary=(intent_value.get('temporary'), proposed, identity)) != intent
+            or handle.mime_names() != names or handle.read(name) != staged):
+        raise MimeRecoveryError('保護付き既定解除の一時実体が変更されました')
+    return staged
+
+
+def _validate_guarded_default_cancel_source(handle, *, undo=False, staged=False):
+    """Validate an old proposal against a fresh target without authorizing writes."""
+    if (type(undo) is not bool or type(staged) is not bool or not ALLOW_GUARD_EXPERIMENT
+            or not handle.exclusive or not handle.mime_recovery or not handle.mime_merge_recovery):
+        raise MimeRecoveryError('保護付き既定変更の取消し元は利用できません')
+    if undo:
+        draft_names = registry.MIME_GUARD_DEFAULT_UNDO_RECORDS
+        draft_name, current_name, proposed_name = (registry.MIME_GUARD_DEFAULT_UNDO_DRAFT,
+            registry.MIME_GUARD_DEFAULT_UNDO_CURRENT, registry.MIME_GUARD_DEFAULT_UNDO_PROPOSED)
+        intent_name, staged_name = registry.MIME_GUARD_DEFAULT_UNDO_INTENT, registry.MIME_GUARD_DEFAULT_UNDO_STAGED
+        marker, replace = registry.MIME_GUARD_DEFAULT_UNDO_STAGE_CANCEL, registry.MIME_GUARD_DEFAULT_UNDO_REPLACE
+        evidence, intent_kind, staged_kind = (_guarded_default_undo_evidence, 'guarded-default-undo-intent',
+                                               'guarded-default-undo-staged')
+    else:
+        draft_names = registry.MIME_GUARD_DEFAULT_DRAFT_RECORDS
+        draft_name, current_name, proposed_name = (registry.MIME_GUARD_DEFAULT_DRAFT,
+            registry.MIME_GUARD_DEFAULT_CURRENT, registry.MIME_GUARD_DEFAULT_PROPOSED)
+        intent_name, staged_name = registry.MIME_GUARD_DEFAULT_APPLY_INTENT, registry.MIME_GUARD_DEFAULT_STAGED
+        marker, replace = registry.MIME_GUARD_DEFAULT_STAGE_CANCEL, registry.MIME_GUARD_DEFAULT_REPLACE
+        evidence, intent_kind, staged_kind = (_guarded_default_draft_evidence, 'guarded-default-change-apply-intent',
+                                               'guarded-default-change-staged')
+    names = handle.mime_names()
+    if (replace in names or not draft_names | {intent_name} <= names
+            or (staged_name in names) != staged):
+        raise MimeRecoveryError('保護付き既定変更の取消し元が未完成です')
+    records = {name: handle.read(name) for name in names - {intent_name, staged_name, marker}}
+    committed = handle.read(registry.COMMITTED)
+    draft_raw, draft = _load_json(handle, draft_name)
+    intent_raw, intent = _load_json(handle, intent_name)
+    if not isinstance(draft, dict) or not isinstance(intent, dict) or draft_raw[0] != _json(draft):
+        raise MimeRecoveryError('保護付き既定変更の取消し元記録が不正です')
+    temporary = intent.get('temporary')
+    if not isinstance(temporary, str) or not re.fullmatch(r'\.dpane-mime-restore-[0-9a-f]{32}', temporary):
+        raise MimeRecoveryError('保護付き既定変更の一時名が不正です')
+    expected_intent = {'schema': 1, 'kind': intent_kind, 'authorizes_write': False, 'temporary': temporary,
+                       'committed_sha256': hashlib.sha256(committed[0]).hexdigest(), 'committed_identity': committed[1],
+                       'records': {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+                                   for name, item in records.items()}}
+    if intent != expected_intent or intent_raw[0] != _json(expected_intent):
+        raise MimeRecoveryError('保護付き既定変更の適用案が一致しません')
+    prior, proposed = records[current_name][0], records[proposed_name][0]
+    if undo:
+        proposal = plan_guarded_default_restore(records[registry.MIME_GUARD_DEFAULT_CURRENT][0],
+                   records[registry.MIME_GUARD_DEFAULT_PROPOSED][0], prior, DESKTOP_ID)
+        status = 'restore-target'
+    else:
+        proposal = plan_guarded_default_change(records[registry.MIME_APPLIED][0], prior, DESKTOP_ID)
+        status = 'change-target'
+    if (proposal.status != status or proposal.content != proposed
+            or draft.get('current_sha256') != hashlib.sha256(prior).hexdigest()
+            or draft.get('proposed_sha256') != hashlib.sha256(proposed).hexdigest()):
+        raise MimeRecoveryError('保護付き既定変更の保存済み案が一致しません')
+    allowed = None
+    if staged:
+        staged_raw, staged_value = _load_json(handle, staged_name)
+        identity = staged_value.get('temporary_identity') if isinstance(staged_value, dict) else None
+        expected_staged = {'schema': 1, 'kind': staged_kind, 'authorizes_write': False,
+                           'intent_sha256': hashlib.sha256(intent_raw[0]).hexdigest(),
+                           'intent_identity': intent_raw[1], 'temporary_identity': identity}
+        if staged_value != expected_staged or staged_raw[0] != _json(expected_staged):
+            raise MimeRecoveryError('保護付き既定変更の一時実体記録が一致しません')
+        allowed = (temporary, proposed, identity)
+    class SourceView:
+        def __getattr__(self, item):
+            return getattr(handle, item)
+        def mime_names(self):
+            return handle.mime_names() - draft_names - {intent_name, staged_name, marker}
+    fresh = json.loads(evidence(SourceView(), allowed_temporary=allowed)[0])
+    ignored = {'current_sha256', 'proposed_sha256'}
+    if (set(draft) != set(fresh)
+            or {key: value for key, value in draft.items() if key not in ignored}
+               != {key: value for key, value in fresh.items() if key not in ignored}
+            or handle.names() != {registry.COMMITTED} or handle.mime_names() != names
+            or handle.read(registry.COMMITTED) != committed or handle.read(intent_name) != intent_raw
+            or any(handle.read(name) != item for name, item in records.items())
+            or (staged and handle.read(staged_name) != staged_raw)):
+        raise MimeRecoveryError('保護付き既定変更の取消し元が変更されました')
+    return intent_raw
+
+
+def _cancel_guarded_default_temporary(handle, *, undo=False):
+    """Cancel only an intact staged object, with restartable cleanup."""
+    if (type(undo) is not bool or not ALLOW_GUARD_EXPERIMENT or not handle.exclusive
+            or not handle.mime_recovery or not handle.mime_merge_recovery):
+        raise MimeRecoveryError('保護付き既定変更の一時実体の取消しは利用できません')
+    if undo:
+        intent_name, staged_name = registry.MIME_GUARD_DEFAULT_UNDO_INTENT, registry.MIME_GUARD_DEFAULT_UNDO_STAGED
+        marker, replace = registry.MIME_GUARD_DEFAULT_UNDO_STAGE_CANCEL, registry.MIME_GUARD_DEFAULT_UNDO_REPLACE
+        kind = 'guarded-default-undo-stage-cancel'
+    else:
+        intent_name, staged_name = registry.MIME_GUARD_DEFAULT_APPLY_INTENT, registry.MIME_GUARD_DEFAULT_STAGED
+        marker, replace = registry.MIME_GUARD_DEFAULT_STAGE_CANCEL, registry.MIME_GUARD_DEFAULT_REPLACE
+        kind = 'guarded-default-change-stage-cancel'
+    if replace in handle.mime_names():
+        raise MimeRecoveryError('置換許可があるため一時実体を取消せません')
+    class SourceView:
+        def __init__(self, hidden):
+            self.hidden = hidden
+        def __getattr__(self, item):
+            return getattr(handle, item)
+        def mime_names(self):
+            return handle.mime_names() - self.hidden
+    if marker not in handle.mime_names():
+        _validate_guarded_default_cancel_source(handle, undo=undo, staged=True)
+        staged = handle.read(staged_name)
+        intent = handle.read(intent_name)
+        value = {'schema': 1, 'kind': kind, 'intent_sha256': hashlib.sha256(intent[0]).hexdigest(),
+                 'intent_identity': intent[1], 'staged': json.loads(staged[0]), 'staged_identity': staged[1]}
+        handle.create(marker, _json(value))
+    raw, value = _load_json(handle, marker)
+    if (not isinstance(value, dict) or set(value) != {'schema', 'kind', 'intent_sha256', 'intent_identity',
+                                                       'staged', 'staged_identity'}
+            or type(value['schema']) is not int or value['schema'] != 1 or value['kind'] != kind
+            or raw[0] != _json(value) or not isinstance(value['staged'], dict)):
+        raise MimeRecoveryError('保護付き既定変更の一時実体の取消し記録が不正です')
+    intent, intent_value = _load_json(handle, intent_name)
+    if (not isinstance(intent_value, dict) or value['intent_sha256'] != hashlib.sha256(intent[0]).hexdigest()
+            or value['intent_identity'] != intent[1] or value['staged'].get('intent_sha256') != value['intent_sha256']
+            or value['staged'].get('intent_identity') != intent[1]):
+        raise MimeRecoveryError('保護付き既定変更の取消し元が一致しません')
+    _, _, prepared = _prepared(handle)
+    config = _open_target(prepared['target_directory'])
+    try:
+        def verify():
+            names = handle.mime_names()
+            if replace in names or handle.read(marker) != raw or handle.read(intent_name) != intent:
+                raise MimeRecoveryError('保護付き既定変更の取消し記録が変更されました')
+            _check_parent(config, prepared)
+            installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+            temporary = intent_value.get('temporary')
+            if not isinstance(temporary, str) or not re.fullmatch(r'\.dpane-mime-restore-[0-9a-f]{32}', temporary):
+                raise MimeRecoveryError('保護付き既定変更の一時名が不正です')
+            present = _read(config, temporary) is not None
+            has_staged = staged_name in names
+            if has_staged:
+                staged = handle.read(staged_name)
+                if staged != (_json(value['staged']), value['staged_identity']):
+                    raise MimeRecoveryError('保護付き既定変更の一時実体記録が変更されました')
+            if present:
+                if not has_staged or _validate_guarded_default_cancel_source(SourceView({marker}), undo=undo, staged=True) != intent:
+                    raise MimeRecoveryError('保護付き既定変更の一時実体を確認できません')
+            elif _validate_guarded_default_cancel_source(SourceView({marker, staged_name}), undo=undo) != intent:
+                raise MimeRecoveryError('保護付き既定変更の適用案が変更されました')
+            if handle.mime_names() != names or handle.read(marker) != raw:
+                raise MimeRecoveryError('保護付き既定変更の取消し確認中に状態が変更されました')
+            return present, has_staged
+        present, _ = verify()
+        if present:
+            os.unlink(intent_value['temporary'], dir_fd=config)
+            os.fsync(config)
+        present, has_staged = verify()
+        if present:
+            raise MimeRecoveryError('保護付き既定変更の一時実体が残っています')
+        if has_staged:
+            os.unlink(staged_name, dir_fd=handle.registry)
+            os.fsync(handle.registry)
+        if verify() != (False, False):
+            raise MimeRecoveryError('保護付き既定変更の一時実体の取消しが未完了です')
+        os.unlink(marker, dir_fd=handle.registry)
+        os.fsync(handle.registry)
+        handle.validate()
+    finally:
+        os.close(config)
+
+
+def _cancel_guarded_default_intent(handle, *, undo=False):
+    if type(undo) is not bool:
+        raise MimeRecoveryError('保護付き既定変更の取消し条件が不正です')
+    if undo:
+        name = registry.MIME_GUARD_DEFAULT_UNDO_INTENT
+        blocked = {registry.MIME_GUARD_DEFAULT_UNDO_STAGED, registry.MIME_GUARD_DEFAULT_UNDO_STAGE_CANCEL,
+                   registry.MIME_GUARD_DEFAULT_UNDO_REPLACE}
+    else:
+        name = registry.MIME_GUARD_DEFAULT_APPLY_INTENT
+        blocked = {registry.MIME_GUARD_DEFAULT_STAGED, registry.MIME_GUARD_DEFAULT_STAGE_CANCEL,
+                   registry.MIME_GUARD_DEFAULT_REPLACE}
+    if handle.mime_names() & blocked:
+        raise MimeRecoveryError('一時実体または置換許可があるため適用案を取消せません')
+    saved = _validate_guarded_default_cancel_source(handle, undo=undo)
+    if _validate_guarded_default_cancel_source(handle, undo=undo) != saved:
+        raise MimeRecoveryError('保護付き既定変更の適用案が変更されました')
+    os.unlink(name, dir_fd=handle.registry)
+    os.fsync(handle.registry)
+    handle.validate()
+
+
+def _stage_guarded_default_undo_replace(handle):
+    name = registry.MIME_GUARD_DEFAULT_UNDO_REPLACE
+    if name in handle.mime_names():
+        raise MimeRecoveryError('保護付き既定解除の置換記録が既にあります')
+    staged = _validate_guarded_default_undo_temporary(handle)
+    names = handle.mime_names()
+    records = {item: handle.read(item) for item in names}
+    committed = handle.read(registry.COMMITTED)
+    if (_validate_guarded_default_undo_temporary(handle) != staged or handle.mime_names() != names
+            or handle.read(registry.COMMITTED) != committed
+            or any(handle.read(item) != value for item, value in records.items())):
+        raise MimeRecoveryError('保護付き既定解除の置換前に記録が変更されました')
+    value = {'schema': 1, 'kind': 'guarded-default-undo-replace', 'authorizes_replace': True,
+             'committed': {'sha256': hashlib.sha256(committed[0]).hexdigest(), 'identity': committed[1]},
+             'records': {item: {'sha256': hashlib.sha256(raw[0]).hexdigest(), 'identity': raw[1]}
+                         for item, raw in records.items()}}
+    handle.create(name, _json(value))
+    return _observe_guarded_default_undo_replace(handle)
+
+
+def _observe_guarded_default_undo_replace(handle, *, allow_after_unrelated=False, allow_before_unrelated=False):
+    import candidate_desktop
+    if (type(allow_after_unrelated) is not bool or type(allow_before_unrelated) is not bool
+            or not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery or handle.names() != {registry.COMMITTED}):
+        raise MimeRecoveryError('保護付き既定解除の置換実験は利用できません')
+    name = registry.MIME_GUARD_DEFAULT_UNDO_REPLACE
+    raw, marker = _load_json(handle, name)
+    names = handle.mime_names()
+    committed = handle.read(registry.COMMITTED)
+    records = {item: handle.read(item) for item in names - {name}}
+    expected = {'schema': 1, 'kind': 'guarded-default-undo-replace', 'authorizes_replace': True,
+                'committed': {'sha256': hashlib.sha256(committed[0]).hexdigest(), 'identity': committed[1]},
+                'records': {item: {'sha256': hashlib.sha256(value[0]).hexdigest(), 'identity': value[1]}
+                            for item, value in records.items()}}
+    if marker != expected or raw[0] != _json(expected):
+        raise MimeRecoveryError('保護付き既定解除の置換記録が一致しません')
+    try:
+        draft = json.loads(records[registry.MIME_GUARD_DEFAULT_UNDO_DRAFT][0])
+        intent = json.loads(records[registry.MIME_GUARD_DEFAULT_UNDO_INTENT][0])
+        staged = json.loads(records[registry.MIME_GUARD_DEFAULT_UNDO_STAGED][0])
+        before = records[registry.MIME_GUARD_DEFAULT_UNDO_CURRENT][0]
+        after = records[registry.MIME_GUARD_DEFAULT_UNDO_PROPOSED][0]
+        original = records[registry.MIME_GUARD_DEFAULT_CURRENT][0]
+        applied = records[registry.MIME_GUARD_DEFAULT_PROPOSED][0]
+        _, _, prepared = _prepared(handle)
+        class CandidateView:
+            def __getattr__(self, item):
+                return getattr(handle, item)
+            def mime_names(self):
+                return handle.mime_names() - registry.MIME_GUARD_RECORDS
+        class SourceView:
+            def __getattr__(self, item):
+                return getattr(handle, item)
+            def mime_names(self):
+                return handle.mime_names() - {name}
+        config = _open_target(prepared['target_directory'])
+        try:
+            def check():
+                _check_environment(prepared)
+                _check_parent(config, prepared)
+                installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+                state = _observe_guarded_default_replacement(config, intent['temporary'], original, before, after,
+                            draft['current_identity'], staged['temporary_identity'], restore=True, default_applied=applied,
+                            allow_after_unrelated=allow_after_unrelated, allow_before_unrelated=allow_before_unrelated)
+                if state == 'before-replace':
+                    if allow_before_unrelated:
+                        _validate_guarded_default_cancel_source(SourceView(), undo=True, staged=True)
+                    elif _validate_guarded_default_undo_temporary(SourceView()) != records[registry.MIME_GUARD_DEFAULT_UNDO_STAGED]:
+                        raise MimeRecoveryError('保護付き既定解除の置換元が一致しません')
+                else:
+                    current = _read(config) if allow_after_unrelated else after
+                    candidate_desktop._validate_candidate(CandidateView(), after_config=current,
+                        after_identity=staged['temporary_identity'], metadata_ready=True, active=True)
+                return state
+            state = check()
+            if (check() != state or handle.names() != {registry.COMMITTED} or handle.mime_names() != names
+                    or handle.read(name) != raw or handle.read(registry.COMMITTED) != committed
+                    or any(handle.read(item) != value for item, value in records.items())):
+                raise MimeRecoveryError('保護付き既定解除の置換確認中に状態が変更されました')
+            return state
+        finally:
+            os.close(config)
+    except (KeyError, TypeError, ValueError, OSError, installation_paths.InstallationPathError) as error:
+        raise MimeRecoveryError(f'保護付き既定解除の置換状態を確認できません: {error}') from error
+
+
+def _resume_guarded_default_undo_replace(handle):
+    state = _observe_guarded_default_undo_replace(handle)
+    _, _, prepared = _prepared(handle)
+    config = _open_target(prepared['target_directory'])
+    try:
+        _check_parent(config, prepared)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+        if state == 'before-replace':
+            intent = json.loads(handle.read(registry.MIME_GUARD_DEFAULT_UNDO_INTENT)[0])
+            if _observe_guarded_default_undo_replace(handle) != state:
+                raise MimeRecoveryError('保護付き既定解除の置換前に状態が変更されました')
+            os.replace(intent['temporary'], 'mimeapps.list', src_dir_fd=config, dst_dir_fd=config)
+        os.fsync(config)
+    finally:
+        os.close(config)
+    if _observe_guarded_default_undo_replace(handle) != 'after-replace':
+        raise MimeRecoveryError('保護付き既定解除の置換後を確認できません')
+    return 'after-replace'
+
+
+def _cancel_guarded_default_replace(handle, *, undo=False):
+    """Withdraw an unexecuted replacement authority in recorded order."""
+    if (type(undo) is not bool or not ALLOW_GUARD_EXPERIMENT or not handle.exclusive
+            or not handle.mime_recovery or not handle.mime_merge_recovery):
+        raise MimeRecoveryError('保護付き既定変更の置換取消しは利用できません')
+    if undo:
+        name, marker = registry.MIME_GUARD_DEFAULT_UNDO_REPLACE, registry.MIME_GUARD_DEFAULT_UNDO_REPLACE_CANCEL
+        observe, kind = _observe_guarded_default_undo_replace, 'guarded-default-undo-replace-cancel'
+    else:
+        name, marker = registry.MIME_GUARD_DEFAULT_REPLACE, registry.MIME_GUARD_DEFAULT_REPLACE_CANCEL
+        observe, kind = _observe_guarded_default_replace, 'guarded-default-change-replace-cancel'
+    class SourceView:
+        def __init__(self, hidden):
+            self.hidden = hidden
+        def __getattr__(self, item):
+            return getattr(handle, item)
+        def mime_names(self):
+            return handle.mime_names() - self.hidden
+    if marker not in handle.mime_names():
+        if observe(handle, allow_before_unrelated=True) != 'before-replace':
+            raise MimeRecoveryError('置換後の許可は取消せません')
+        old = handle.read(name)
+        value = {'schema': 1, 'kind': kind, 'replace': json.loads(old[0]), 'replace_identity': old[1]}
+        handle.create(marker, _json(value))
+    raw, value = _load_json(handle, marker)
+    if (not isinstance(value, dict) or set(value) != {'schema', 'kind', 'replace', 'replace_identity'}
+            or type(value['schema']) is not int or value['schema'] != 1 or value['kind'] != kind
+            or raw[0] != _json(value) or not isinstance(value['replace'], dict)
+            or not isinstance(value['replace_identity'], list) or len(value['replace_identity']) != 2
+            or any(type(part) is not int or part < 0 for part in value['replace_identity'])):
+        raise MimeRecoveryError('保護付き既定変更の置換取消し記録が不正です')
+    def verify():
+        names = handle.mime_names()
+        if handle.read(marker) != raw:
+            raise MimeRecoveryError('保護付き既定変更の置換取消し記録が変更されました')
+        records = {item: handle.read(item) for item in names - {name, marker}}
+        committed = handle.read(registry.COMMITTED)
+        expected = {'schema': 1, 'kind': 'guarded-default-undo-replace' if undo else 'guarded-default-change-replace',
+                    'authorizes_replace': True,
+                    'committed': {'sha256': hashlib.sha256(committed[0]).hexdigest(), 'identity': committed[1]},
+                    'records': {item: {'sha256': hashlib.sha256(item_raw[0]).hexdigest(), 'identity': item_raw[1]}
+                                for item, item_raw in records.items()}}
+        if value['replace'] != expected:
+            raise MimeRecoveryError('保護付き既定変更の置換取消し元が変更されました')
+        if name in names:
+            if (handle.read(name) != (_json(expected), value['replace_identity'])
+                    or observe(SourceView({marker}), allow_before_unrelated=True) != 'before-replace'):
+                raise MimeRecoveryError('保護付き既定変更の置換前状態が一致しません')
+        else:
+            _validate_guarded_default_cancel_source(SourceView({marker}), undo=undo, staged=True)
+        if (handle.mime_names() != names or handle.read(marker) != raw
+                or handle.read(registry.COMMITTED) != committed
+                or any(handle.read(item) != item_raw for item, item_raw in records.items())):
+            raise MimeRecoveryError('保護付き既定変更の置換取消し中に状態が変更されました')
+        return name in names
+    if verify():
+        os.unlink(name, dir_fd=handle.registry)
+        os.fsync(handle.registry)
+    if verify():
+        raise MimeRecoveryError('保護付き既定変更の置換取消しが未完了です')
+    os.unlink(marker, dir_fd=handle.registry)
+    os.fsync(handle.registry)
+    handle.validate()
+
+
+def _resume_guarded_default_merge(handle, *, undo=False):
+    """Drive one isolated change or undo, replanning only after safe cancellation."""
+    if (type(undo) is not bool or not ALLOW_GUARD_EXPERIMENT or not handle.exclusive
+            or not handle.mime_recovery or not handle.mime_merge_recovery):
+        raise MimeRecoveryError('保護付き既定変更の実験は利用できません')
+    if undo:
+        draft_names = registry.MIME_GUARD_DEFAULT_UNDO_RECORDS
+        draft_first, intent = registry.MIME_GUARD_DEFAULT_UNDO_DRAFT, registry.MIME_GUARD_DEFAULT_UNDO_INTENT
+        staged, replace = registry.MIME_GUARD_DEFAULT_UNDO_STAGED, registry.MIME_GUARD_DEFAULT_UNDO_REPLACE
+        draft_cancel, stage_cancel = registry.MIME_GUARD_DEFAULT_UNDO_CANCEL, registry.MIME_GUARD_DEFAULT_UNDO_STAGE_CANCEL
+        replace_cancel = registry.MIME_GUARD_DEFAULT_UNDO_REPLACE_CANCEL
+        stage_draft, resume_draft = _stage_guarded_default_undo_draft, _resume_guarded_default_undo_draft
+        stage_intent, stage_temp = _stage_guarded_default_undo_intent, _stage_guarded_default_undo_temporary
+        stage_replace, observe, resume = (_stage_guarded_default_undo_replace, _observe_guarded_default_undo_replace,
+                                          _resume_guarded_default_undo_replace)
+    else:
+        draft_names = registry.MIME_GUARD_DEFAULT_DRAFT_RECORDS
+        draft_first, intent = registry.MIME_GUARD_DEFAULT_DRAFT, registry.MIME_GUARD_DEFAULT_APPLY_INTENT
+        staged, replace = registry.MIME_GUARD_DEFAULT_STAGED, registry.MIME_GUARD_DEFAULT_REPLACE
+        draft_cancel, stage_cancel = registry.MIME_GUARD_DEFAULT_CANCEL, registry.MIME_GUARD_DEFAULT_STAGE_CANCEL
+        replace_cancel = registry.MIME_GUARD_DEFAULT_REPLACE_CANCEL
+        stage_draft, resume_draft = _stage_guarded_default_draft, _resume_guarded_default_draft
+        stage_intent, stage_temp = _stage_guarded_default_apply_intent, _stage_guarded_default_temporary
+        stage_replace, observe, resume = (_stage_guarded_default_replace, _observe_guarded_default_replace,
+                                          _resume_guarded_default_replace)
+        if handle.mime_names() & registry.MIME_GUARD_DEFAULT_UNDO_RECORDS:
+            raise MimeRecoveryError('既定解除の記録があるため既定変更を開始できません')
+    for _ in range(32):
+        names = handle.mime_names()
+        if replace_cancel in names:
+            _cancel_guarded_default_replace(handle, undo=undo)
+        elif stage_cancel in names:
+            _cancel_guarded_default_temporary(handle, undo=undo)
+        elif draft_cancel in names:
+            _cancel_guarded_default_draft(handle, undo=undo)
+        elif replace in names:
+            try:
+                state = observe(handle, allow_after_unrelated=True)
+                if state == 'after-replace':
+                    return state
+                return resume(handle)
+            except ValueError:
+                _cancel_guarded_default_replace(handle, undo=undo)
+                _cancel_guarded_default_temporary(handle, undo=undo)
+                _cancel_guarded_default_intent(handle, undo=undo)
+                _cancel_guarded_default_draft(handle, undo=undo)
+        elif staged in names:
+            try:
+                stage_replace(handle)
+            except ValueError:
+                _cancel_guarded_default_temporary(handle, undo=undo)
+                _cancel_guarded_default_intent(handle, undo=undo)
+                _cancel_guarded_default_draft(handle, undo=undo)
+        elif intent in names:
+            try:
+                stage_temp(handle)
+            except ValueError:
+                _cancel_guarded_default_intent(handle, undo=undo)
+                _cancel_guarded_default_draft(handle, undo=undo)
+        elif draft_first in names:
+            try:
+                resume_draft(handle)
+                stage_intent(handle)
+            except ValueError:
+                _cancel_guarded_default_draft(handle, undo=undo)
+        elif names & draft_names:
+            raise MimeRecoveryError('保護付き既定変更の案の記録が不足しています')
+        else:
+            stage_draft(handle)
+    raise MimeRecoveryError('保護付き既定変更の実験が未完了です')
 
 
 def _stage_experimental_guarded_default(handle):
@@ -1158,10 +2352,21 @@ def _stage_experimental_guarded_removal(handle):
     """Bind candidate removal to an intact guarded candidate/default state."""
     if not ALLOW_CANDIDATE_REMOVAL_EXPERIMENT:
         raise MimeRecoveryError('保護付き候補撤去の実験は利用できません')
+    merged = registry.MIME_GUARD_DEFAULT_UNDO_REPLACE in handle.mime_names()
     default = registry.MIME_GUARD_DEFAULT_INTENT in handle.mime_names()
-    mode = 'restored' if default else 'association'
-    if ((_observe_experimental_guarded_default(handle, allow_unrelated=True) != 'restored') if default else
-            (_observe_experimental_guarded_association(handle, allow_unrelated=True) != 'applied')):
+    anchored = bool(handle.mime_names() & registry.MIME_GUARD_ANCHORS)
+    guarded = registry.MIME_GUARD_PLAN in handle.mime_names()
+    if not guarded:
+        mode = 'explicit-merged' if merged else ('explicit-anchored' if anchored else 'explicit')
+    else:
+        mode = 'merged-restored' if merged else ('restored' if default else ('anchored' if anchored else 'association'))
+    def valid(view):
+        if merged:
+            return _observe_guarded_default_undo_replace(view, allow_after_unrelated=True) == 'after-replace'
+        if default:
+            return _observe_experimental_guarded_default(view, allow_unrelated=True) == 'restored'
+        return _observe_guarded_candidate_base(view) == 'applied'
+    if not valid(handle):
         raise MimeRecoveryError('保護付き候補の撤去前状態が一致しません')
     if handle.mime_names() & {registry.MIME_GUARD_REMOVE_SOURCE, registry.MIME_GUARD_REMOVE_INTENT}:
         raise MimeRecoveryError('保護付き候補の撤去記録が既にあります')
@@ -1172,9 +2377,7 @@ def _stage_experimental_guarded_removal(handle):
             return getattr(handle, name)
         def mime_names(self):
             return handle.mime_names() - {registry.MIME_GUARD_REMOVE_SOURCE}
-    valid = (_observe_experimental_guarded_default(SourceView(), allow_unrelated=True) == 'restored' if default else
-             _observe_experimental_guarded_association(SourceView(), allow_unrelated=True) == 'applied')
-    if (not valid or handle.read(registry.COMMITTED) != committed
+    if (not valid(SourceView()) or handle.read(registry.COMMITTED) != committed
             or handle.read(registry.MIME_GUARD_REMOVE_SOURCE)[0] != committed[0]):
         raise MimeRecoveryError('保護付き候補の撤去前に記録が変更されました')
     names = handle.mime_names()
@@ -1200,20 +2403,30 @@ def _validate_experimental_guarded_removal(handle):
     guard = (registry.MIME_GUARD_DRAFT_RECORDS |
              {registry.MIME_GUARD_INTENT, registry.MIME_GUARD_STAGED, registry.MIME_GUARD_PUBLISH,
               registry.MIME_GUARD_SOURCE, registry.MIME_GUARD_ASSOC_INTENT, registry.MIME_GUARD_ASSOC_ACTIVE})
-    baseline = guard | registry.MIME_RECORDS | {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA,
-                                                registry.MIME_GUARD_REMOVE_SOURCE}
+    baseline = registry.MIME_RECORDS | {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA,
+                                        registry.MIME_GUARD_REMOVE_SOURCE}
     if (not isinstance(marker, dict) or set(marker) != {'schema', 'kind', 'authorizes_write', 'mode',
                                                         'committed_sha256', 'committed_identity', 'records'}
             or type(marker['schema']) is not int or marker['schema'] != 1
             or marker['kind'] != 'guarded-candidate-removal' or marker['authorizes_write'] is not False
-            or marker['mode'] not in ('association', 'restored') or raw[0] != _json(marker)
+            or marker['mode'] not in ('association', 'restored', 'merged-restored', 'anchored',
+                                      'explicit', 'explicit-anchored', 'explicit-merged') or raw[0] != _json(marker)
             or not isinstance(marker['records'], dict)):
         raise MimeRecoveryError('保護付き候補の撤去予定が不正です')
+    if not marker['mode'].startswith('explicit'):
+        baseline |= guard
     if marker['mode'] == 'restored':
         baseline |= {registry.MIME_GUARD_DEFAULT_SOURCE, registry.MIME_GUARD_DEFAULT_INTENT,
                      registry.MIME_GUARD_DEFAULT_ACTIVE, registry.MIME_GUARD_DEFAULT_RESTORE,
                      registry.MIME_DEFAULT_PREPARE, registry.MIME_DEFAULT_APPLIED,
                      registry.MIME_DEFAULT_METADATA, registry.MIME_NEXT_METADATA}
+    elif marker['mode'] in ('merged-restored', 'explicit-merged'):
+        baseline |= registry.MIME_GUARD_DEFAULT_MERGED_RECORDS | (set(marker['records']) & registry.MIME_GUARD_ANCHORS)
+    elif marker['mode'] in ('anchored', 'explicit-anchored'):
+        anchors = set(marker['records']) & registry.MIME_GUARD_ANCHORS
+        if len(anchors) != 1:
+            raise MimeRecoveryError('保護付き候補の再利用記録が不正です')
+        baseline |= anchors
     names = handle.mime_names()
     if set(marker['records']) != baseline or not baseline | {registry.MIME_GUARD_REMOVE_INTENT} <= names:
         raise MimeRecoveryError('保護付き候補の撤去元記録が不足しています')
@@ -1264,7 +2477,7 @@ def _resume_experimental_guarded_removal(handle):
             _stage_experimental_retired_replacement(view)
         elif merge == plan | {registry.MIME_RETIRED_APPLY_INTENT, registry.MIME_RETIRED_STAGED,
                               registry.MIME_RETIRED_REPLACE}:
-            state = _resume_experimental_retired_replacement(view)
+            state = _resume_experimental_retired_replacement(view, allow_after_unrelated=True)
             if _validate_experimental_guarded_removal(handle) != marker:
                 raise MimeRecoveryError('保護付き候補撤去中に記録が変更されました')
             return state
@@ -1350,6 +2563,100 @@ def _stage_experimental_guard_release_plan(handle):
     evidence, _, _ = _experimental_guard_release_evidence(handle)
     handle.create(registry.MIME_GUARD_RELEASE_PLAN, evidence)
     return _resume_experimental_guard_release_plan(handle)
+
+
+def _cancel_experimental_guard_release_draft(handle):
+    """Discard a release draft while preserving independently changed rows."""
+    if (not ALLOW_GUARD_EXPERIMENT or not ALLOW_CANDIDATE_REMOVAL_EXPERIMENT
+            or not handle.exclusive or not handle.mime_recovery or not handle.mime_merge_recovery):
+        raise MimeRecoveryError('保護設定の解除案の取消しは利用できません')
+    order = (registry.MIME_GUARD_RELEASE_PLAN, registry.MIME_GUARD_RELEASE_CURRENT,
+             registry.MIME_GUARD_RELEASE_RESULT)
+    marker = registry.MIME_GUARD_RELEASE_DRAFT_CANCEL
+    blocked = {registry.MIME_GUARD_RELEASE_INTENT, registry.MIME_GUARD_RELEASE_STAGED,
+               registry.MIME_GUARD_RELEASE_ACTIVE, registry.MIME_GUARD_RELEASE_CANCEL}
+    if handle.mime_names() & blocked:
+        raise MimeRecoveryError('保護設定の適用予定があるため解除案を取消せません')
+    class SourceView:
+        def __getattr__(self, item):
+            return getattr(handle, item)
+        def mime_names(self):
+            return handle.mime_names() - set(order) - {marker}
+    def same_source(old, fresh):
+        if not isinstance(old, dict) or not isinstance(fresh, dict) or set(old) != set(fresh):
+            return False
+        changed = {'current_sha256', 'result_sha256', 'result_absent'}
+        return ({key: value for key, value in old.items() if key not in changed}
+                == {key: value for key, value in fresh.items() if key not in changed})
+    names = handle.mime_names()
+    if marker not in names:
+        present = names & set(order)
+        if present not in [set(order[:index]) for index in range(1, len(order) + 1)]:
+            raise MimeRecoveryError('保護設定の解除案の作成順序が不正です')
+        saved = {name: handle.read(name) for name in present}
+        raw, draft = _load_json(handle, order[0])
+        fresh = _experimental_guard_release_evidence(SourceView())
+        if (raw != saved[order[0]] or raw[0] != _json(draft)
+                or not same_source(draft, json.loads(fresh[0])) or handle.mime_names() != names
+                or any(handle.read(name) != item for name, item in saved.items())):
+            raise MimeRecoveryError('保護設定の解除案の取消し元が一致しません')
+        if order[1] in present:
+            current = saved[order[1]][0]
+            _, guard = _load_json(handle, registry.MIME_GUARD_PLAN)
+            original_raw = handle.read(registry.MIME_GUARD_BEFORE)[0]
+            original = None if guard['observation']['config_absent'] else original_raw
+            proposal = plan_guard_restore(original, guard['observation']['effective_id'], current)
+            result = ABSENT if proposal.content is None else proposal.content
+            if (proposal.status != 'restore-target' or type(draft.get('result_absent')) is not bool
+                    or draft['result_absent'] != (proposal.content is None)
+                    or hashlib.sha256(current).hexdigest() != draft['current_sha256']
+                    or hashlib.sha256(result).hexdigest() != draft['result_sha256']
+                    or (order[2] in present and saved[order[2]][0] != result)):
+                raise MimeRecoveryError('保護設定の解除予定が一致しません')
+        value = {'schema': 1, 'kind': 'guard-release-draft-cancel', 'draft': draft,
+                 'records': {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+                             for name, item in saved.items()}}
+        handle.create(marker, _json(value))
+    raw, value = _load_json(handle, marker)
+    if (not isinstance(value, dict) or set(value) != {'schema', 'kind', 'draft', 'records'}
+            or type(value['schema']) is not int or value['schema'] != 1
+            or value['kind'] != 'guard-release-draft-cancel' or raw[0] != _json(value)
+            or not isinstance(value['draft'], dict) or not isinstance(value['records'], dict)):
+        raise MimeRecoveryError('保護設定の解除案の取消し記録が不正です')
+    initial = set(value['records'])
+    if initial not in [set(order[:index]) for index in range(1, len(order) + 1)]:
+        raise MimeRecoveryError('保護設定の解除案の取消し対象が不正です')
+    reverse = tuple(name for name in reversed(order) if name in initial)
+    expected_hash = {order[0]: hashlib.sha256(_json(value['draft'])).hexdigest(),
+                     order[1]: value['draft'].get('current_sha256'), order[2]: value['draft'].get('result_sha256')}
+    for name, item in value['records'].items():
+        if (not isinstance(item, dict) or set(item) != {'sha256', 'identity'}
+                or item['sha256'] != expected_hash[name] or not isinstance(item['identity'], list)
+                or len(item['identity']) != 2 or any(type(part) is not int or part < 0 for part in item['identity'])
+                or not isinstance(item['sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', item['sha256'])):
+            raise MimeRecoveryError('保護設定の解除案の取消し対象の識別が不正です')
+    def verify():
+        present = handle.mime_names() & set(order)
+        if (present not in [set(reverse[index:]) for index in range(len(reverse) + 1)]
+                or handle.read(marker) != raw or handle.mime_names() & blocked):
+            raise MimeRecoveryError('保護設定の解除案の取消し順序が不正です')
+        if not same_source(value['draft'], json.loads(_experimental_guard_release_evidence(SourceView())[0])):
+            raise MimeRecoveryError('保護設定の解除案の取消し中に状態が変更されました')
+        for name in present:
+            item = handle.read(name)
+            if (item[1] != value['records'][name]['identity']
+                    or hashlib.sha256(item[0]).hexdigest() != value['records'][name]['sha256']):
+                raise MimeRecoveryError('保護設定の解除案の取消し対象が変更されました')
+        return present
+    for name in reverse:
+        if name in verify():
+            os.unlink(name, dir_fd=handle.registry)
+            os.fsync(handle.registry)
+    if verify():
+        raise MimeRecoveryError('保護設定の解除案の取消しが未完了です')
+    os.unlink(marker, dir_fd=handle.registry)
+    os.fsync(handle.registry)
+    handle.validate()
 
 
 def _stage_experimental_guard_release_intent(handle):
@@ -1803,6 +3110,60 @@ def _stage_experimental_guard_finalize(handle):
     return _observe_experimental_guard_finalize(handle)
 
 
+def _stage_experimental_explicit_finalize(handle):
+    """Bind an explicit-default candidate removal with no guard to release."""
+    if registry.MIME_GUARD_FINALIZE in handle.mime_names():
+        raise MimeRecoveryError('候補撤去の確定記録が既にあります')
+    _, removal_marker = _load_json(handle, registry.MIME_GUARD_REMOVE_INTENT)
+    if not isinstance(removal_marker, dict) or not str(removal_marker.get('mode', '')).startswith('explicit'):
+        raise MimeRecoveryError('明示既定の候補撤去記録ではありません')
+    _validate_experimental_guarded_removal(handle)
+    class CandidateView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - registry.MIME_GUARD_RECORDS
+    if _observe_experimental_retired_replacement(CandidateView(), allow_after_unrelated=True) != 'after-replace':
+        raise MimeRecoveryError('候補の関連付けが復元されていません')
+    committed, old = _record(handle)
+    names = handle.mime_names()
+    records = {name: handle.read(name) for name in names}
+    _, _, prepared = _prepared(handle)
+    _, removal = _load_json(handle, registry.MIME_REMOVE_INTENT)
+    _, staged = _load_json(handle, registry.MIME_RETIRED_STAGED)
+    result = handle.read(registry.MIME_RETIRED_RESTORED)[0]
+    config = _open_target(prepared['target_directory'])
+    try:
+        current = _read(config)
+        if prepared['before_absent'] and current == b'':
+            raise MimeRecoveryError('元の設定不在を復元する処理は未完成のため停止します')
+        final = dict(old, operation='mime-restore', mime_recovery=None, prune=None, uninstall=None,
+                     previous={'sha256': hashlib.sha256(committed[0]).hexdigest()})
+        layout = installation_paths.release_layout()
+        installation_operation.validate(final, parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+        observation = {'environment': prepared['environment'], 'target_directory': prepared['target_directory'],
+                       'parent_identity': prepared['parent_identity'], 'target_identity': staged['temporary_identity'],
+                       'target_keys': _directory_target_lines(result),
+                       'desktop_directory': removal['desktop_directory'],
+                       'desktop_parent_identity': removal['desktop_parent_identity'],
+                       'candidate_identity': removal['candidate_identity'], 'candidate_sha256': removal['candidate_sha256'],
+                       'retired_name': removal['retired_name'], 'effective_id': removal['effective_id']}
+        marker = {'schema': 1, 'kind': 'explicit-removal-finalize', 'authorizes_finalize': True,
+                  'prior_sha256': hashlib.sha256(committed[0]).hexdigest(), 'prior_identity': committed[1],
+                  'final_record': final, 'observation': observation, 'order': sorted(names),
+                  'records': {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+                              for name, item in records.items()}}
+        if (_observe_experimental_retired_replacement(CandidateView(), allow_after_unrelated=True) != 'after-replace'
+                or _read(config) != current or handle.mime_names() != names
+                or handle.read(registry.COMMITTED) != committed
+                or any(handle.read(name) != item for name, item in records.items())):
+            raise MimeRecoveryError('明示既定の候補撤去の確定前に状態が変更されました')
+        handle.create(registry.MIME_GUARD_FINALIZE, _json(marker))
+        return _observe_experimental_guard_finalize(handle)
+    finally:
+        os.close(config)
+
+
 def _observe_experimental_guard_finalize(handle):
     """Verify each ordered cleanup step without adopting unknown objects."""
     import candidate_default_probe
@@ -1814,7 +3175,7 @@ def _observe_experimental_guard_finalize(handle):
     fields = {'schema', 'kind', 'authorizes_finalize', 'prior_sha256', 'prior_identity',
               'final_record', 'observation', 'order', 'records'}
     if (not isinstance(marker, dict) or set(marker) != fields or type(marker['schema']) is not int
-            or marker['schema'] != 1 or marker['kind'] != 'guarded-removal-finalize'
+            or marker['schema'] != 1 or marker['kind'] not in ('guarded-removal-finalize', 'explicit-removal-finalize')
             or marker['authorizes_finalize'] is not True or raw[0] != _json(marker)
             or not isinstance(marker['records'], dict) or not isinstance(marker['order'], list)
             or marker['order'] != sorted(marker['records']) or registry.MIME_GUARD_FINALIZE in marker['records']
@@ -1825,6 +3186,10 @@ def _observe_experimental_guard_finalize(handle):
                 registry.MIME_GUARD_RELEASE_PLAN, registry.MIME_GUARD_RELEASE_CURRENT,
                 registry.MIME_GUARD_RELEASE_RESULT, registry.MIME_GUARD_RELEASE_INTENT,
                 registry.MIME_GUARD_RELEASE_ACTIVE}
+    if marker['kind'] == 'explicit-removal-finalize':
+        required = {registry.MIME_GUARD_REMOVE_SOURCE, registry.MIME_GUARD_REMOVE_INTENT,
+                    registry.MIME_REMOVE_INTENT, registry.MIME_RETIRED_REPLACE, registry.MIME_RETIRED_STAGED,
+                    registry.MIME_RETIRED_RESTORED}
     if not required <= set(marker['records']):
         raise MimeRecoveryError('保護付き撤去の確定元記録が不足しています')
     layout = installation_paths.release_layout()
@@ -1998,6 +3363,205 @@ def _resume_experimental_guard_finalize(handle):
     os.fsync(handle.registry)
     handle.validate()
     return 'completed'
+
+
+def _resume_guarded_candidate_removal_experiment(handle):
+    """Drive the isolated candidate, guard and journal removal stages."""
+    if (not ALLOW_GUARD_EXPERIMENT or not ALLOW_CANDIDATE_REMOVAL_EXPERIMENT
+            or not handle.exclusive or not handle.mime_recovery or not handle.mime_merge_recovery):
+        raise MimeRecoveryError('保護付き候補撤去の実験は利用できません')
+    for _ in range(20):
+        names = handle.mime_names()
+        if not names:
+            _, record = _record(handle)
+            if record['operation'] != 'mime-restore' or record['mime_recovery'] is not None:
+                raise MimeRecoveryError('保護付き候補撤去の完了を確認できません')
+            return 'removed'
+        if registry.MIME_GUARD_FINALIZE in names:
+            _resume_experimental_guard_finalize(handle)
+        elif names & {registry.MIME_GUARD_REARM_PLAN, registry.MIME_GUARD_REARM_STAGED}:
+            _resume_guarded_candidate_rearm(handle)
+        elif registry.MIME_GUARD_RELEASE_DRAFT_CANCEL in names:
+            _cancel_experimental_guard_release_draft(handle)
+        elif registry.MIME_GUARD_RELEASE_CANCEL in names:
+            _cancel_experimental_guard_release(handle)
+        elif registry.MIME_GUARD_RELEASE_INTENT in names:
+            try:
+                _resume_experimental_guard_release(handle)
+            except ValueError:
+                _cancel_experimental_guard_release(handle)
+            else:
+                _stage_experimental_guard_finalize(handle)
+        elif registry.MIME_GUARD_RELEASE_PLAN in names:
+            try:
+                _resume_experimental_guard_release_plan(handle)
+                _stage_experimental_guard_release_intent(handle)
+            except ValueError:
+                _cancel_experimental_guard_release_draft(handle)
+        elif registry.MIME_GUARD_REMOVE_INTENT in names:
+            _resume_experimental_guarded_removal(handle)
+            if registry.MIME_GUARD_PLAN in handle.mime_names():
+                _stage_experimental_guard_release_plan(handle)
+            else:
+                _stage_experimental_explicit_finalize(handle)
+        elif registry.MIME_GUARD_DEFAULT_DRAFT in names:
+            if registry.MIME_GUARD_DEFAULT_REPLACE not in names:
+                _resume_guarded_default_merge(handle)
+            _resume_guarded_default_merge(handle, undo=True)
+            _stage_experimental_guarded_removal(handle)
+        else:
+            _stage_experimental_guarded_removal(handle)
+    raise MimeRecoveryError('保護付き候補撤去の実験が未完了です')
+
+
+def _stage_guarded_candidate_rearm(handle):
+    """Record a compact candidate state after a verified default restoration."""
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery or handle.names() != {registry.COMMITTED}
+            or handle.mime_names() & {registry.MIME_GUARD_REARM_PLAN, registry.MIME_GUARD_REARM_STAGED}):
+        raise MimeRecoveryError('保護付き候補の再利用を開始できません')
+    if _observe_guarded_default_undo_replace(handle, allow_after_unrelated=True) != 'after-replace':
+        raise MimeRecoveryError('保護付き既定解除が未完了です')
+    names = handle.mime_names()
+    anchors = names & registry.MIME_GUARD_ANCHORS
+    if len(anchors) > 1 or not registry.MIME_GUARD_DEFAULT_MERGED_RECORDS <= names:
+        raise MimeRecoveryError('保護付き候補の再利用元が不正です')
+    new_anchor = (registry.MIME_GUARD_ANCHOR_B if registry.MIME_GUARD_ANCHOR_A in anchors
+                  else registry.MIME_GUARD_ANCHOR_A)
+    records = {name: handle.read(name) for name in names}
+    committed = handle.read(registry.COMMITTED)
+    undo = json.loads(records[registry.MIME_GUARD_DEFAULT_UNDO_STAGED][0])
+    base = names - registry.MIME_GUARD_DEFAULT_MERGED_RECORDS - anchors
+    anchor = {'schema': 1, 'kind': 'guarded-candidate-anchor',
+              'committed': {'sha256': hashlib.sha256(committed[0]).hexdigest(), 'identity': committed[1]},
+              'base_records': {name: {'sha256': hashlib.sha256(records[name][0]).hexdigest(),
+                                      'identity': records[name][1]} for name in base},
+              'target_identity': undo['temporary_identity']}
+    plan = {'schema': 1, 'kind': 'guarded-candidate-rearm', 'authorizes_cleanup': False,
+            'new_anchor': new_anchor, 'anchor': anchor,
+            'order': sorted(registry.MIME_GUARD_DEFAULT_MERGED_RECORDS | anchors),
+            'committed': anchor['committed'],
+            'records': {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+                        for name, item in records.items()}}
+    if (_observe_guarded_default_undo_replace(handle, allow_after_unrelated=True) != 'after-replace'
+            or handle.mime_names() != names or handle.read(registry.COMMITTED) != committed
+            or any(handle.read(name) != item for name, item in records.items())):
+        raise MimeRecoveryError('保護付き候補の再利用前に状態が変更されました')
+    handle.create(registry.MIME_GUARD_REARM_PLAN, _json(plan))
+    return _resume_guarded_candidate_rearm(handle)
+
+
+def _resume_guarded_candidate_rearm(handle):
+    """Publish the new anchor, then remove only the authenticated old cycle."""
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery or handle.names() != {registry.COMMITTED}):
+        raise MimeRecoveryError('保護付き候補の再利用は利用できません')
+    plan_name, staged_name = registry.MIME_GUARD_REARM_PLAN, registry.MIME_GUARD_REARM_STAGED
+    names = handle.mime_names()
+    if staged_name in names:
+        staged_raw, staged = _load_json(handle, staged_name)
+        if (not isinstance(staged, dict) or set(staged) != {'schema', 'kind', 'plan', 'plan_identity', 'anchor_identity'}
+                or type(staged['schema']) is not int or staged['schema'] != 1
+                or staged['kind'] != 'guarded-candidate-rearm-staged' or staged_raw[0] != _json(staged)
+                or not isinstance(staged['plan'], dict)):
+            raise MimeRecoveryError('保護付き候補の再利用実体記録が不正です')
+        plan = staged['plan']
+        plan_identity = staged['plan_identity']
+    else:
+        plan_raw, plan = _load_json(handle, plan_name)
+        if not isinstance(plan, dict) or plan_raw[0] != _json(plan):
+            raise MimeRecoveryError('保護付き候補の再利用予定が不正です')
+        plan_identity = plan_raw[1]
+    fields = {'schema', 'kind', 'authorizes_cleanup', 'new_anchor', 'anchor', 'order', 'committed', 'records'}
+    if (set(plan) != fields or type(plan['schema']) is not int or plan['schema'] != 1
+            or plan['kind'] != 'guarded-candidate-rearm' or plan['authorizes_cleanup'] is not False
+            or plan['new_anchor'] not in registry.MIME_GUARD_ANCHORS or not isinstance(plan['anchor'], dict)
+            or not isinstance(plan['records'], dict) or not isinstance(plan['order'], list)
+            or any(not isinstance(name, str) for name in plan['order'])
+            or plan['order'] != sorted(plan['order']) or len(set(plan['order'])) != len(plan['order'])
+            or set(plan['order']) != (registry.MIME_GUARD_DEFAULT_MERGED_RECORDS |
+                                     (set(plan['records']) & registry.MIME_GUARD_ANCHORS))
+            or len(set(plan['records']) & registry.MIME_GUARD_ANCHORS) > 1
+            or plan['new_anchor'] in plan['records'] or not set(plan['order']) <= set(plan['records'])
+            or plan['committed'] != plan['anchor'].get('committed')
+            or plan['anchor'].get('base_records') != {name: value for name, value in plan['records'].items()
+                                                      if name not in set(plan['order'])}):
+        raise MimeRecoveryError('保護付き候補の再利用予定の内容が不正です')
+    new_anchor, order = plan['new_anchor'], plan['order']
+    class OriginalView:
+        def __getattr__(self, item):
+            return getattr(handle, item)
+        def mime_names(self):
+            return handle.mime_names() - {plan_name, staged_name, new_anchor}
+    def check_original():
+        current_names = handle.mime_names()
+        if (current_names - {plan_name, staged_name, new_anchor} != set(plan['records'])
+                or handle.read(plan_name) != (_json(plan), plan_identity)
+                or _observe_guarded_default_undo_replace(OriginalView(), allow_after_unrelated=True) != 'after-replace'):
+            raise MimeRecoveryError('保護付き候補の再利用元が変更されました')
+        for name, expected in plan['records'].items():
+            item = handle.read(name)
+            if expected != {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}:
+                raise MimeRecoveryError('保護付き候補の再利用元記録が変更されました')
+        undo = json.loads(handle.read(registry.MIME_GUARD_DEFAULT_UNDO_STAGED)[0])
+        if (not isinstance(undo, dict) or plan['anchor'].get('target_identity') != undo.get('temporary_identity')):
+            raise MimeRecoveryError('保護付き候補の再利用実体が解除記録と一致しません')
+    if staged_name not in names:
+        if new_anchor in names:
+            raise MimeRecoveryError('記録前の再利用実体があるため保全停止します')
+        check_original()
+        handle.create(new_anchor, _json(plan['anchor']))
+        anchor_raw = handle.read(new_anchor)
+        if anchor_raw[0] != _json(plan['anchor']):
+            raise MimeRecoveryError('保護付き候補の再利用実体が変更されました')
+        check_original()
+        staged = {'schema': 1, 'kind': 'guarded-candidate-rearm-staged', 'plan': plan,
+                  'plan_identity': plan_identity, 'anchor_identity': anchor_raw[1]}
+        handle.create(staged_name, _json(staged))
+        staged_raw = handle.read(staged_name)
+    def verify():
+        current_names = handle.mime_names()
+        if (handle.names() != {registry.COMMITTED} or handle.read(staged_name) != staged_raw
+                or handle.read(new_anchor) != (_json(plan['anchor']), staged['anchor_identity'])):
+            raise MimeRecoveryError('保護付き候補の再利用記録が変更されました')
+        remaining = current_names & set(order)
+        if remaining not in [set(order[index:]) for index in range(len(order) + 1)]:
+            raise MimeRecoveryError('保護付き候補の再利用後処理順序が不正です')
+        base = set(plan['records']) - set(order)
+        expected_names = base | remaining | {new_anchor, staged_name}
+        if plan_name in current_names:
+            if handle.read(plan_name) != (_json(plan), plan_identity):
+                raise MimeRecoveryError('保護付き候補の再利用予定が変更されました')
+            expected_names.add(plan_name)
+        elif remaining:
+            raise MimeRecoveryError('保護付き候補の再利用予定が不足しています')
+        if current_names != expected_names:
+            raise MimeRecoveryError('保護付き候補の再利用記録集合が不正です')
+        for name in base | remaining:
+            item = handle.read(name)
+            if plan['records'][name] != {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}:
+                raise MimeRecoveryError('保護付き候補の再利用対象が変更されました')
+        _validate_guarded_candidate_anchor(handle, new_anchor)
+        if handle.mime_names() != current_names or handle.read(staged_name) != staged_raw:
+            raise MimeRecoveryError('保護付き候補の再利用確認中に状態が変更されました')
+        return remaining, plan_name in current_names
+    for name in order:
+        remaining, _ = verify()
+        if name in remaining:
+            os.unlink(name, dir_fd=handle.registry)
+            os.fsync(handle.registry)
+    remaining, has_plan = verify()
+    if remaining:
+        raise MimeRecoveryError('保護付き候補の再利用後処理が未完了です')
+    if has_plan:
+        os.unlink(plan_name, dir_fd=handle.registry)
+        os.fsync(handle.registry)
+    if verify() != (set(), False):
+        raise MimeRecoveryError('保護付き候補の再利用を確定できません')
+    os.unlink(staged_name, dir_fd=handle.registry)
+    os.fsync(handle.registry)
+    handle.validate()
+    return 'rearmed'
 
 
 def _cancel_experimental_guard_intent(handle):
@@ -4152,6 +5716,23 @@ def cancel_unstarted_restore():
             os.close(config)
 
 
+def _validate_experimental_guarded_ready(handle):
+    """Validate only a completed guarded candidate or default state."""
+    if not ALLOW_GUARD_EXPERIMENT:
+        raise MimeRecoveryError('保護付き候補の実験は利用できません')
+    names = handle.mime_names()
+    if registry.MIME_GUARD_DEFAULT_UNDO_REPLACE in names:
+        state = _observe_guarded_default_undo_replace(handle, allow_after_unrelated=True)
+        if state != 'after-replace':
+            raise MimeRecoveryError('保護付き既定解除が未完了です')
+    elif registry.MIME_GUARD_DEFAULT_REPLACE in names:
+        state = _observe_guarded_default_replace(handle, allow_after_unrelated=True)
+        if state != 'after-replace':
+            raise MimeRecoveryError('保護付き既定変更が未完了です')
+    elif _observe_guarded_candidate_base(handle) != 'applied':
+        raise MimeRecoveryError('保護付き候補登録が未完了です')
+
+
 def validate_for_launch(handle, *, _independent=False):
     """Read-only validation of a complete active journal under the held lock."""
     candidate_names = registry.MIME_RECORDS | {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
@@ -5032,9 +6613,11 @@ def _observe_experimental_retired_replacement(handle, *, allow_after_unrelated=F
         raise MimeRecoveryError(f'候補復元の置換状態を確認できません: {error}') from error
 
 
-def _resume_experimental_retired_replacement(handle):
+def _resume_experimental_retired_replacement(handle, *, allow_after_unrelated=False):
     """Apply only the recorded experiment, or observe an already moved object."""
-    state = _observe_experimental_retired_replacement(handle)
+    if type(allow_after_unrelated) is not bool:
+        raise MimeRecoveryError('候補復元の再開条件が不正です')
+    state = _observe_experimental_retired_replacement(handle, allow_after_unrelated=allow_after_unrelated)
     if state == 'after-replace':
         _, _, prepared = _prepared(handle)
         config = _open_target(prepared['target_directory'])
@@ -5044,7 +6627,7 @@ def _resume_experimental_retired_replacement(handle):
             os.fsync(config)
         finally:
             os.close(config)
-        if _observe_experimental_retired_replacement(handle) != state:
+        if _observe_experimental_retired_replacement(handle, allow_after_unrelated=allow_after_unrelated) != state:
             raise MimeRecoveryError('候補復元の置換後が変更されました')
         return state
     intent = json.loads(handle.read(registry.MIME_RETIRED_APPLY_INTENT)[0])
@@ -5059,7 +6642,7 @@ def _resume_experimental_retired_replacement(handle):
         os.fsync(config)
     finally:
         os.close(config)
-    if _observe_experimental_retired_replacement(handle) != 'after-replace':
+    if _observe_experimental_retired_replacement(handle, allow_after_unrelated=allow_after_unrelated) != 'after-replace':
         raise MimeRecoveryError('候補復元の置換後を確認できません')
     return 'after-replace'
 
@@ -5439,9 +7022,25 @@ def _refresh_staged_candidate_restoration_evidence(handle):
     return _stage_candidate_restoration_evidence(handle)
 
 
-def restore():
+def restore(*, _experimental_guard=False):
     """Restore only unchanged target keys and retire the journal after commit."""
     _require_enabled()
+    if _experimental_guard:
+        if not ALLOW_GUARD_EXPERIMENT:
+            raise MimeRecoveryError('保護付き既定解除の実験は利用できません')
+        with registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+            names = handle.mime_names()
+            if names & {registry.MIME_GUARD_REARM_PLAN, registry.MIME_GUARD_REARM_STAGED}:
+                _resume_guarded_candidate_rearm(handle)
+            elif registry.MIME_GUARD_DEFAULT_UNDO_REPLACE in names:
+                _resume_guarded_default_merge(handle, undo=True)
+                _stage_guarded_candidate_rearm(handle)
+            elif registry.MIME_GUARD_DEFAULT_DRAFT not in names:
+                _observe_guarded_candidate_base(handle)
+            else:
+                _resume_guarded_default_merge(handle, undo=True)
+                _stage_guarded_candidate_rearm(handle)
+        return 'restore-default'
     with registry.acquire(mime_recovery=True) as handle:
         if _is_candidate_journal(handle):
             _restore_candidate_default(handle)
@@ -5529,9 +7128,24 @@ def restore():
             os.close(config)
 
 
-def set_default_file_manager():
+def set_default_file_manager(*, _experimental_guard=False):
     """Explicitly set the registered candidate as the directory default."""
     _require_enabled()
+    if _experimental_guard:
+        if not ALLOW_GUARD_EXPERIMENT:
+            raise MimeRecoveryError('保護付き既定変更の実験は利用できません')
+        with registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+            if handle.menu_names():
+                import menu_registration
+                menu_registration.verify(handle)
+            names = handle.mime_names()
+            if names & {registry.MIME_GUARD_REARM_PLAN, registry.MIME_GUARD_REARM_STAGED}:
+                _resume_guarded_candidate_rearm(handle)
+            elif registry.MIME_GUARD_DEFAULT_UNDO_REPLACE in names:
+                _resume_guarded_default_merge(handle, undo=True)
+                _stage_guarded_candidate_rearm(handle)
+            _resume_guarded_default_merge(handle)
+        return
     with registry.acquire(mime_recovery=True) as handle:
         if handle.menu_names():
             import menu_registration
@@ -5597,9 +7211,15 @@ def _restore_candidate_default(handle):
         raise MimeRecoveryError('候補付き既定変更の状態は未対応です')
 
 
-def restore_candidate_registration():
+def restore_candidate_registration(*, _experimental_guard=False):
     """Explicitly remove a candidate and restore the saved configuration."""
     _require_enabled()
+    if _experimental_guard:
+        if not ALLOW_GUARD_EXPERIMENT or not ALLOW_CANDIDATE_REMOVAL_EXPERIMENT:
+            raise MimeRecoveryError('保護付き候補撤去の実験は利用できません')
+        with registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+            _resume_guarded_candidate_removal_experiment(handle)
+        return
     with registry.acquire(mime_recovery=True) as handle:
         if not _is_candidate_journal(handle):
             raise MimeRecoveryError('復元できる候補登録の記録がありません')
