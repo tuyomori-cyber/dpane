@@ -17,7 +17,8 @@ import installation_operation
 import installation_paths
 import installation_registry as registry
 from mime_restore_plan import (MimePlanError, plan_associations, plan_candidate_association, plan_default_guard, plan_guard_restore,
-                               plan_candidate_restoration, plan_default_change, _locate_all)
+                               plan_candidate_restoration, plan_default_change, plan_guarded_default_change,
+                               plan_guarded_default_restore, _locate_all)
 
 
 class MimeRecoveryError(ValueError):
@@ -254,6 +255,34 @@ def _observe_candidate_restoration_replacement(fd, temporary, before, before_ide
         return state
     except OSError as error:
         raise MimeRecoveryError(f'候補復元の置換状態を確認できません: {error}') from error
+
+
+def _observe_guarded_default_replacement(fd, temporary, associated, before, after,
+                                         before_identity, after_identity, *, restore=False,
+                                         default_applied=None):
+    """Check a guarded default plan and its rename state; authorize no writes.
+
+    Journal, parent, candidate, higher priority settings and GIO must be
+    authenticated separately by the caller. No unrelated change is accepted
+    during the observed replacement.
+    """
+    if type(restore) is not bool:
+        raise MimeRecoveryError('保護付き既定変更の操作が不正です')
+    try:
+        if restore:
+            proposal = plan_guarded_default_restore(associated, default_applied, before, DESKTOP_ID)
+            expected_status = 'restore-target'
+        else:
+            if default_applied is not None:
+                raise MimeRecoveryError('不要な既定変更記録があります')
+            proposal = plan_guarded_default_change(associated, before, DESKTOP_ID)
+            expected_status = 'change-target'
+        if proposal.status != expected_status or proposal.content != after:
+            raise MimeRecoveryError('保護付き既定変更の置換予定が一致しません')
+        return _observe_candidate_restoration_replacement(
+            fd, temporary, before, before_identity, after, after_identity)
+    except MimePlanError as error:
+        raise MimeRecoveryError(f'保護付き既定変更の置換予定が不正です: {error}') from error
 
 
 def _observe_absent_guard_publication(fd, temporary, planned, identity):

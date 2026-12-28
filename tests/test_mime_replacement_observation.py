@@ -4,6 +4,8 @@ import tempfile
 import unittest
 
 import mime_recovery
+from mime_restore_plan import plan_candidate_association, plan_default_guard, plan_guarded_default_change, plan_guarded_default_restore
+from unittest.mock import patch
 
 
 class MimeReplacementObservationTests(unittest.TestCase):
@@ -86,6 +88,49 @@ class MimeReplacementObservationTests(unittest.TestCase):
             mime_recovery._observe_candidate_restoration_replacement(
                 self.fd, self.temporary.name, self.before, self.before_identity, self.restored,
                 self.restored_identity, allow_before_unrelated=True)
+
+
+class GuardedDefaultReplacementObservationTests(unittest.TestCase):
+    def test_change_and_restore_verify_plan_and_identity_without_writes(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'):
+            root = Path(root)
+            target = root / 'mimeapps.list'
+            temporary = root / ('.dpane-mime-restore-' + 'c' * 32)
+            guard = plan_default_guard(None, 'other.desktop')
+            associated = plan_candidate_association(guard, 'dpane.desktop')
+            before = associated + b'text/plain=editor.desktop;\n'
+            applied = plan_guarded_default_change(associated, before, 'dpane.desktop').content
+            later = applied + b'text/xml=viewer.desktop;\n'
+            restored = plan_guarded_default_restore(before, applied, later, 'dpane.desktop').content
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+            self.addCleanup(os.close, fd)
+            for source, result, restore in ((before, applied, False), (later, restored, True)):
+                target.write_bytes(source)
+                temporary.write_bytes(result)
+                target.chmod(0o600)
+                temporary.chmod(0o600)
+                def identity(path):
+                    info = path.stat()
+                    return [info.st_dev, info.st_ino, info.st_mode & 0o777]
+                args = (fd, temporary.name, before if restore else associated, source, result,
+                        identity(target), identity(temporary))
+                options = {'restore': restore, 'default_applied': applied if restore else None}
+                self.assertEqual(mime_recovery._observe_guarded_default_replacement(*args, **options), 'before-replace')
+                target.write_bytes(source + b'# later edit\n')
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery._observe_guarded_default_replacement(*args, **options)
+                target.write_bytes(source)
+                os.replace(temporary, target)
+                self.assertEqual(mime_recovery._observe_guarded_default_replacement(*args, **options), 'after-replace')
+                self.assertEqual(target.read_bytes(), result)
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery._observe_guarded_default_replacement(*args[:4], result + b'# bad\n', *args[5:], **options)
+                target.rename(root / 'previous-target')
+                target.write_bytes(result)
+                target.chmod(0o600)
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery._observe_guarded_default_replacement(*args, **options)
+                (root / 'previous-target').unlink()
 
 
 class AbsentGuardPublicationObservationTests(unittest.TestCase):
