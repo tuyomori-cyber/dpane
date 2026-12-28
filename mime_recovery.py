@@ -4165,7 +4165,7 @@ def _resume_applied_nested_default(handle):
     finally:
         os.close(config)
 
-def _load_committed_nested_default(handle, *, allow_next=False, allow_source=False):
+def _load_committed_nested_default(handle, *, allow_next=False, allow_source=False, candidate_config=None):
     """Validate a completed B2 journal without consulting installed payloads."""
     expected_names = registry.MIME_RECORDS | {registry.MIME_DEFAULT_APPLIED,
         registry.MIME_DEFAULT_PREPARE, registry.MIME_DEFAULT_METADATA}
@@ -4237,7 +4237,7 @@ def _load_committed_nested_default(handle, *, allow_next=False, allow_source=Fal
             extras.add(registry.MIME_NEXT_METADATA)
         if allow_source:
             extras.add(registry.MIME_DEFAULT_SOURCE)
-        candidate_desktop._validate_candidate(handle, after_config=planned[0],
+        candidate_desktop._validate_candidate(handle, after_config=planned[0] if candidate_config is None else candidate_config,
             after_identity=default_identity, metadata_ready=True, active=True,
             extra_names=extras, new_default=True, verify_gio=False, independent=True)
     elif {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA} & expected_names:
@@ -4546,6 +4546,175 @@ def _load_rebound_state(handle, *, candidate_config=None, candidate_identity=Non
         raise MimeRecoveryError('候補とMIME復旧記録が対応していません')
     return (committed, record, prepare, before, prepared, metadata_raw, applied,
             next_raw, next_metadata, nested_prepare, planned, default_raw)
+
+
+def _observe_legacy_default_for_migration(handle):
+    """Read and verify an old active default; never authorize a write."""
+    import candidate_default_probe
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery or handle.names() != {registry.COMMITTED}):
+        raise MimeRecoveryError('旧既定変更の移行観測は利用できません')
+    names = handle.mime_names()
+    records = {name: handle.read(name) for name in names}
+    committed = handle.read(registry.COMMITTED)
+    _, _, prepared = _prepared(handle)
+    _, default = _load_json(handle, registry.MIME_DEFAULT_METADATA)
+    planned = handle.read(registry.MIME_DEFAULT_APPLIED)[0]
+    config = _open_target(prepared['target_directory'])
+    try:
+        _check_environment(prepared)
+        _check_parent(config, prepared)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+        _reject_temporaries(config)
+        current = _read(config)
+        identity = _file_identity(config)
+        if (not isinstance(default, dict) or current is None
+                or identity != default.get('applied_identity')
+                or _directory_target_lines(current) != _directory_target_lines(planned)):
+            raise MimeRecoveryError('旧既定変更の対象または実体が変更されました')
+        state = _load_committed_nested_default(handle, candidate_config=current)
+        if state[4]['schema'] != 3 or state[1]['mime_recovery']['schema'] != 5:
+            raise MimeRecoveryError('旧既定変更の移行対象ではありません')
+        if (candidate_default_probe._query_effective() != DESKTOP_ID
+                or DESKTOP_ID not in candidate_default_probe._query_associated()):
+            raise MimeRecoveryError('旧既定変更の実効既定または関連付けが一致しません')
+        if (_load_committed_nested_default(handle, candidate_config=current) != state
+                or _read(config) != current or _file_identity(config) != identity
+                or handle.names() != {registry.COMMITTED} or handle.mime_names() != names
+                or handle.read(registry.COMMITTED) != committed
+                or any(handle.read(name) != item for name, item in records.items())
+                or candidate_default_probe._query_effective() != DESKTOP_ID):
+            raise MimeRecoveryError('旧既定変更の移行観測中に状態が変更されました')
+        return 5, current, identity
+    except (OSError, ValueError, installation_paths.InstallationPathError) as error:
+        raise MimeRecoveryError(f'旧既定変更の移行観測を停止しました: {error}') from error
+    finally:
+        os.close(config)
+
+
+def _observe_legacy_rebound_for_migration(handle):
+    """Read and verify an old restored candidate; never authorize a write."""
+    import candidate_default_probe
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery or handle.names() != {registry.COMMITTED}):
+        raise MimeRecoveryError('旧候補の移行観測は利用できません')
+    names = handle.mime_names()
+    records = {name: handle.read(name) for name in names}
+    committed = handle.read(registry.COMMITTED)
+    _, _, prepared = _prepared(handle)
+    _, next_metadata = _load_json(handle, registry.MIME_NEXT_METADATA)
+    applied = handle.read(registry.MIME_APPLIED)[0]
+    config = _open_target(prepared['target_directory'])
+    try:
+        _check_environment(prepared)
+        _check_parent(config, prepared)
+        installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+        _reject_temporaries(config)
+        current = _read(config)
+        identity = _file_identity(config)
+        if (not isinstance(next_metadata, dict) or current is None
+                or identity != next_metadata.get('applied_identity')
+                or _directory_target_lines(current) != _directory_target_lines(applied)):
+            raise MimeRecoveryError('旧候補の復元対象または実体が変更されました')
+        state = _load_rebound_state(handle, candidate_config=current, candidate_identity=identity)
+        if state[4]['schema'] != 3 or state[1]['mime_recovery']['schema'] not in (4, 7):
+            raise MimeRecoveryError('旧候補の移行対象ではありません')
+        _, desktop = _load_json(handle, registry.DESKTOP_PREPARE)
+        effective = desktop['observation']['effective_id']
+        if (candidate_default_probe._query_effective() != effective
+                or not candidate_default_probe.candidate_preflight(current, effective, DESKTOP_ID)
+                or DESKTOP_ID not in candidate_default_probe._query_associated()):
+            raise MimeRecoveryError('旧候補の実効既定または関連付けが一致しません')
+        if (_load_rebound_state(handle, candidate_config=current, candidate_identity=identity) != state
+                or _read(config) != current or _file_identity(config) != identity
+                or handle.names() != {registry.COMMITTED} or handle.mime_names() != names
+                or handle.read(registry.COMMITTED) != committed
+                or any(handle.read(name) != item for name, item in records.items())
+                or candidate_default_probe._query_effective() != effective):
+            raise MimeRecoveryError('旧候補の移行観測中に状態が変更されました')
+        return state[1]['mime_recovery']['schema'], current, identity
+    except (OSError, ValueError, installation_paths.InstallationPathError) as error:
+        raise MimeRecoveryError(f'旧候補の移行観測を停止しました: {error}') from error
+    finally:
+        os.close(config)
+
+
+def _legacy_migration_evidence(handle):
+    """Bind a read-only observation to all original records and their identities."""
+    if registry.MIME_LEGACY_MIGRATION in handle.mime_names():
+        raise MimeRecoveryError('旧候補の移行予定が既にあります')
+    committed, record = _record(handle)
+    reference = record.get('mime_recovery')
+    schema = reference.get('schema') if isinstance(reference, dict) else None
+    if schema == 5:
+        observed = _observe_legacy_default_for_migration(handle)
+    elif schema in (4, 7):
+        observed = _observe_legacy_rebound_for_migration(handle)
+    else:
+        raise MimeRecoveryError('旧候補の移行対象ではありません')
+    names = handle.mime_names()
+    records = {name: handle.read(name) for name in names}
+    value = {'schema': 1, 'kind': 'legacy-candidate-migration-observation', 'authorizes_write': False,
+             'legacy_schema': schema, 'committed_sha256': hashlib.sha256(committed[0]).hexdigest(),
+             'committed_identity': committed[1], 'current_sha256': hashlib.sha256(observed[1]).hexdigest(),
+             'current_identity': observed[2],
+             'records': {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+                         for name, item in records.items()}}
+    again = (_observe_legacy_default_for_migration(handle) if schema == 5
+             else _observe_legacy_rebound_for_migration(handle))
+    if (again != observed or handle.names() != {registry.COMMITTED} or handle.mime_names() != names
+            or handle.read(registry.COMMITTED) != committed
+            or any(handle.read(name) != item for name, item in records.items())):
+        raise MimeRecoveryError('旧候補の移行予定の観測中に状態が変更されました')
+    return _json(value)
+
+
+def _resume_legacy_migration_evidence(handle, *, allow_unrelated=False):
+    """Validate a saved observation without granting permission to mutate MIME state."""
+    raw, value = _load_json(handle, registry.MIME_LEGACY_MIGRATION)
+    if (type(allow_unrelated) is not bool or not isinstance(value, dict) or raw[0] != _json(value)
+            or value.get('authorizes_write') is not False):
+        raise MimeRecoveryError('旧候補の移行予定が不正です')
+    class OriginalView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - {registry.MIME_LEGACY_MIGRATION}
+    fresh = _legacy_migration_evidence(OriginalView())
+    if allow_unrelated:
+        saved_value, fresh_value = dict(value), json.loads(fresh)
+        if (set(saved_value) != set(fresh_value) or not isinstance(saved_value.get('current_sha256'), str)
+                or not re.fullmatch(r'[0-9a-f]{64}', saved_value['current_sha256'])):
+            raise MimeRecoveryError('旧候補の移行予定が不正です')
+        saved_value.pop('current_sha256', None)
+        fresh_value.pop('current_sha256', None)
+        matches = saved_value == fresh_value
+    else:
+        matches = fresh == raw[0]
+    if not matches or handle.read(registry.MIME_LEGACY_MIGRATION) != raw:
+        raise MimeRecoveryError('旧候補の移行予定または対象が変更されました')
+    return value
+
+
+def _stage_legacy_migration_evidence(handle):
+    """Save one exclusive non-authorizing observation and revalidate it."""
+    if registry.MIME_LEGACY_MIGRATION in handle.mime_names():
+        return _resume_legacy_migration_evidence(handle)
+    evidence = _legacy_migration_evidence(handle)
+    handle.create(registry.MIME_LEGACY_MIGRATION, evidence)
+    return _resume_legacy_migration_evidence(handle)
+
+
+def _cancel_legacy_migration_evidence(handle):
+    """Remove an intact observation while preserving unrelated configuration edits."""
+    _resume_legacy_migration_evidence(handle, allow_unrelated=True)
+    raw = handle.read(registry.MIME_LEGACY_MIGRATION)
+    _resume_legacy_migration_evidence(handle, allow_unrelated=True)
+    if handle.read(registry.MIME_LEGACY_MIGRATION) != raw:
+        raise MimeRecoveryError('旧候補の移行予定が変更されました')
+    os.unlink(registry.MIME_LEGACY_MIGRATION, dir_fd=handle.registry)
+    os.fsync(handle.registry)
+    handle.validate()
 
 
 def _bind_rebound_state(handle):

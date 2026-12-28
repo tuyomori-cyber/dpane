@@ -1983,6 +1983,172 @@ class FormalInstallationTests(unittest.TestCase):
     def test_guarded_candidate_blocks_update_and_prune_without_changes(self):
         self._guarded_candidate_desktop(False, default_draft='update-prune-guard')
 
+    def test_legacy_default_records_are_preserved_by_experimental_entrypoints(self):
+        import candidate_default_probe
+        root = Path(self.tmp.name)
+        data, config, empty = root / 'data', root / 'config', root / 'empty'
+        for path in (data, config, empty):
+            path.mkdir(mode=0o700)
+        apps = data / 'applications'
+        apps.mkdir(mode=0o700)
+        (apps / 'other.desktop').write_text('[Desktop Entry]\nType=Application\nName=Other\n'
+                                           'Exec=/bin/true %U\nMimeType=inode/directory;\n')
+        subprocess.run(['update-desktop-database', str(apps)], check=True, capture_output=True)
+        target = config / 'mimeapps.list'
+        original = b'[Default Applications]\ninode/directory=other.desktop;\n'
+        target.write_bytes(original)
+        target.chmod(0o600)
+        env = dict(os.environ, XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(data),
+                   XDG_CONFIG_DIRS=str(empty), XDG_DATA_DIRS=str(empty), XDG_CURRENT_DESKTOP='XFCE',
+                   HOME=str(self.home), GIO_USE_VFS='local',
+                   DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
+        with patch.dict(os.environ, env, clear=True), patch.object(mime_recovery, 'DESKTOP_ID', 'dpane.desktop'), \
+                patch.object(mime_recovery, 'ALLOW_GUARD_EXPERIMENT', True), \
+                patch.object(mime_recovery, 'ALLOW_CANDIDATE_REMOVAL_EXPERIMENT', True):
+            installer = installation_install.FormalInstaller(self.payload, self.entry)
+            installer.install_basic('1.0')
+            installer.register_candidate()
+
+            def assert_preserved(schema, effective):
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    names = handle.names() | handle.mime_names() | handle.menu_names()
+                    records = {name: handle.read(name) for name in names}
+                    self.assertEqual(json.loads(records[installation_registry.COMMITTED][0])['mime_recovery']['schema'], schema)
+                config_before = target.read_bytes()
+                candidate_before = (apps / 'dpane.desktop').read_bytes()
+                for action in (lambda: installer.register_candidate(_experimental_guard=True),
+                               lambda: mime_recovery.set_default_file_manager(_experimental_guard=True),
+                               lambda: mime_recovery.restore(_experimental_guard=True),
+                               lambda: mime_recovery.restore_candidate_registration(_experimental_guard=True)):
+                    with self.assertRaises((installation_install.InstallationError, mime_recovery.MimeRecoveryError)):
+                        action()
+                    with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                        self.assertEqual(handle.names() | handle.mime_names() | handle.menu_names(), names)
+                        self.assertEqual({name: handle.read(name) for name in names}, records)
+                    self.assertEqual(target.read_bytes(), config_before)
+                    self.assertEqual((apps / 'dpane.desktop').read_bytes(), candidate_before)
+                    self.assertEqual(candidate_default_probe._query_effective(), effective)
+
+            def observe_unrelated(schema):
+                observer = (mime_recovery._observe_legacy_default_for_migration if schema == 5
+                            else mime_recovery._observe_legacy_rebound_for_migration)
+                baseline = target.read_bytes()
+                changed = baseline + b'text/plain=unrelated.desktop;\n'
+                target.write_bytes(changed)
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    names = handle.names() | handle.mime_names() | handle.menu_names()
+                    records = {name: handle.read(name) for name in names}
+                    observed = observer(handle)
+                    self.assertEqual(observed[0:2], (schema, changed))
+                    self.assertEqual({name: handle.read(name) for name in names}, records)
+                    subprocess.run(['update-desktop-database', str(apps)], check=True, capture_output=True)
+                    self.assertEqual(observer(handle)[0:2], (schema, changed))
+                    with patch.object(candidate_default_probe, '_query_effective', return_value='foreign.desktop'):
+                        with self.assertRaises(mime_recovery.MimeRecoveryError):
+                            observer(handle)
+                    unexpected = config / '.dpane-mime-unexpected'
+                    unexpected.write_bytes(b'unknown')
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        observer(handle)
+                    self.assertEqual(unexpected.read_bytes(), b'unknown')
+                    unexpected.unlink()
+                    parked = config / 'saved-mimeapps'
+                    target.rename(parked)
+                    target.write_bytes(changed)
+                    target.chmod(0o600)
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        observer(handle)
+                    target.unlink()
+                    parked.rename(target)
+                    default = b'dpane.desktop' if schema == 5 else b'other.desktop'
+                    target.write_bytes(changed.replace(b'inode/directory=' + default,
+                                                       b'inode/directory=foreign.desktop', 1))
+                    with self.assertRaises(mime_recovery.MimeRecoveryError):
+                        observer(handle)
+                    self.assertIn(b'foreign.desktop', target.read_bytes())
+                    self.assertEqual({name: handle.read(name) for name in names}, records)
+                    target.write_bytes(changed)
+                    if schema == 5:
+                        child = os.fork()
+                        if child == 0:
+                            def exit_during_plan(name, data):
+                                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                                             0o600, dir_fd=handle.registry)
+                                os.write(fd, data[:12])
+                                os.close(fd)
+                                os._exit(149)
+                            with patch.object(handle, 'create', side_effect=exit_during_plan):
+                                mime_recovery._stage_legacy_migration_evidence(handle)
+                            os._exit(150)
+                        _, status = os.waitpid(child, 0)
+                        self.assertEqual(os.waitstatus_to_exitcode(status), 149)
+                        partial = handle.read(installation_registry.MIME_LEGACY_MIGRATION)
+                        with self.assertRaises((mime_recovery.MimeRecoveryError, ValueError)):
+                            mime_recovery._resume_legacy_migration_evidence(handle)
+                        self.assertEqual(handle.read(installation_registry.MIME_LEGACY_MIGRATION), partial)
+                        # Fixture cleanup: incomplete records are never adopted by the product.
+                        os.unlink(installation_registry.MIME_LEGACY_MIGRATION, dir_fd=handle.registry)
+                    child = os.fork()
+                    if child == 0:
+                        create = handle.create
+                        def exit_after_plan(name, data):
+                            create(name, data)
+                            if name == installation_registry.MIME_LEGACY_MIGRATION:
+                                os._exit(151)
+                        with patch.object(handle, 'create', side_effect=exit_after_plan):
+                            mime_recovery._stage_legacy_migration_evidence(handle)
+                        os._exit(152)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 151)
+                    handle.close()
+                    with self.assertRaises(installation_registry.RegistryError):
+                        installation_registry.acquire(mime_recovery=True)
+                    with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as resumed:
+                        self.assertEqual(mime_recovery._resume_legacy_migration_evidence(resumed)['legacy_schema'], schema)
+                        self.assertFalse(mime_recovery._stage_legacy_migration_evidence(resumed)['authorizes_write'])
+                        conflict = changed.replace(b'inode/directory=' + default,
+                                                   b'inode/directory=foreign.desktop', 1)
+                        target.write_bytes(conflict)
+                        with self.assertRaises(mime_recovery.MimeRecoveryError):
+                            mime_recovery._cancel_legacy_migration_evidence(resumed)
+                        self.assertIn(installation_registry.MIME_LEGACY_MIGRATION, resumed.mime_names())
+                        revised = changed + b'text/html=another.desktop;\n'
+                        target.write_bytes(revised)
+                        with self.assertRaises(mime_recovery.MimeRecoveryError):
+                            mime_recovery._resume_legacy_migration_evidence(resumed)
+                        mime_recovery._cancel_legacy_migration_evidence(resumed)
+                        self.assertEqual(target.read_bytes(), revised)
+                        self.assertFalse(mime_recovery._stage_legacy_migration_evidence(resumed)['authorizes_write'])
+                        child = os.fork()
+                        if child == 0:
+                            unlink = os.unlink
+                            def exit_after_cancel(name, *args, **kwargs):
+                                unlink(name, *args, **kwargs)
+                                if name == installation_registry.MIME_LEGACY_MIGRATION:
+                                    os._exit(153)
+                            with patch.object(os, 'unlink', side_effect=exit_after_cancel):
+                                mime_recovery._cancel_legacy_migration_evidence(resumed)
+                            os._exit(154)
+                        _, status = os.waitpid(child, 0)
+                        self.assertEqual(os.waitstatus_to_exitcode(status), 153)
+                        self.assertEqual(target.read_bytes(), revised)
+                        self.assertEqual(resumed.names() | resumed.mime_names() | resumed.menu_names(), names)
+                        self.assertEqual({name: resumed.read(name) for name in names}, records)
+                target.write_bytes(baseline)
+            mime_recovery.set_default_file_manager()
+            assert_preserved(5, 'dpane.desktop')
+            observe_unrelated(5)
+            mime_recovery.restore()
+            assert_preserved(4, 'other.desktop')
+            observe_unrelated(4)
+            self._candidate('1.1')
+            installer.update('1.1')
+            assert_preserved(7, 'other.desktop')
+            observe_unrelated(7)
+            mime_recovery.restore_candidate_registration()
+            self.assertEqual(target.read_bytes(), original)
+            self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+
     def test_explicit_default_driver_preserves_unrelated_changes(self):
         self._guarded_candidate_desktop(True, default_draft='explicit-driver')
 
@@ -3218,6 +3384,7 @@ class FormalInstallationTests(unittest.TestCase):
                      installation_registry.MIME_RETIRED_RESTORED, installation_registry.MIME_RETIRED_CANCEL,
                      installation_registry.MIME_RETIRED_APPLY_INTENT, installation_registry.MIME_RETIRED_STAGED,
                      installation_registry.MIME_RETIRED_STAGE_CANCEL, installation_registry.MIME_RETIRED_REPLACE,
+                     installation_registry.MIME_LEGACY_MIGRATION,
                      installation_registry.MIME_GUARD_PLAN, installation_registry.MIME_GUARD_BEFORE,
                      installation_registry.MIME_GUARD_PLANNED, installation_registry.MIME_GUARD_CANCEL,
                      installation_registry.MIME_GUARD_INTENT, installation_registry.MIME_GUARD_STAGED,
@@ -3285,6 +3452,7 @@ class FormalInstallationTests(unittest.TestCase):
                      installation_registry.MIME_RETIRED_RESTORED, installation_registry.MIME_RETIRED_CANCEL,
                      installation_registry.MIME_RETIRED_APPLY_INTENT, installation_registry.MIME_RETIRED_STAGED,
                      installation_registry.MIME_RETIRED_STAGE_CANCEL, installation_registry.MIME_RETIRED_REPLACE,
+                     installation_registry.MIME_LEGACY_MIGRATION,
                      installation_registry.MIME_GUARD_PLAN, installation_registry.MIME_GUARD_BEFORE,
                      installation_registry.MIME_GUARD_PLANNED, installation_registry.MIME_GUARD_CANCEL,
                      installation_registry.MIME_GUARD_INTENT, installation_registry.MIME_GUARD_STAGED,

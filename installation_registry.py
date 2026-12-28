@@ -67,6 +67,7 @@ MIME_RETIRED_APPLY_INTENT = 'mime-retired-apply-intent-v1.json'
 MIME_RETIRED_STAGED = 'mime-retired-staged-v1.json'
 MIME_RETIRED_STAGE_CANCEL = 'mime-retired-stage-cancel-v1.json'
 MIME_RETIRED_REPLACE = 'mime-retired-replace-v1.json'
+MIME_LEGACY_MIGRATION = 'mime-legacy-migration-plan-v1.json'
 MIME_GUARD_PLAN = 'mime-guard-plan-v1.json'
 MIME_GUARD_BEFORE = 'mime-guard-before-v1.snapshot'
 MIME_GUARD_PLANNED = 'mime-guard-planned-v1.snapshot'
@@ -151,7 +152,7 @@ MIME_RETIRED_ALL_RECORDS = MIME_RETIRED_PLAN_RECORDS | {MIME_RETIRED_CANCEL, MIM
                                                          MIME_RETIRED_STAGED, MIME_RETIRED_STAGE_CANCEL,
                                                          MIME_RETIRED_REPLACE}
 MIME_MERGE_RECORDS = (MIME_MERGE_DRAFT_RECORDS | MIME_RETIRED_ALL_RECORDS | MIME_GUARD_RECORDS |
-                      {MIME_MERGE_CLEANUP, MIME_REMOVE_INTENT, MIME_REMOVE_ACTIVE})
+                      {MIME_MERGE_CLEANUP, MIME_REMOVE_INTENT, MIME_REMOVE_ACTIVE, MIME_LEGACY_MIGRATION})
 ALL_MIME_RECORDS = MIME_RECORDS | {MIME_NEXT_METADATA, MIME_DEFAULT_PREPARE,
                                    MIME_DEFAULT_APPLIED, MIME_DEFAULT_METADATA, MIME_DEFAULT_SOURCE,
                                    MIME_REBIND, MIME_OLD_METADATA,
