@@ -1072,7 +1072,7 @@ class FormalInstallationTests(unittest.TestCase):
             with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
                 self.assertEqual(mime_recovery._publish_experimental_guard(handle), 'published')
 
-    def _guarded_candidate_desktop(self, existing, late_change=True, finalize=False):
+    def _guarded_candidate_desktop(self, existing, late_change=True, finalize=False, interrupt_default=False):
         import candidate_default_probe
         root = Path(self.tmp.name)
         data, config, empty = root / 'data', root / 'config', root / 'empty'
@@ -1212,6 +1212,25 @@ class FormalInstallationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     mime_recovery._resume_experimental_guarded_default(handle)
                 target.write_bytes(applied_before_default)
+                if interrupt_default == 'change':
+                    child = os.fork()
+                    if child == 0:
+                        replace = os.replace
+                        def exit_after_default_replace(src, dst, *args, **kwargs):
+                            replace(src, dst, *args, **kwargs)
+                            if dst == 'mimeapps.list':
+                                os._exit(129)
+                        with patch.object(os, 'replace', side_effect=exit_after_default_replace):
+                            mime_recovery._resume_experimental_guarded_default(handle)
+                        os._exit(130)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 129)
+                    after_replace = target.read_bytes()
+                    self.assertIn(b'inode/directory=dpane.desktop;', after_replace)
+                    with self.assertRaises(ValueError):
+                        mime_recovery._resume_experimental_guarded_default(handle)
+                    self.assertEqual(target.read_bytes(), after_replace)
+                    return
                 child = os.fork()
                 if child == 0:
                     commit = handle.commit_staged
@@ -1243,6 +1262,25 @@ class FormalInstallationTests(unittest.TestCase):
                 _, status = os.waitpid(child, 0)
                 self.assertEqual(os.waitstatus_to_exitcode(status), 125)
                 self.assertEqual(mime_recovery._observe_experimental_guarded_default(handle), 'default')
+                if interrupt_default == 'restore':
+                    child = os.fork()
+                    if child == 0:
+                        replace = os.replace
+                        def exit_after_restore_replace(src, dst, *args, **kwargs):
+                            replace(src, dst, *args, **kwargs)
+                            if dst == 'mimeapps.list':
+                                os._exit(131)
+                        with patch.object(os, 'replace', side_effect=exit_after_restore_replace):
+                            mime_recovery._resume_experimental_guarded_default_restore(handle)
+                        os._exit(132)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 131)
+                    after_replace = target.read_bytes()
+                    self.assertIn(b'inode/directory=other.desktop;', after_replace)
+                    with self.assertRaises(ValueError):
+                        mime_recovery._resume_experimental_guarded_default_restore(handle)
+                    self.assertEqual(target.read_bytes(), after_replace)
+                    return
                 child = os.fork()
                 if child == 0:
                     commit = handle.commit_staged
@@ -1491,6 +1529,12 @@ class FormalInstallationTests(unittest.TestCase):
 
     def test_guarded_candidate_desktop_with_existing_config(self):
         self._guarded_candidate_desktop(True)
+
+    def test_guarded_default_interrupted_after_replace_preserves_state(self):
+        self._guarded_candidate_desktop(True, interrupt_default='change')
+
+    def test_guarded_default_restore_interrupted_after_replace_preserves_state(self):
+        self._guarded_candidate_desktop(True, interrupt_default='restore')
 
     def test_guarded_candidate_desktop_restores_absent_config(self):
         self._guarded_candidate_desktop(False, late_change=False)
