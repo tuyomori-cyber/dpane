@@ -5,6 +5,8 @@ Unknown or partially verified states remain recorded and block unrelated
 operations. GIO observations are kept separate from restoration success.
 """
 import hashlib
+import base64
+import binascii
 import contextlib
 import json
 import os
@@ -4639,6 +4641,26 @@ def _observe_legacy_rebound_for_migration(handle):
         os.close(config)
 
 
+def _legacy_migration_proposals(handle, schema, current, records):
+    """Recalculate proposals from a saved or current configuration, without writes."""
+    applied = records[registry.MIME_APPLIED][0]
+    if schema == 5:
+        planned = records[registry.MIME_DEFAULT_APPLIED][0]
+        proposals = {'restore-default': plan_guarded_default_restore(applied, planned, current, DESKTOP_ID)}
+    else:
+        _, before, prepared = _prepared(handle)
+        original = None if prepared['before_absent'] else before[0]
+        proposals = {'change-default': plan_guarded_default_change(applied, current, DESKTOP_ID),
+                     'remove-candidate': plan_candidate_restoration(original, applied, current, DESKTOP_ID)}
+    expected_status = {'restore-default': 'restore-target', 'change-default': 'change-target',
+                       'remove-candidate': 'restore-target'}
+    if any(plan.status != expected_status[kind] for kind, plan in proposals.items()):
+        raise MimeRecoveryError('旧候補の移行案が対象競合のため作成できません')
+    return {kind: {'status': plan.status, 'prior_file_absent': plan.prior_file_absent,
+                   'result_sha256': None if plan.content is None else hashlib.sha256(plan.content).hexdigest()}
+            for kind, plan in proposals.items()}
+
+
 def _legacy_migration_evidence(handle):
     """Bind a read-only observation to all original records and their identities."""
     if registry.MIME_LEGACY_MIGRATION in handle.mime_names():
@@ -4654,10 +4676,12 @@ def _legacy_migration_evidence(handle):
         raise MimeRecoveryError('旧候補の移行対象ではありません')
     names = handle.mime_names()
     records = {name: handle.read(name) for name in names}
+    plan_values = _legacy_migration_proposals(handle, schema, observed[1], records)
     value = {'schema': 1, 'kind': 'legacy-candidate-migration-observation', 'authorizes_write': False,
              'legacy_schema': schema, 'committed_sha256': hashlib.sha256(committed[0]).hexdigest(),
              'committed_identity': committed[1], 'current_sha256': hashlib.sha256(observed[1]).hexdigest(),
-             'current_identity': observed[2],
+             'current_identity': observed[2], 'current_base64': base64.b64encode(observed[1]).decode('ascii'),
+             'proposals': plan_values,
              'records': {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
                          for name, item in records.items()}}
     again = (_observe_legacy_default_for_migration(handle) if schema == 5
@@ -4680,14 +4704,39 @@ def _resume_legacy_migration_evidence(handle, *, allow_unrelated=False):
             return getattr(handle, name)
         def mime_names(self):
             return handle.mime_names() - {registry.MIME_LEGACY_MIGRATION}
-    fresh = _legacy_migration_evidence(OriginalView())
+    view = OriginalView()
+    fresh = _legacy_migration_evidence(view)
+    try:
+        snapshot = base64.b64decode(value.get('current_base64', ''), validate=True)
+        saved_records = {name: view.read(name) for name in view.mime_names()}
+        if (hashlib.sha256(snapshot).hexdigest() != value.get('current_sha256')
+                or value.get('proposals') != _legacy_migration_proposals(
+                    view, value.get('legacy_schema'), snapshot, saved_records)):
+            raise MimeRecoveryError('旧候補の保存済み設定または移行案が一致しません')
+    except (ValueError, TypeError, binascii.Error) as error:
+        raise MimeRecoveryError(f'旧候補の保存済み設定を確認できません: {error}') from error
     if allow_unrelated:
         saved_value, fresh_value = dict(value), json.loads(fresh)
         if (set(saved_value) != set(fresh_value) or not isinstance(saved_value.get('current_sha256'), str)
                 or not re.fullmatch(r'[0-9a-f]{64}', saved_value['current_sha256'])):
             raise MimeRecoveryError('旧候補の移行予定が不正です')
+        saved_plans, fresh_plans = saved_value.get('proposals'), fresh_value.get('proposals')
+        if (not isinstance(saved_plans, dict) or set(saved_plans) != set(fresh_plans)
+                or any(not isinstance(plan, dict) or set(plan) != {'status', 'prior_file_absent', 'result_sha256'}
+                       or type(plan['prior_file_absent']) is not bool or not isinstance(plan['status'], str)
+                       or (plan['result_sha256'] is not None and
+                           (not isinstance(plan['result_sha256'], str)
+                            or not re.fullmatch(r'[0-9a-f]{64}', plan['result_sha256'])))
+                       for plan in saved_plans.values())):
+            raise MimeRecoveryError('旧候補の移行案が不正です')
+        saved_value['proposals'] = {kind: {key: item for key, item in plan.items() if key != 'result_sha256'}
+                                    for kind, plan in saved_plans.items()}
+        fresh_value['proposals'] = {kind: {key: item for key, item in plan.items() if key != 'result_sha256'}
+                                    for kind, plan in fresh_plans.items()}
         saved_value.pop('current_sha256', None)
         fresh_value.pop('current_sha256', None)
+        saved_value.pop('current_base64', None)
+        fresh_value.pop('current_base64', None)
         matches = saved_value == fresh_value
     else:
         matches = fresh == raw[0]
@@ -4701,6 +4750,8 @@ def _stage_legacy_migration_evidence(handle):
     if registry.MIME_LEGACY_MIGRATION in handle.mime_names():
         return _resume_legacy_migration_evidence(handle)
     evidence = _legacy_migration_evidence(handle)
+    if len(evidence) > registry.MAX_RECORD_BYTES:
+        raise MimeRecoveryError('旧候補の移行観測が記録可能な上限を超えています')
     handle.create(registry.MIME_LEGACY_MIGRATION, evidence)
     return _resume_legacy_migration_evidence(handle)
 

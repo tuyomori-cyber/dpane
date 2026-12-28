@@ -2104,7 +2104,21 @@ class FormalInstallationTests(unittest.TestCase):
                     with self.assertRaises(installation_registry.RegistryError):
                         installation_registry.acquire(mime_recovery=True)
                     with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as resumed:
-                        self.assertEqual(mime_recovery._resume_legacy_migration_evidence(resumed)['legacy_schema'], schema)
+                        evidence = mime_recovery._resume_legacy_migration_evidence(resumed)
+                        self.assertEqual(evidence['legacy_schema'], schema)
+                        applied = resumed.read(installation_registry.MIME_APPLIED)[0]
+                        if schema == 5:
+                            planned = resumed.read(installation_registry.MIME_DEFAULT_APPLIED)[0]
+                            expected_plan = mime_recovery.plan_guarded_default_restore(applied, planned, changed, 'dpane.desktop')
+                            expected_plans = {'restore-default': expected_plan}
+                        else:
+                            expected_plans = {
+                                'change-default': mime_recovery.plan_guarded_default_change(applied, changed, 'dpane.desktop'),
+                                'remove-candidate': mime_recovery.plan_candidate_restoration(original, applied, changed, 'dpane.desktop')}
+                        for kind, plan in expected_plans.items():
+                            digest = None if plan.content is None else hashlib.sha256(plan.content).hexdigest()
+                            self.assertEqual(evidence['proposals'][kind]['result_sha256'], digest)
+                            self.assertIn(b'text/plain=unrelated.desktop;', plan.content)
                         self.assertFalse(mime_recovery._stage_legacy_migration_evidence(resumed)['authorizes_write'])
                         conflict = changed.replace(b'inode/directory=' + default,
                                                    b'inode/directory=foreign.desktop', 1)
@@ -2116,9 +2130,30 @@ class FormalInstallationTests(unittest.TestCase):
                         target.write_bytes(revised)
                         with self.assertRaises(mime_recovery.MimeRecoveryError):
                             mime_recovery._resume_legacy_migration_evidence(resumed)
+                        marker = (self.home / '.local/state' / installation_registry.REGISTRY /
+                                  installation_registry.MIME_LEGACY_MIGRATION)
+                        marker_bytes = marker.read_bytes()
+                        corrupt = json.loads(marker_bytes)
+                        corrupt['current_base64'] = 'YQ=='
+                        marker.write_bytes(mime_recovery._json(corrupt))
+                        with self.assertRaises(mime_recovery.MimeRecoveryError):
+                            mime_recovery._cancel_legacy_migration_evidence(resumed)
+                        self.assertEqual(marker.read_bytes(), mime_recovery._json(corrupt))
+                        corrupt = json.loads(marker_bytes)
+                        first = next(iter(corrupt['proposals']))
+                        corrupt['proposals'][first]['result_sha256'] = '0' * 64
+                        marker.write_bytes(mime_recovery._json(corrupt))
+                        with self.assertRaises(mime_recovery.MimeRecoveryError):
+                            mime_recovery._cancel_legacy_migration_evidence(resumed)
+                        self.assertEqual(marker.read_bytes(), mime_recovery._json(corrupt))
+                        marker.write_bytes(marker_bytes)
                         mime_recovery._cancel_legacy_migration_evidence(resumed)
                         self.assertEqual(target.read_bytes(), revised)
-                        self.assertFalse(mime_recovery._stage_legacy_migration_evidence(resumed)['authorizes_write'])
+                        replanned = mime_recovery._stage_legacy_migration_evidence(resumed)
+                        self.assertFalse(replanned['authorizes_write'])
+                        for kind in expected_plans:
+                            self.assertNotEqual(replanned['proposals'][kind]['result_sha256'],
+                                                evidence['proposals'][kind]['result_sha256'])
                         child = os.fork()
                         if child == 0:
                             unlink = os.unlink
@@ -2148,6 +2183,13 @@ class FormalInstallationTests(unittest.TestCase):
             mime_recovery.restore_candidate_registration()
             self.assertEqual(target.read_bytes(), original)
             self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+
+    def test_legacy_migration_oversize_evidence_stops_before_creating_record(self):
+        handle = SimpleNamespace(mime_names=lambda: set(), create=lambda *_: self.fail('unexpected record'))
+        with patch.object(mime_recovery, '_legacy_migration_evidence', return_value=b'x' * 21), \
+                patch.object(installation_registry, 'MAX_RECORD_BYTES', 20):
+            with self.assertRaisesRegex(mime_recovery.MimeRecoveryError, '上限'):
+                mime_recovery._stage_legacy_migration_evidence(handle)
 
     def test_explicit_default_driver_preserves_unrelated_changes(self):
         self._guarded_candidate_desktop(True, default_draft='explicit-driver')
