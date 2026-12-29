@@ -289,6 +289,17 @@ class FormalInstaller:
                         if isinstance(current.get('mime_recovery'), dict):
                             mime_recovery._validate_experimental_guarded_ready(handle)
                             return
+                    if not handle.mime_names():
+                        import candidate_default_probe
+                        try:
+                            candidate_default_probe.observe(mime_recovery.DESKTOP_ID)
+                        except candidate_default_probe.CandidateProbeError:
+                            pass
+                        else:
+                            mime_recovery._stage_explicit_candidate_observation(handle)
+                    if installation_registry.MIME_EXPLICIT_OBSERVATION in handle.mime_names():
+                        mime_recovery._resume_explicit_candidate_experiment(handle)
+                        return
                     mime_recovery._resume_guarded_candidate_experiment(handle)
                 return
             for _ in range(8):
@@ -1904,7 +1915,8 @@ class FormalInstaller:
                                  installation_registry.MIME_DEFAULT_METADATA}
             rebound = nested | {installation_registry.MIME_NEXT_METADATA, installation_registry.MIME_DEFAULT_SOURCE}
             if _experimental_guard:
-                if (installation_registry.MIME_GUARD_ASSOC_INTENT not in mime_names
+                if ((installation_registry.MIME_GUARD_ASSOC_INTENT not in mime_names
+                        and not installation_registry.MIME_EXPLICIT_RECORDS <= mime_names)
                         or mime_names & installation_registry.MIME_GUARD_ANCHORS
                         or mime_recovery._observe_guarded_candidate_base(handle) != 'applied'):
                     raise InstallationError('保護付き候補の旧版整理開始状態に未対応です')
@@ -2043,7 +2055,8 @@ class FormalInstaller:
                                  installation_registry.MIME_DEFAULT_METADATA}
             rebound = nested | {installation_registry.MIME_NEXT_METADATA, installation_registry.MIME_DEFAULT_SOURCE}
             if _experimental_guard:
-                if (installation_registry.MIME_GUARD_ASSOC_INTENT not in mime_names
+                if ((installation_registry.MIME_GUARD_ASSOC_INTENT not in mime_names
+                        and not installation_registry.MIME_EXPLICIT_RECORDS <= mime_names)
                         or mime_names & installation_registry.MIME_GUARD_ANCHORS
                         or mime_recovery._observe_guarded_candidate_base(handle) != 'applied'):
                     raise InstallationError('保護付き候補の更新開始状態に未対応です')

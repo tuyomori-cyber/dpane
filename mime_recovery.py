@@ -426,7 +426,7 @@ def _resume_experimental_guard_draft(handle):
         def __getattr__(self, name):
             return getattr(handle, name)
         def mime_names(self):
-            return handle.mime_names() - registry.MIME_GUARD_RECORDS
+            return handle.mime_names() - (registry.MIME_GUARD_RECORDS | registry.MIME_EXPLICIT_RECORDS)
     present = handle.mime_names()
     if present not in [set(order[:i]) for i in range(1, len(order) + 1)]:
         raise MimeRecoveryError('保護設定の実験案の記録順序が一致しません')
@@ -816,7 +816,7 @@ def _observe_experimental_guarded_association(handle, *, allow_unrelated=False, 
         def __getattr__(self, name):
             return getattr(handle, name)
         def mime_names(self):
-            return handle.mime_names() - registry.MIME_GUARD_RECORDS
+            return handle.mime_names() - (registry.MIME_GUARD_RECORDS | registry.MIME_EXPLICIT_RECORDS)
     class GuardView:
         def __getattr__(self, name):
             return getattr(handle, name)
@@ -898,7 +898,7 @@ def _resume_experimental_guarded_association(handle):
         def __getattr__(self, name):
             return getattr(handle, name)
         def mime_names(self):
-            return handle.mime_names() - registry.MIME_GUARD_RECORDS
+            return handle.mime_names() - (registry.MIME_GUARD_RECORDS | registry.MIME_EXPLICIT_RECORDS)
     if state == 'candidate':
         planned = plan_candidate_association(handle.read(registry.MIME_GUARD_PLANNED)[0], DESKTOP_ID)
         begin(planned=planned, candidate=True, _candidate_registration=True, _separate_candidate=True,
@@ -923,52 +923,455 @@ def _resume_experimental_guarded_association(handle):
     return state
 
 
-def _observe_unguarded_candidate(handle, *, allowed_temporary=None, rearmed_identity=None, independent=False):
-    """Authenticate an explicit-default candidate before a target-key plan."""
+def _explicit_candidate_observation(handle):
+    """Observe an explicit default before registration; authorize no writes."""
+    import candidate_default_probe
     import candidate_desktop
+    import menu_registration
     if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
             or not handle.mime_merge_recovery or handle.names() != {registry.COMMITTED}
-            or handle.mime_names() != registry.MIME_RECORDS | {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}):
-        raise MimeRecoveryError('明示既定の候補状態を確認できません')
-    committed, record = _record(handle)
-    _, _, prepared = _prepared(handle)
-    metadata_raw, metadata = _load_json(handle, registry.MIME_METADATA)
-    applied = handle.read(registry.MIME_APPLIED)
-    saved_identity = metadata.get('applied_identity') if isinstance(metadata, dict) else None
-    if (not isinstance(saved_identity, list) or len(saved_identity) != 3
-            or any(type(part) is not int or part < 0 for part in saved_identity)
-            or metadata_raw[0] != _json(metadata)
-            or metadata != dict(prepared, applied_sha256=hashlib.sha256(applied[0]).hexdigest(),
-                                applied_identity=saved_identity, planned=True)
-            or record['operation'] not in ('mime-change', 'update', 'prune')
-            or record['mime_recovery'] != _reference(metadata)):
-        raise MimeRecoveryError('明示既定の候補記録が一致しません')
-    identity = saved_identity if rearmed_identity is None else rearmed_identity
-    if (not isinstance(identity, list) or len(identity) != 3
-            or any(type(part) is not int or part < 0 for part in identity)):
-        raise MimeRecoveryError('明示既定の候補設定の実体が不正です')
+            or handle.mime_names() or not handle.menu_names()):
+        raise MimeRecoveryError('明示既定の候補登録前を観測できません')
+    committed, _, _ = candidate_desktop._validated_committed(handle)
+    menu_registration.verify(handle)
+    menus = {name: handle.read(name) for name in handle.menu_names()}
+    observed = candidate_default_probe.observe(DESKTOP_ID)
+    config = _open_target(observed['target_directory'])
+    try:
+        installation_paths.verify_xdg_directory_path(observed['target_directory'], config)
+        _reject_temporaries(config)
+    finally:
+        os.close(config)
+    evidence = {'schema': 1, 'kind': 'explicit-candidate-observation', 'authorizes_write': False,
+                'committed': {'sha256': hashlib.sha256(committed[0]).hexdigest(), 'identity': committed[1]},
+                'menu': {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+                         for name, item in menus.items()},
+                'observation': candidate_desktop._observed_record(observed)}
+    if (candidate_default_probe.observe(DESKTOP_ID) != observed or handle.names() != {registry.COMMITTED}
+            or handle.mime_names() or handle.read(registry.COMMITTED) != committed
+            or handle.menu_names() != set(menus)
+            or any(handle.read(name) != item for name, item in menus.items())):
+        raise MimeRecoveryError('明示既定の候補登録前の観測中に状態が変更されました')
+    return _json(evidence)
+
+
+def _resume_explicit_candidate_observation(handle):
+    """Revalidate a non-authorizing observation and preserve it on mismatch."""
+    marker = registry.MIME_EXPLICIT_OBSERVATION
+    if handle.mime_names() != {marker}:
+        raise MimeRecoveryError('明示既定の観測記録が不足または競合しています')
+    saved = handle.read(marker)
+    class SourceView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - {marker}
+    if (_explicit_candidate_observation(SourceView()) != saved[0]
+            or handle.mime_names() != {marker} or handle.read(marker) != saved):
+        raise MimeRecoveryError('明示既定の観測記録と現在の状態が一致しません')
+    return saved
+
+
+def _stage_explicit_candidate_observation(handle):
+    evidence = _explicit_candidate_observation(handle)
+    handle.create(registry.MIME_EXPLICIT_OBSERVATION, evidence)
+    return _resume_explicit_candidate_observation(handle)
+
+
+def _cancel_explicit_candidate_observation(handle):
+    saved = _resume_explicit_candidate_observation(handle)
+    if (_resume_explicit_candidate_observation(handle) != saved
+            or handle.read(registry.MIME_EXPLICIT_OBSERVATION) != saved):
+        raise MimeRecoveryError('明示既定の観測記録が変更されました')
+    os.unlink(registry.MIME_EXPLICIT_OBSERVATION, dir_fd=handle.registry)
+    os.fsync(handle.registry)
+    handle.validate()
+
+
+def _observe_explicit_candidate_prepare(handle):
+    """Validate an explicit-default observation and prepared desktop plan."""
+    import candidate_desktop
+    observation = registry.MIME_EXPLICIT_OBSERVATION
+    prepare = registry.DESKTOP_PREPARE
+    if handle.mime_names() != {observation, prepare}:
+        raise MimeRecoveryError('明示既定の候補準備記録が不足または競合しています')
+    saved, prepared = handle.read(observation), handle.read(prepare)
+    class SourceView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - {observation, prepare}
+    fresh = _explicit_candidate_observation(SourceView())
+    committed, layout, _ = candidate_desktop._validated_committed(SourceView())
+    evidence = json.loads(fresh)
+    expected = {'schema': 1, 'committed_sha256': hashlib.sha256(committed[0]).hexdigest(),
+                'candidate_id': DESKTOP_ID,
+                'candidate_sha256': hashlib.sha256(candidate_desktop._expected(layout)).hexdigest(),
+                'candidate_mode': 0o600, 'observation': evidence['observation']}
+    if (saved[0] != fresh or prepared[0] != _json(expected)
+            or handle.mime_names() != {observation, prepare}
+            or handle.read(observation) != saved or handle.read(prepare) != prepared
+            or handle.read(registry.COMMITTED) != committed):
+        raise MimeRecoveryError('明示既定の候補準備と観測が一致しません')
+    return saved, prepared
+
+
+def _stage_explicit_candidate_prepare(handle):
+    """Persist a desktop preparation only, after rechecking the observation."""
+    import candidate_desktop
+    if handle.mime_names() == {registry.MIME_EXPLICIT_OBSERVATION, registry.DESKTOP_PREPARE}:
+        return _observe_explicit_candidate_prepare(handle)
+    saved = _resume_explicit_candidate_observation(handle)
+    class CandidateView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - {registry.MIME_EXPLICIT_OBSERVATION}
+    if handle.read(registry.MIME_EXPLICIT_OBSERVATION) != saved:
+        raise MimeRecoveryError('明示既定の観測記録が変更されました')
+    candidate_desktop._prepare(CandidateView())
+    return _observe_explicit_candidate_prepare(handle)
+
+
+def _cancel_explicit_candidate_prepare(handle):
+    saved, prepared = _observe_explicit_candidate_prepare(handle)
+    if (_observe_explicit_candidate_prepare(handle) != (saved, prepared)
+            or handle.read(registry.DESKTOP_PREPARE) != prepared):
+        raise MimeRecoveryError('明示既定の候補準備記録が変更されました')
+    handle.remove_desktop_record(registry.DESKTOP_PREPARE, prepared)
+    _cancel_explicit_candidate_observation(handle)
+
+
+def _observe_explicit_candidate_created(handle, *, prepared=False):
+    """Authenticate a created candidate against its prior observation."""
+    import candidate_desktop
+    marker = registry.MIME_EXPLICIT_OBSERVATION
+    if type(prepared) is not bool:
+        raise MimeRecoveryError('明示既定の候補の観測条件が不正です')
+    names = {marker, registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
+    if prepared:
+        names |= {registry.MIME_BEFORE, registry.MIME_PREPARE, registry.MIME_APPLIED}
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery or handle.names() != {registry.COMMITTED}
+            or handle.mime_names() != names):
+        raise MimeRecoveryError('明示既定の候補実体を観測できません')
+    saved, evidence = _load_json(handle, marker)
+    fields = {'schema', 'kind', 'authorizes_write', 'committed', 'menu', 'observation'}
+    if (not isinstance(evidence, dict) or set(evidence) != fields or saved[0] != _json(evidence)
+            or type(evidence['schema']) is not int or evidence['schema'] != 1
+            or evidence['kind'] != 'explicit-candidate-observation' or evidence['authorizes_write'] is not False):
+        raise MimeRecoveryError('明示既定の観測記録が不正です')
+    committed = handle.read(registry.COMMITTED)
+    menus = {name: handle.read(name) for name in handle.menu_names()}
+    if (not menus or evidence['committed'] != {'sha256': hashlib.sha256(committed[0]).hexdigest(),
+                                                'identity': committed[1]}
+            or evidence['menu'] != {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+                                    for name, item in menus.items()}):
+        raise MimeRecoveryError('明示既定の観測元記録が変更されました')
+    class CandidateView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - {marker}
+    prepare, metadata, observed = candidate_desktop._validate_candidate(CandidateView(), prepared=prepared)
+    association = {name: handle.read(name) for name in names - {marker, registry.DESKTOP_PREPARE,
+                                                               registry.DESKTOP_METADATA}}
+    if prepared:
+        _, snapshot, plan = _prepared(CandidateView())
+        before = None if plan['before_absent'] else snapshot[0]
+        if (plan_candidate_association(before, DESKTOP_ID) != association[registry.MIME_APPLIED][0]
+                or (None if before is None else hashlib.sha256(before).hexdigest()) != observed['config_sha256']):
+            raise MimeRecoveryError('明示既定の候補関連付け予定が一致しません')
+    if (observed != evidence['observation'] or handle.names() != {registry.COMMITTED}
+            or handle.mime_names() != names or handle.read(marker) != saved
+            or handle.read(registry.COMMITTED) != committed
+            or handle.read(registry.DESKTOP_PREPARE) != prepare
+            or handle.read(registry.DESKTOP_METADATA) != metadata
+            or any(handle.read(name) != item for name, item in association.items())
+            or handle.menu_names() != set(menus)
+            or any(handle.read(name) != item for name, item in menus.items())):
+        raise MimeRecoveryError('明示既定の候補と観測記録が一致しません')
+    return saved, prepare, metadata
+
+
+def _stage_explicit_candidate_create(handle):
+    """Create only a candidate whose preparation is tied to the observation."""
+    import candidate_desktop
+    marker = registry.MIME_EXPLICIT_OBSERVATION
+    if handle.mime_names() == {marker, registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}:
+        return _observe_explicit_candidate_created(handle)
+    saved, prepared = _observe_explicit_candidate_prepare(handle)
+    class CandidateView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - {marker}
+    if (handle.read(marker) != saved or handle.read(registry.DESKTOP_PREPARE) != prepared):
+        raise MimeRecoveryError('明示既定の候補準備が変更されました')
+    candidate_desktop._create(CandidateView())
+    return _observe_explicit_candidate_created(handle)
+
+
+def _stage_explicit_candidate_association_plan(handle):
+    """Save an association plan without authorizing or applying it."""
+    marker = registry.MIME_EXPLICIT_OBSERVATION
+    complete = {marker, registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA,
+                registry.MIME_BEFORE, registry.MIME_PREPARE, registry.MIME_APPLIED}
+    if handle.mime_names() == complete:
+        return _observe_explicit_candidate_created(handle, prepared=True)
+    saved, prepare, metadata = _observe_explicit_candidate_created(handle)
+    class CandidateView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - {marker}
+    _, evidence = _load_json(handle, marker)
+    config = _open_target(evidence['observation']['target_directory'])
+    try:
+        current = _read(config)
+        planned = plan_candidate_association(current, DESKTOP_ID)
+    finally:
+        os.close(config)
+    if (_observe_explicit_candidate_created(handle) != (saved, prepare, metadata)):
+        raise MimeRecoveryError('明示既定の関連付け予定前に状態が変更されました')
+    begin(planned=planned, candidate=True, _candidate_registration=True, _separate_candidate=True,
+          _experimental_handle=CandidateView())
+    return _observe_explicit_candidate_created(handle, prepared=True)
+
+
+def _explicit_association_evidence(handle):
+    """Bind all planned association records without permitting application."""
+    _observe_explicit_candidate_created(handle, prepared=True)
     names = handle.mime_names()
     records = {name: handle.read(name) for name in names}
+    committed = handle.read(registry.COMMITTED)
+    evidence = {'schema': 1, 'kind': 'explicit-association-intent', 'authorizes_write': False,
+                'committed': {'sha256': hashlib.sha256(committed[0]).hexdigest(), 'identity': committed[1]},
+                'records': {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+                            for name, item in records.items()}}
+    _observe_explicit_candidate_created(handle, prepared=True)
+    if (handle.mime_names() != names or handle.read(registry.COMMITTED) != committed
+            or any(handle.read(name) != item for name, item in records.items())):
+        raise MimeRecoveryError('明示既定の関連付け予定の記録中に状態が変更されました')
+    return _json(evidence)
+
+
+def _resume_explicit_association_intent(handle):
+    marker = registry.MIME_EXPLICIT_ASSOC_INTENT
+    source = registry.MIME_EXPLICIT_ASSOC_SOURCE
+    if not {marker, source} <= handle.mime_names():
+        raise MimeRecoveryError('明示既定の関連付け予定記録がありません')
+    saved = handle.read(marker)
+    snapshot = handle.read(source)
+    class SourceView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - {marker, source}
+    evidence = json.loads(_explicit_association_evidence(SourceView()))
+    evidence['source'] = {'sha256': hashlib.sha256(snapshot[0]).hexdigest(), 'identity': snapshot[1]}
+    if (snapshot[0] != handle.read(registry.COMMITTED)[0] or _json(evidence) != saved[0]
+            or handle.read(source) != snapshot or handle.read(marker) != saved):
+        raise MimeRecoveryError('明示既定の関連付け予定記録が一致しません')
+    return saved
+
+
+def _stage_explicit_association_intent(handle):
+    marker = registry.MIME_EXPLICIT_ASSOC_INTENT
+    source = registry.MIME_EXPLICIT_ASSOC_SOURCE
+    if marker in handle.mime_names():
+        return _resume_explicit_association_intent(handle)
+    if source in handle.mime_names():
+        raise MimeRecoveryError('未完成の明示既定の元記録があるため保全停止します')
+    _explicit_association_evidence(handle)
+    committed = handle.read(registry.COMMITTED)
+    handle.create(source, committed[0])
+    snapshot = handle.read(source)
+    class SourceView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - {source}
+    evidence = json.loads(_explicit_association_evidence(SourceView()))
+    if (snapshot[0] != committed[0] or handle.read(registry.COMMITTED) != committed
+            or handle.read(source) != snapshot):
+        raise MimeRecoveryError('明示既定の関連付け元記録が変更されました')
+    evidence['source'] = {'sha256': hashlib.sha256(snapshot[0]).hexdigest(), 'identity': snapshot[1]}
+    handle.create(marker, _json(evidence))
+    return _resume_explicit_association_intent(handle)
+
+
+def _stage_explicit_association_active(handle):
+    """Record application authority only after the complete plan is rechecked."""
+    active = registry.MIME_EXPLICIT_ASSOC_ACTIVE
+    class SourceView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - {active}
+    intent = _resume_explicit_association_intent(SourceView())
+    if active in handle.mime_names():
+        raw = handle.read(active)
+    else:
+        raw = None
+    source = handle.read(registry.MIME_EXPLICIT_ASSOC_SOURCE)
+    value = {'schema': 1, 'kind': 'explicit-association-active', 'authorizes_apply': True,
+             'intent': {'sha256': hashlib.sha256(intent[0]).hexdigest(), 'identity': intent[1]},
+             'source': {'sha256': hashlib.sha256(source[0]).hexdigest(), 'identity': source[1]}}
+    if (_resume_explicit_association_intent(SourceView()) != intent
+            or handle.read(registry.MIME_EXPLICIT_ASSOC_SOURCE) != source):
+        raise MimeRecoveryError('明示既定の関連付け許可前に状態が変更されました')
+    if raw is None:
+        handle.create(active, _json(value))
+        raw = handle.read(active)
+    if raw[0] != _json(value) or handle.read(active) != raw:
+        raise MimeRecoveryError('明示既定の関連付け許可記録が一致しません')
+    return raw
+
+
+def _observe_explicit_association_applied(handle, *, allowed_temporary=None, rearmed_identity=None, independent=False):
+    """Observe a fully committed explicit-default association and its origin."""
+    import candidate_desktop
+    marker, source_name, intent_name, active_name = (registry.MIME_EXPLICIT_OBSERVATION,
+        registry.MIME_EXPLICIT_ASSOC_SOURCE, registry.MIME_EXPLICIT_ASSOC_INTENT, registry.MIME_EXPLICIT_ASSOC_ACTIVE)
+    base = {marker, registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA,
+            registry.MIME_BEFORE, registry.MIME_PREPARE, registry.MIME_APPLIED}
+    names = base | {source_name, intent_name, active_name, registry.MIME_METADATA}
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery or handle.names() != {registry.COMMITTED}
+            or handle.mime_names() != names):
+        raise MimeRecoveryError('明示既定の関連付け確定状態を観測できません')
+    records = {name: handle.read(name) for name in names}
+    committed = handle.read(registry.COMMITTED)
+    source, intent, active = records[source_name], records[intent_name], records[active_name]
+    try:
+        observation = json.loads(records[marker][0], object_pairs_hook=registry.foundation._unique_pairs)
+        intention = json.loads(intent[0], object_pairs_hook=registry.foundation._unique_pairs)
+        enabled = json.loads(active[0], object_pairs_hook=registry.foundation._unique_pairs)
+    except (ValueError, TypeError) as error:
+        raise MimeRecoveryError('明示既定の関連付け記録が不正です') from error
+    reference = lambda item: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+    if (not isinstance(observation, dict) or set(observation) !=
+            {'schema', 'kind', 'authorizes_write', 'committed', 'menu', 'observation'}
+            or records[marker][0] != _json(observation) or type(observation['schema']) is not int
+            or observation['schema'] != 1
+            or observation['kind'] != 'explicit-candidate-observation' or observation['authorizes_write'] is not False
+            or not isinstance(intention, dict) or set(intention) !=
+               {'schema', 'kind', 'authorizes_write', 'committed', 'records', 'source'}
+            or type(intention['schema']) is not int or intention['authorizes_write'] is not False
+            or intention != {'schema': 1, 'kind': 'explicit-association-intent', 'authorizes_write': False,
+                             'committed': observation['committed'],
+                             'records': {name: reference(records[name]) for name in base}, 'source': reference(source)}
+            or intent[0] != _json(intention)
+            or not isinstance(enabled, dict) or type(enabled.get('schema')) is not int
+            or enabled.get('authorizes_apply') is not True
+            or enabled != {'schema': 1, 'kind': 'explicit-association-active', 'authorizes_apply': True,
+                           'intent': reference(intent), 'source': reference(source)}
+            or active[0] != _json(enabled)
+            or not isinstance(observation['committed'], dict)
+            or observation['committed'].get('sha256') != hashlib.sha256(source[0]).hexdigest()):
+        raise MimeRecoveryError('明示既定の関連付けの来歴が一致しません')
+    menus = {name: handle.read(name) for name in handle.menu_names()}
+    if not menus or observation['menu'] != {name: reference(item) for name, item in menus.items()}:
+        raise MimeRecoveryError('明示既定のメニュー記録が変更されました')
+    layout = installation_paths.release_layout()
+    old = installation_operation.parse(source[0], parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+    current = installation_operation.parse(committed[0], parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+    class CandidateView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - {marker, source_name, intent_name, active_name}
+    view = CandidateView()
+    _, snapshot, prepared = _prepared(view)
+    metadata_raw, metadata = _load_json(view, registry.MIME_METADATA)
+    planned = records[registry.MIME_APPLIED][0]
+    saved_identity = metadata.get('applied_identity') if isinstance(metadata, dict) else None
+    identity = saved_identity if rearmed_identity is None else rearmed_identity
+    before = None if prepared['before_absent'] else snapshot[0]
+    if (old['mime_recovery'] is not None or old['operation'] == 'uninstall'
+            or not isinstance(identity, list) or len(identity) != 3
+            or any(type(part) is not int or part < 0 for part in identity)
+            or metadata != dict(prepared, applied_sha256=hashlib.sha256(planned).hexdigest(),
+                                applied_identity=saved_identity, planned=True) or metadata_raw[0] != _json(metadata)
+            or plan_candidate_association(before, DESKTOP_ID) != planned
+            or current != dict(old, operation='mime-change', mime_recovery=_reference(metadata), prune=None,
+                               uninstall=None, previous={'sha256': installation_operation.previous_digest(source[0])})):
+        raise MimeRecoveryError('明示既定の関連付け前後の確定記録が一致しません')
     config = _open_target(prepared['target_directory'])
     try:
         _check_environment(prepared)
         _check_parent(config, prepared)
         installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
         _reject_temporaries(config, allowed=allowed_temporary)
-        current = _read(config)
-        if (current is None or _file_identity(config) != identity
-                or _directory_target_lines(current) != _directory_target_lines(applied[0])):
-            raise MimeRecoveryError('明示既定の候補設定が変更されました')
-        candidate_desktop._validate_candidate(handle, after_config=current, after_identity=identity,
-                                              metadata_ready=True, active=True, independent=independent)
-        if (handle.names() != {registry.COMMITTED} or handle.mime_names() != names
-                or handle.read(registry.COMMITTED) != committed or _read(config) != current
-                or _file_identity(config) != identity
-                or any(handle.read(name) != item for name, item in records.items())):
-            raise MimeRecoveryError('明示既定の候補検査中に状態が変更されました')
-        return 'applied'
+        current_config = _read(config)
+        if (current_config is None or _directory_target_lines(current_config) != _directory_target_lines(planned)
+                or _file_identity(config) != identity):
+            raise MimeRecoveryError('明示既定の適用後設定が変更されました')
+        _, _, observed = candidate_desktop._validate_candidate(view, after_config=current_config,
+            after_identity=identity, metadata_ready=True, active=True, independent=independent)
+        if (observed != observation['observation'] or prepared['before_absent'] != observed['config_absent']
+                or (None if before is None else hashlib.sha256(before).hexdigest()) != observed['config_sha256']
+                or handle.names() != {registry.COMMITTED}
+                or handle.mime_names() != names or handle.read(registry.COMMITTED) != committed
+                or any(handle.read(name) != item for name, item in records.items())
+                or handle.menu_names() != set(menus) or any(handle.read(name) != item for name, item in menus.items())
+                or _read(config) != current_config or _file_identity(config) != identity):
+            raise MimeRecoveryError('明示既定の関連付け確定中に状態が変更されました')
     finally:
         os.close(config)
+    return 'applied'
+
+
+def _apply_explicit_association_experiment(handle):
+    """Apply a verified explicit-default association under the experiment lock."""
+    marker, source, intent, active = (registry.MIME_EXPLICIT_OBSERVATION, registry.MIME_EXPLICIT_ASSOC_SOURCE,
+                                      registry.MIME_EXPLICIT_ASSOC_INTENT, registry.MIME_EXPLICIT_ASSOC_ACTIVE)
+    if registry.MIME_METADATA in handle.mime_names():
+        return _observe_explicit_association_applied(handle)
+    _stage_explicit_association_active(handle)
+    class CandidateView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - {marker, source, intent, active}
+    apply_planned(_candidate_registration=True, _separate_candidate=True, _experimental_handle=CandidateView())
+    return _observe_explicit_association_applied(handle)
+
+
+def _resume_explicit_candidate_experiment(handle):
+    """Drive only the recorded, supported explicit-default registration states."""
+    marker = registry.MIME_EXPLICIT_OBSERVATION
+    desktop = {registry.DESKTOP_PREPARE, registry.DESKTOP_METADATA}
+    planned = {registry.MIME_BEFORE, registry.MIME_PREPARE, registry.MIME_APPLIED}
+    intent = {registry.MIME_EXPLICIT_ASSOC_SOURCE, registry.MIME_EXPLICIT_ASSOC_INTENT}
+    active = registry.MIME_EXPLICIT_ASSOC_ACTIVE
+    for _ in range(8):
+        names = handle.mime_names()
+        if names == {marker}:
+            _stage_explicit_candidate_prepare(handle)
+        elif names == {marker, registry.DESKTOP_PREPARE}:
+            _stage_explicit_candidate_create(handle)
+        elif names == {marker} | desktop:
+            _stage_explicit_candidate_association_plan(handle)
+        elif names == {marker} | desktop | planned:
+            _stage_explicit_association_intent(handle)
+        elif names in ({marker} | desktop | planned | intent,
+                       {marker} | desktop | planned | intent | {active}):
+            return _apply_explicit_association_experiment(handle)
+        elif registry.MIME_METADATA in names:
+            return _observe_explicit_association_applied(handle)
+        else:
+            raise MimeRecoveryError('明示既定の候補登録途中を自動的に再開できません')
+    raise MimeRecoveryError('明示既定の候補登録の実験が未完了です')
+
+
+def _observe_unguarded_candidate(handle, *, allowed_temporary=None, rearmed_identity=None, independent=False):
+    """Accept only a candidate tied to the new explicit-default protocol."""
+    if not registry.MIME_EXPLICIT_RECORDS <= handle.mime_names():
+        raise MimeRecoveryError('明示既定の候補は新旧の来歴を確認できないため保全停止します')
+    return _observe_explicit_association_applied(handle, allowed_temporary=allowed_temporary,
+        rearmed_identity=rearmed_identity, independent=independent)
 
 
 def _validate_guarded_candidate_anchor(handle, anchor_name, *, allowed_temporary=None, independent=False):
@@ -1334,7 +1737,7 @@ def _observe_guarded_default_replace(handle, *, allow_after_unrelated=False, all
             def __getattr__(self, item):
                 return getattr(handle, item)
             def mime_names(self):
-                return handle.mime_names() - registry.MIME_GUARD_RECORDS
+                return handle.mime_names() - (registry.MIME_GUARD_RECORDS | registry.MIME_EXPLICIT_RECORDS)
         class SourceView:
             def __getattr__(self, item):
                 return getattr(handle, item)
@@ -1932,7 +2335,7 @@ def _observe_guarded_default_undo_replace(handle, *, allow_after_unrelated=False
             def __getattr__(self, item):
                 return getattr(handle, item)
             def mime_names(self):
-                return handle.mime_names() - registry.MIME_GUARD_RECORDS
+                return handle.mime_names() - (registry.MIME_GUARD_RECORDS | registry.MIME_EXPLICIT_RECORDS)
         class SourceView:
             def __getattr__(self, item):
                 return getattr(handle, item)
@@ -2201,7 +2604,7 @@ def _observe_experimental_guarded_default(handle, *, allow_unrelated=False):
         def __getattr__(self, name):
             return getattr(handle, name)
         def mime_names(self):
-            return handle.mime_names() - registry.MIME_GUARD_RECORDS
+            return handle.mime_names() - (registry.MIME_GUARD_RECORDS | registry.MIME_EXPLICIT_RECORDS)
     class AssociationView:
         def __getattr__(self, name):
             return getattr(handle, name)
@@ -2323,7 +2726,7 @@ def _resume_experimental_guarded_default(handle):
         def __getattr__(self, name):
             return getattr(handle, name)
         def mime_names(self):
-            return handle.mime_names() - registry.MIME_GUARD_RECORDS
+            return handle.mime_names() - (registry.MIME_GUARD_RECORDS | registry.MIME_EXPLICIT_RECORDS)
     if state == 'association':
         _begin_nested_default(CandidateView(), plan_default_change(handle.read(registry.MIME_APPLIED)[0], DESKTOP_ID))
         state = _observe_experimental_guarded_default(handle)
@@ -2365,7 +2768,7 @@ def _resume_experimental_guarded_default_restore(handle):
         def __getattr__(self, name):
             return getattr(handle, name)
         def mime_names(self):
-            return handle.mime_names() - registry.MIME_GUARD_RECORDS
+            return handle.mime_names() - (registry.MIME_GUARD_RECORDS | registry.MIME_EXPLICIT_RECORDS)
     if _observe_experimental_guarded_default(handle) != 'default':
         raise MimeRecoveryError('保護付き既定解除の状態が変更されました')
     _restore_candidate_default(CandidateView())
@@ -2437,7 +2840,9 @@ def _validate_experimental_guarded_removal(handle):
                                       'explicit', 'explicit-anchored', 'explicit-merged') or raw[0] != _json(marker)
             or not isinstance(marker['records'], dict)):
         raise MimeRecoveryError('保護付き候補の撤去予定が不正です')
-    if not marker['mode'].startswith('explicit'):
+    if marker['mode'].startswith('explicit'):
+        baseline |= registry.MIME_EXPLICIT_RECORDS
+    else:
         baseline |= guard
     if marker['mode'] == 'restored':
         baseline |= {registry.MIME_GUARD_DEFAULT_SOURCE, registry.MIME_GUARD_DEFAULT_INTENT,
@@ -2478,7 +2883,7 @@ def _resume_experimental_guarded_removal(handle):
         def __getattr__(self, name):
             return getattr(handle, name)
         def mime_names(self):
-            return handle.mime_names() - registry.MIME_GUARD_RECORDS
+            return handle.mime_names() - (registry.MIME_GUARD_RECORDS | registry.MIME_EXPLICIT_RECORDS)
     view = CandidateView()
     draft = registry.MIME_MERGE_DRAFT_RECORDS
     remove = draft | {registry.MIME_REMOVE_INTENT, registry.MIME_REMOVE_ACTIVE}
@@ -2524,7 +2929,7 @@ def _experimental_guard_release_evidence(handle):
         def __getattr__(self, name):
             return getattr(handle, name)
         def mime_names(self):
-            return handle.mime_names() - registry.MIME_GUARD_RECORDS
+            return handle.mime_names() - (registry.MIME_GUARD_RECORDS | registry.MIME_EXPLICIT_RECORDS)
     if _observe_experimental_retired_replacement(CandidateView(), allow_after_unrelated=True) != 'after-replace':
         raise MimeRecoveryError('候補の関連付けが復元されていません')
     names = handle.mime_names()
@@ -3151,7 +3556,7 @@ def _stage_experimental_explicit_finalize(handle):
         def __getattr__(self, name):
             return getattr(handle, name)
         def mime_names(self):
-            return handle.mime_names() - registry.MIME_GUARD_RECORDS
+            return handle.mime_names() - (registry.MIME_GUARD_RECORDS | registry.MIME_EXPLICIT_RECORDS)
     if _observe_experimental_retired_replacement(CandidateView(), allow_after_unrelated=True) != 'after-replace':
         raise MimeRecoveryError('候補の関連付けが復元されていません')
     committed, old = _record(handle)
@@ -3164,8 +3569,7 @@ def _stage_experimental_explicit_finalize(handle):
     config = _open_target(prepared['target_directory'])
     try:
         current = _read(config)
-        if prepared['before_absent'] and current == b'':
-            raise MimeRecoveryError('元の設定不在を復元する処理は未完成のため停止します')
+        restore_absence = prepared['before_absent'] and current == b'' and result == b''
         final = dict(old, operation='mime-restore', mime_recovery=None, prune=None, uninstall=None,
                      previous={'sha256': hashlib.sha256(committed[0]).hexdigest()})
         layout = installation_paths.release_layout()
@@ -3177,7 +3581,8 @@ def _stage_experimental_explicit_finalize(handle):
                        'desktop_parent_identity': removal['desktop_parent_identity'],
                        'candidate_identity': removal['candidate_identity'], 'candidate_sha256': removal['candidate_sha256'],
                        'retired_name': removal['retired_name'], 'effective_id': removal['effective_id']}
-        marker = {'schema': 1, 'kind': 'explicit-removal-finalize', 'authorizes_finalize': True,
+        marker = {'schema': 1, 'kind': 'explicit-absent-finalize' if restore_absence else 'explicit-removal-finalize',
+                  'authorizes_finalize': True,
                   'prior_sha256': hashlib.sha256(committed[0]).hexdigest(), 'prior_identity': committed[1],
                   'final_record': final, 'observation': observation, 'order': sorted(names),
                   'records': {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
@@ -3204,7 +3609,8 @@ def _observe_experimental_guard_finalize(handle):
     fields = {'schema', 'kind', 'authorizes_finalize', 'prior_sha256', 'prior_identity',
               'final_record', 'observation', 'order', 'records'}
     if (not isinstance(marker, dict) or set(marker) != fields or type(marker['schema']) is not int
-            or marker['schema'] != 1 or marker['kind'] not in ('guarded-removal-finalize', 'explicit-removal-finalize')
+            or marker['schema'] != 1 or marker['kind'] not in
+               ('guarded-removal-finalize', 'explicit-removal-finalize', 'explicit-absent-finalize')
             or marker['authorizes_finalize'] is not True or raw[0] != _json(marker)
             or not isinstance(marker['records'], dict) or not isinstance(marker['order'], list)
             or marker['order'] != sorted(marker['records']) or registry.MIME_GUARD_FINALIZE in marker['records']
@@ -3215,7 +3621,7 @@ def _observe_experimental_guard_finalize(handle):
                 registry.MIME_GUARD_RELEASE_PLAN, registry.MIME_GUARD_RELEASE_CURRENT,
                 registry.MIME_GUARD_RELEASE_RESULT, registry.MIME_GUARD_RELEASE_INTENT,
                 registry.MIME_GUARD_RELEASE_ACTIVE}
-    if marker['kind'] == 'explicit-removal-finalize':
+    if marker['kind'] in ('explicit-removal-finalize', 'explicit-absent-finalize'):
         required = {registry.MIME_GUARD_REMOVE_SOURCE, registry.MIME_GUARD_REMOVE_INTENT,
                     registry.MIME_REMOVE_INTENT, registry.MIME_RETIRED_REPLACE, registry.MIME_RETIRED_STAGED,
                     registry.MIME_RETIRED_RESTORED}
@@ -3269,6 +3675,17 @@ def _observe_experimental_guard_finalize(handle):
             or not isinstance(obs['candidate_identity'], list) or len(obs['candidate_identity']) != 3
             or any(type(part) is not int or part < 0 for part in obs['candidate_identity'])):
         raise MimeRecoveryError('保護付き撤去の環境記録が不正です')
+    if marker['kind'] == 'explicit-absent-finalize':
+        if (not isinstance(obs['target_identity'], list) or len(obs['target_identity']) != 3
+                or any(type(part) is not int or part < 0 for part in obs['target_identity'])
+                or obs['target_keys'] != _directory_target_lines(None)):
+            raise MimeRecoveryError('設定不在の復元記録が不正です')
+        if phase == 'before-commit':
+            _, _, prepared = _prepared(handle)
+            _, staged = _load_json(handle, registry.MIME_RETIRED_STAGED)
+            if (not prepared['before_absent'] or handle.read(registry.MIME_RETIRED_RESTORED)[0] != b''
+                    or not isinstance(staged, dict) or staged.get('temporary_identity') != obs['target_identity']):
+                raise MimeRecoveryError('設定不在の復元元が一致しません')
     data_home = obs['environment']['XDG_DATA_HOME'] or os.path.join(obs['environment']['HOME'] or str(layout.home),
                                                                   '.local', 'share')
     if (not os.path.isabs(data_home) or any(part in ('.', '..') for part in data_home.split('/'))
@@ -3291,7 +3708,11 @@ def _observe_experimental_guard_finalize(handle):
                     candidate_default_probe._desktop_sources_absent(
                         config, (obs['environment']['XDG_CURRENT_DESKTOP'] or '').split(':'))
                     current = _read(config)
-                    if (_directory_target_lines(current) != obs['target_keys']
+                    if marker['kind'] == 'explicit-absent-finalize':
+                        if (current is not None and (phase != 'before-commit' or current != b''
+                                or _file_identity(config) != obs['target_identity'])):
+                            raise MimeRecoveryError('不在に戻す対象設定が変更されました')
+                    elif (_directory_target_lines(current) != obs['target_keys']
                             or (obs['target_identity'] is not None and
                                 (current is None or _file_identity(config) != obs['target_identity']))):
                         raise MimeRecoveryError('保護付き撤去後の対象設定が変更されました')
@@ -3336,6 +3757,21 @@ def _resume_experimental_guard_finalize(handle):
     """Publish a final operation and remove only the authenticated suffix."""
     raw, marker = _load_json(handle, registry.MIME_GUARD_FINALIZE)
     phase, candidate = _observe_experimental_guard_finalize(handle)
+    if marker['kind'] == 'explicit-absent-finalize' and phase == 'before-commit':
+        config = _open_target(marker['observation']['target_directory'])
+        try:
+            if _observe_experimental_guard_finalize(handle) != ('before-commit', 'retired'):
+                raise MimeRecoveryError('設定不在の復元前に状態が変更されました')
+            current = _read(config)
+            if current is not None:
+                if current != b'' or _file_identity(config) != marker['observation']['target_identity']:
+                    raise MimeRecoveryError('不在に戻す対象設定が変更されました')
+                os.unlink('mimeapps.list', dir_fd=config)
+            os.fsync(config)
+            if _read(config) is not None or _observe_experimental_guard_finalize(handle) != ('before-commit', 'retired'):
+                raise MimeRecoveryError('設定不在の復元後に状態が変更されました')
+        finally:
+            os.close(config)
     if phase == 'before-commit':
         committed = handle.read(registry.COMMITTED)
         if registry.PENDING not in handle.names():

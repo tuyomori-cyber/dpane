@@ -1091,7 +1091,20 @@ class FormalInstallationTests(unittest.TestCase):
                    DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
         target = config / 'mimeapps.list'
         original = b'[Added Associations]\ntext/plain=unrelated.desktop;\n' if existing else None
-        if default_draft in ('explicit-driver', 'explicit-guard-entry'):
+        if isinstance(default_draft, str) and default_draft.startswith('explicit-lower-'):
+            lower = empty / 'mimeapps.list'
+            lower.write_bytes(b'[Default Applications]\ninode/directory=other.desktop;\n')
+            lower.chmod(0o600)
+        if default_draft in ('explicit-driver', 'explicit-guard-entry', 'explicit-observation', 'explicit-prepare',
+                             'explicit-create', 'explicit-create-orphan', 'explicit-plan', 'explicit-plan-partial',
+                             'explicit-assoc-intent', 'explicit-assoc-source', 'explicit-apply-active',
+                             'explicit-apply-committed', 'explicit-apply-unrecorded', 'explicit-apply-metadata',
+                             'explicit-apply-pending', 'explicit-new-full', 'explicit-new-remove',
+                             'explicit-driver-resume', 'explicit-maintenance-update', 'explicit-maintenance-prune',
+                             'explicit-maintenance-update-full', 'explicit-maintenance-prune-full',
+                             'explicit-maintenance-update-before', 'explicit-maintenance-update-after',
+                             'explicit-maintenance-prune-before', 'explicit-maintenance-prune-after',
+                             'explicit-maintenance-active', 'explicit-maintenance-rearmed'):
             original = (b'[Default Applications]\ninode/directory=other.desktop;\n'
                         b'[Added Associations]\ntext/plain=unrelated.desktop;\n')
         if original is not None:
@@ -1102,18 +1115,505 @@ class FormalInstallationTests(unittest.TestCase):
                 patch.object(mime_recovery, 'ALLOW_CANDIDATE_REMOVAL_EXPERIMENT', True):
             installer = installation_install.FormalInstaller(self.payload, self.entry)
             installer.install_basic('1.0')
-            if default_draft == 'explicit-guard-entry':
+            if default_draft in ('explicit-maintenance-active', 'explicit-maintenance-rearmed'):
+                self._candidate('1.1')
+                installer.update('1.1')
+                installer.register_candidate(_experimental_guard=True)
+                mime_recovery.set_default_file_manager(_experimental_guard=True)
+                expected = 'dpane.desktop'
+                if default_draft.endswith('rearmed'):
+                    mime_recovery.restore(_experimental_guard=True)
+                    expected = 'other.desktop'
+                self._candidate('1.2')
                 with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
                     names = handle.names() | handle.mime_names() | handle.menu_names()
                     records = {name: handle.read(name) for name in names}
+                config_before = target.read_bytes()
+                candidate_before = (apps / 'dpane.desktop').read_bytes()
+                for operation in (lambda: installer.update('1.2', _experimental_guard=True),
+                                  lambda: installer.prune('1.0', _experimental_guard=True)):
+                    with self.assertRaises(installation_install.InstallationError):
+                        operation()
+                    with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                        self.assertEqual(handle.names() | handle.mime_names() | handle.menu_names(), names)
+                        self.assertEqual({name: handle.read(name) for name in names}, records)
+                    self.assertEqual(target.read_bytes(), config_before)
+                    self.assertEqual((apps / 'dpane.desktop').read_bytes(), candidate_before)
+                    self.assertEqual(candidate_default_probe._query_effective(), expected)
+                return
+            if default_draft in ('explicit-maintenance-update', 'explicit-maintenance-prune',
+                                 'explicit-maintenance-update-full', 'explicit-maintenance-prune-full',
+                                 'explicit-maintenance-update-before', 'explicit-maintenance-update-after',
+                                 'explicit-maintenance-prune-before', 'explicit-maintenance-prune-after'):
+                pruning = 'prune' in default_draft
+                if pruning:
+                    self._candidate('1.1')
+                    installer.update('1.1')
+                installer.register_candidate(_experimental_guard=True)
                 before = target.read_bytes()
-                with self.assertRaises(installation_install.InstallationError):
-                    installer.register_candidate(_experimental_guard=True)
+                if not pruning:
+                    self._candidate('1.1')
+                def maintenance():
+                    if pruning:
+                        installer.prune('1.0', _experimental_guard=True)
+                    else:
+                        installer.update('1.1', _experimental_guard=True)
+                if default_draft.endswith(('before', 'after')):
+                    child = os.fork()
+                    if child == 0:
+                        commit = installation_registry.RegistryHandle.commit_staged
+                        def exit_at_commit(instance, *args, **kwargs):
+                            if default_draft.endswith('after'):
+                                commit(instance, *args, **kwargs)
+                            os._exit(221)
+                        with patch.object(installation_registry.RegistryHandle, 'commit_staged', new=exit_at_commit):
+                            maintenance()
+                        os._exit(222)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 221)
+                    self.assertEqual(installer._resume_guarded_maintenance_experiment(), 'prune' if pruning else 'update')
+                else:
+                    maintenance()
                 with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
-                    self.assertEqual(handle.names() | handle.mime_names() | handle.menu_names(), names)
+                    self.assertEqual(mime_recovery._observe_guarded_candidate_base(handle), 'applied')
+                    self.assertEqual(handle.names(), {installation_registry.COMMITTED})
+                self.assertEqual(target.read_bytes(), before)
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                if default_draft.endswith('full'):
+                    subprocess.run(['update-desktop-database', str(apps)], check=True, capture_output=True)
+                    mime_recovery.set_default_file_manager(_experimental_guard=True)
+                    self.assertEqual(candidate_default_probe._query_effective(), 'dpane.desktop')
+                    mime_recovery.restore(_experimental_guard=True)
+                    target.write_bytes(target.read_bytes() + b'text/css=unrelated-after-maintenance.desktop;\n')
+                    mime_recovery.restore_candidate_registration(_experimental_guard=True)
+                    self.assertIn(b'text/css=unrelated-after-maintenance.desktop;', target.read_bytes())
+                    self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                    installer.uninstall()
+                return
+            if isinstance(default_draft, str) and default_draft.startswith('explicit-lower-'):
+                self.assertFalse(target.exists())
+                observed = candidate_default_probe.observe(mime_recovery.DESKTOP_ID)
+                self.assertIsNone(observed['config'])
+                self.assertEqual(observed['effective_id'], 'other.desktop')
+                installer.register_candidate(_experimental_guard=True)
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    self.assertIn(installation_registry.MIME_EXPLICIT_OBSERVATION, handle.mime_names())
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                if default_draft.endswith('unrelated'):
+                    target.write_bytes(target.read_bytes() + b'text/plain=foreign.desktop;\n')
+                if default_draft not in ('explicit-lower-absent', 'explicit-lower-unrelated'):
+                    child = os.fork()
+                    if child == 0:
+                        create = installation_registry.RegistryHandle.create
+                        commit = installation_registry.RegistryHandle.commit_staged
+                        unlink = os.unlink
+                        def exit_after_marker(instance, name, data):
+                            create(instance, name, data)
+                            if (name == installation_registry.MIME_GUARD_FINALIZE and 'unlink' not in default_draft
+                                    and not default_draft.endswith('commit')):
+                                os._exit(218)
+                        def exit_after_commit(instance, *args, **kwargs):
+                            result = commit(instance, *args, **kwargs)
+                            if default_draft.endswith('commit'):
+                                os._exit(218)
+                            return result
+                        def exit_after_unlink(name, *args, **kwargs):
+                            unlink(name, *args, **kwargs)
+                            if name == 'mimeapps.list':
+                                os._exit(218)
+                        with patch.object(installation_registry.RegistryHandle, 'create', new=exit_after_marker), \
+                                patch.object(installation_registry.RegistryHandle, 'commit_staged', new=exit_after_commit), \
+                                patch.object(os, 'unlink', side_effect=exit_after_unlink if 'unlink' in default_draft else unlink):
+                            mime_recovery.restore_candidate_registration(_experimental_guard=True)
+                        os._exit(219)
+                    _, status = os.waitpid(child, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 218)
+                    if default_draft.endswith('conflict'):
+                        if 'unlink' in default_draft:
+                            self.assertFalse(target.exists())
+                        else:
+                            self.assertEqual(target.read_bytes(), b'')
+                        target.write_bytes(b'[Added Associations]\ntext/plain=foreign.desktop;\n')
+                        with self.assertRaises(mime_recovery.MimeRecoveryError):
+                            mime_recovery.restore_candidate_registration(_experimental_guard=True)
+                        self.assertIn(b'text/plain=foreign.desktop;', target.read_bytes())
+                        if 'unlink' in default_draft:
+                            target.unlink()
+                        else:
+                            target.write_bytes(b'')
+                    if 'unlink' in default_draft or default_draft.endswith('commit'):
+                        self.assertFalse(target.exists())
+                mime_recovery.restore_candidate_registration(_experimental_guard=True)
+                if default_draft.endswith('unrelated'):
+                    self.assertIn(b'text/plain=foreign.desktop;', target.read_bytes())
+                else:
+                    self.assertFalse(target.exists())
+                self.assertEqual(lower.read_bytes(), b'[Default Applications]\ninode/directory=other.desktop;\n')
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                installer.uninstall()
+                return
+            if default_draft == 'explicit-driver-resume':
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    mime_recovery._stage_explicit_candidate_observation(handle)
+                    mime_recovery._stage_explicit_candidate_prepare(handle)
+                    mime_recovery._stage_explicit_candidate_create(handle)
+                    mime_recovery._stage_explicit_candidate_association_plan(handle)
+                    mime_recovery._stage_explicit_association_intent(handle)
+                child = os.fork()
+                if child == 0:
+                    with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                        create = handle.create
+                        def exit_after_active(name, data):
+                            create(name, data)
+                            if name == installation_registry.MIME_EXPLICIT_ASSOC_ACTIVE:
+                                os._exit(216)
+                        with patch.object(handle, 'create', side_effect=exit_after_active):
+                            installer._verify_menu(handle)
+                            mime_recovery._resume_explicit_candidate_experiment(handle)
+                    os._exit(217)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 216)
+                installer.register_candidate(_experimental_guard=True)
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    self.assertEqual(mime_recovery._observe_explicit_association_applied(handle), 'applied')
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                return
+            if default_draft in ('explicit-new-full', 'explicit-new-remove'):
+                before = target.read_bytes()
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    mime_recovery._stage_explicit_candidate_observation(handle)
+                    mime_recovery._stage_explicit_candidate_prepare(handle)
+                    mime_recovery._stage_explicit_candidate_create(handle)
+                    mime_recovery._stage_explicit_candidate_association_plan(handle)
+                    mime_recovery._stage_explicit_association_intent(handle)
+                    self.assertEqual(mime_recovery._apply_explicit_association_experiment(handle), 'applied')
+                    self.assertEqual(mime_recovery._observe_guarded_candidate_base(handle), 'applied')
+                target.write_bytes(target.read_bytes() + b'text/css=unrelated.desktop;\n')
+                for _ in range(2 if default_draft == 'explicit-new-full' else 1):
+                    mime_recovery.set_default_file_manager(_experimental_guard=True)
+                    self.assertEqual(candidate_default_probe._query_effective(), 'dpane.desktop')
+                    installer.register_candidate(_experimental_guard=True)
+                    mime_recovery.restore(_experimental_guard=True)
+                    self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                    installer.register_candidate(_experimental_guard=True)
+                mime_recovery.restore_candidate_registration(_experimental_guard=True)
+                self.assertIn(before, target.read_bytes())
+                self.assertIn(b'text/css=unrelated.desktop;', target.read_bytes())
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                installer.uninstall()
+                return
+            if default_draft in ('explicit-apply-active', 'explicit-apply-committed', 'explicit-apply-unrecorded',
+                                 'explicit-apply-metadata', 'explicit-apply-pending'):
+                before = target.read_bytes()
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    mime_recovery._stage_explicit_candidate_observation(handle)
+                    mime_recovery._stage_explicit_candidate_prepare(handle)
+                    mime_recovery._stage_explicit_candidate_create(handle)
+                    mime_recovery._stage_explicit_candidate_association_plan(handle)
+                    mime_recovery._stage_explicit_association_intent(handle)
+                child = os.fork()
+                if child == 0:
+                    with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                        create = handle.create
+                        publish = mime_recovery._publish_applied
+                        def exit_during_create(name, data):
+                            if name == installation_registry.MIME_METADATA and default_draft.endswith('unrecorded'):
+                                os._exit(214)
+                            create(name, data)
+                            if ((name == installation_registry.MIME_METADATA and default_draft.endswith('metadata'))
+                                    or (name == installation_registry.PENDING and default_draft.endswith('pending'))):
+                                os._exit(214)
+                            if name == installation_registry.MIME_EXPLICIT_ASSOC_ACTIVE and default_draft.endswith('active'):
+                                os._exit(214)
+                        def exit_after_publish(*args, **kwargs):
+                            publish(*args, **kwargs)
+                            os._exit(214)
+                        with patch.object(handle, 'create', side_effect=exit_during_create), \
+                                patch.object(mime_recovery, '_publish_applied',
+                                             side_effect=exit_after_publish if default_draft.endswith('committed') else publish):
+                            mime_recovery._apply_explicit_association_experiment(handle)
+                    os._exit(215)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 214)
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    if default_draft.endswith(('unrecorded', 'metadata', 'pending')):
+                        names = handle.mime_names()
+                        operation_names = handle.names()
+                        records = {name: handle.read(name) for name in names | operation_names}
+                        changed = target.read_bytes()
+                        with self.assertRaises(ValueError):
+                            mime_recovery._apply_explicit_association_experiment(handle)
+                        self.assertEqual(handle.mime_names(), names)
+                        self.assertEqual(handle.names(), operation_names)
+                        self.assertEqual({name: handle.read(name) for name in names | operation_names}, records)
+                        self.assertEqual(target.read_bytes(), changed)
+                    else:
+                        if default_draft.endswith('active'):
+                            active = handle.read(installation_registry.MIME_EXPLICIT_ASSOC_ACTIVE)
+                            target.write_bytes(before.replace(b'other.desktop;', b'foreign.desktop;'))
+                            with self.assertRaises(ValueError):
+                                mime_recovery._apply_explicit_association_experiment(handle)
+                            self.assertEqual(handle.read(installation_registry.MIME_EXPLICIT_ASSOC_ACTIVE), active)
+                            target.write_bytes(before)
+                        self.assertEqual(mime_recovery._apply_explicit_association_experiment(handle), 'applied')
+                        self.assertIn(b'inode/directory=other.desktop;', target.read_bytes())
+                        self.assertIn(b'inode/directory=dpane.desktop;', target.read_bytes())
+                        self.assertNotEqual(target.read_bytes(), before)
+                        if default_draft.endswith('committed'):
+                            subprocess.run(['update-desktop-database', str(apps)], check=True, capture_output=True)
+                            self.assertEqual(mime_recovery._observe_explicit_association_applied(handle), 'applied')
+                            source_name = installation_registry.MIME_EXPLICIT_ASSOC_SOURCE
+                            source = handle.read(source_name)
+                            changed = target.read_bytes()
+                            fd = os.open(source_name, os.O_WRONLY | os.O_TRUNC, dir_fd=handle.registry)
+                            try:
+                                os.write(fd, b'corrupt')
+                            finally:
+                                os.close(fd)
+                            with self.assertRaises(ValueError):
+                                mime_recovery._observe_explicit_association_applied(handle)
+                            self.assertEqual(target.read_bytes(), changed)
+                            fd = os.open(source_name, os.O_WRONLY | os.O_TRUNC, dir_fd=handle.registry)
+                            try:
+                                os.write(fd, source[0])
+                            finally:
+                                os.close(fd)
+                            self.assertEqual(mime_recovery._observe_explicit_association_applied(handle), 'applied')
+                    self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                return
+            if default_draft in ('explicit-assoc-intent', 'explicit-assoc-source'):
+                before = target.read_bytes()
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    mime_recovery._stage_explicit_candidate_observation(handle)
+                    mime_recovery._stage_explicit_candidate_prepare(handle)
+                    mime_recovery._stage_explicit_candidate_create(handle)
+                    mime_recovery._stage_explicit_candidate_association_plan(handle)
+                child = os.fork()
+                if child == 0:
+                    with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                        create = handle.create
+                        def exit_after_intent(name, data):
+                            create(name, data)
+                            wanted = (installation_registry.MIME_EXPLICIT_ASSOC_SOURCE
+                                      if default_draft.endswith('source') else installation_registry.MIME_EXPLICIT_ASSOC_INTENT)
+                            if name == wanted:
+                                os._exit(212)
+                        with patch.object(handle, 'create', side_effect=exit_after_intent):
+                            mime_recovery._stage_explicit_association_intent(handle)
+                    os._exit(213)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 212)
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    if default_draft.endswith('source'):
+                        names = handle.mime_names()
+                        records = {name: handle.read(name) for name in names}
+                        with self.assertRaises(ValueError):
+                            mime_recovery._stage_explicit_association_intent(handle)
+                        self.assertEqual(handle.mime_names(), names)
+                        self.assertEqual({name: handle.read(name) for name in names}, records)
+                        self.assertEqual(target.read_bytes(), before)
+                        return
+                    saved = mime_recovery._stage_explicit_association_intent(handle)
+                    self.assertFalse(json.loads(saved[0])['authorizes_write'])
+                    names = handle.mime_names()
+                    records = {name: handle.read(name) for name in names}
+                    target.write_bytes(before.replace(b'other.desktop;', b'foreign.desktop;'))
+                    with self.assertRaises(ValueError):
+                        mime_recovery._resume_explicit_association_intent(handle)
+                    self.assertEqual({name: handle.read(name) for name in names}, records)
+                    target.write_bytes(before)
+                    self.assertEqual(mime_recovery._resume_explicit_association_intent(handle), saved)
+                self.assertEqual(target.read_bytes(), before)
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                return
+            if default_draft in ('explicit-plan', 'explicit-plan-partial'):
+                before = target.read_bytes()
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    mime_recovery._stage_explicit_candidate_observation(handle)
+                    mime_recovery._stage_explicit_candidate_prepare(handle)
+                    mime_recovery._stage_explicit_candidate_create(handle)
+                child = os.fork()
+                if child == 0:
+                    with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                        create = handle.create
+                        def exit_after_plan(name, data):
+                            create(name, data)
+                            wanted = (installation_registry.MIME_BEFORE if default_draft.endswith('partial')
+                                      else installation_registry.MIME_APPLIED)
+                            if name == wanted:
+                                os._exit(210)
+                        with patch.object(handle, 'create', side_effect=exit_after_plan):
+                            mime_recovery._stage_explicit_candidate_association_plan(handle)
+                    os._exit(211)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 210)
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    names = handle.mime_names()
+                    records = {name: handle.read(name) for name in names}
+                    if default_draft.endswith('partial'):
+                        with self.assertRaises(ValueError):
+                            mime_recovery._stage_explicit_candidate_association_plan(handle)
+                    else:
+                        mime_recovery._stage_explicit_candidate_association_plan(handle)
+                        target.write_bytes(before.replace(b'other.desktop;', b'foreign.desktop;'))
+                        with self.assertRaises(ValueError):
+                            mime_recovery._stage_explicit_candidate_association_plan(handle)
+                        target.write_bytes(before)
+                    self.assertEqual(handle.mime_names(), names)
                     self.assertEqual({name: handle.read(name) for name in names}, records)
                 self.assertEqual(target.read_bytes(), before)
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                return
+            if default_draft in ('explicit-create', 'explicit-create-orphan'):
+                before = target.read_bytes()
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    mime_recovery._stage_explicit_candidate_observation(handle)
+                    mime_recovery._stage_explicit_candidate_prepare(handle)
+                child = os.fork()
+                if child == 0:
+                    with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                        create = handle.create
+                        def exit_after_metadata(name, data):
+                            if name == installation_registry.DESKTOP_METADATA and default_draft.endswith('orphan'):
+                                os._exit(209)
+                            create(name, data)
+                            if name == installation_registry.DESKTOP_METADATA:
+                                os._exit(207)
+                        with patch.object(handle, 'create', side_effect=exit_after_metadata):
+                            mime_recovery._stage_explicit_candidate_create(handle)
+                    os._exit(208)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status),
+                                 209 if default_draft.endswith('orphan') else 207)
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    if default_draft.endswith('orphan'):
+                        names = handle.mime_names()
+                        records = {name: handle.read(name) for name in names}
+                        candidate = apps / 'dpane.desktop'
+                        content = candidate.read_bytes()
+                        with self.assertRaises(ValueError):
+                            mime_recovery._stage_explicit_candidate_create(handle)
+                        self.assertEqual(handle.mime_names(), names)
+                        self.assertEqual({name: handle.read(name) for name in names}, records)
+                        self.assertEqual(candidate.read_bytes(), content)
+                        self.assertEqual(target.read_bytes(), before)
+                        self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                        return
+                    records = mime_recovery._observe_explicit_candidate_created(handle)
+                    self.assertEqual(mime_recovery._stage_explicit_candidate_create(handle), records)
+                    candidate = apps / 'dpane.desktop'
+                    content = candidate.read_bytes()
+                    candidate.write_bytes(content + b'# changed\n')
+                    with self.assertRaises(ValueError):
+                        mime_recovery._observe_explicit_candidate_created(handle)
+                    self.assertEqual(handle.read(installation_registry.MIME_EXPLICIT_OBSERVATION), records[0])
+                    candidate.write_bytes(content)
+                    self.assertEqual(mime_recovery._observe_explicit_candidate_created(handle), records)
+                self.assertEqual(target.read_bytes(), before)
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                return
+            if default_draft == 'explicit-prepare':
+                before = target.read_bytes()
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    mime_recovery._stage_explicit_candidate_observation(handle)
+                child = os.fork()
+                if child == 0:
+                    with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                        create = handle.create
+                        def exit_after_prepare(name, data):
+                            create(name, data)
+                            if name == installation_registry.DESKTOP_PREPARE:
+                                os._exit(203)
+                        with patch.object(handle, 'create', side_effect=exit_after_prepare):
+                            mime_recovery._stage_explicit_candidate_prepare(handle)
+                    os._exit(204)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 203)
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    saved = mime_recovery._observe_explicit_candidate_prepare(handle)
+                    self.assertEqual(mime_recovery._stage_explicit_candidate_prepare(handle), saved)
+                    target.write_bytes(before.replace(b'other.desktop;', b'foreign.desktop;'))
+                    with self.assertRaises(ValueError):
+                        mime_recovery._cancel_explicit_candidate_prepare(handle)
+                    self.assertEqual(handle.read(installation_registry.MIME_EXPLICIT_OBSERVATION), saved[0])
+                    self.assertEqual(handle.read(installation_registry.DESKTOP_PREPARE), saved[1])
+                    target.write_bytes(before)
+                child = os.fork()
+                if child == 0:
+                    with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                        remove = handle.remove_desktop_record
+                        def exit_after_remove(name, value):
+                            remove(name, value)
+                            os._exit(205)
+                        with patch.object(handle, 'remove_desktop_record', side_effect=exit_after_remove):
+                            mime_recovery._cancel_explicit_candidate_prepare(handle)
+                    os._exit(206)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 205)
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    self.assertEqual(handle.mime_names(), {installation_registry.MIME_EXPLICIT_OBSERVATION})
+                    mime_recovery._cancel_explicit_candidate_observation(handle)
+                    self.assertFalse(handle.mime_names())
+                self.assertEqual(target.read_bytes(), before)
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
                 self.assertFalse((apps / 'dpane.desktop').exists())
+                return
+            if default_draft == 'explicit-observation':
+                before = target.read_bytes()
+                marker = installation_registry.MIME_EXPLICIT_OBSERVATION
+                child = os.fork()
+                if child == 0:
+                    with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                        create = handle.create
+                        def exit_after_observation(name, data):
+                            create(name, data)
+                            if name == marker:
+                                os._exit(201)
+                        with patch.object(handle, 'create', side_effect=exit_after_observation):
+                            mime_recovery._stage_explicit_candidate_observation(handle)
+                    os._exit(202)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 201)
+                with self.assertRaises(installation_registry.RegistryError):
+                    with installation_registry.acquire(mime_recovery=True):
+                        pass
+                with self.assertRaises(installation_install.InstallationError):
+                    installer.register_candidate()
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    saved = mime_recovery._resume_explicit_candidate_observation(handle)
+                    self.assertFalse(json.loads(saved[0])['authorizes_write'])
+                    fd = os.open(marker, os.O_WRONLY | os.O_TRUNC, dir_fd=handle.registry)
+                    try:
+                        os.write(fd, b'corrupt')
+                    finally:
+                        os.close(fd)
+                    with self.assertRaises(ValueError):
+                        mime_recovery._resume_explicit_candidate_observation(handle)
+                    fd = os.open(marker, os.O_WRONLY | os.O_TRUNC, dir_fd=handle.registry)
+                    try:
+                        os.write(fd, saved[0])
+                    finally:
+                        os.close(fd)
+                    target.write_bytes(before.replace(b'other.desktop;', b'foreign.desktop;'))
+                    with self.assertRaises(ValueError):
+                        mime_recovery._resume_explicit_candidate_observation(handle)
+                    self.assertEqual(handle.read(marker), saved)
+                    target.write_bytes(before)
+                    self.assertEqual(mime_recovery._resume_explicit_candidate_observation(handle), saved)
+                    mime_recovery._cancel_explicit_candidate_observation(handle)
+                    self.assertFalse(handle.mime_names())
+                self.assertEqual(target.read_bytes(), before)
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                self.assertFalse((apps / 'dpane.desktop').exists())
+                return
+            if default_draft == 'explicit-guard-entry':
+                installer.register_candidate(_experimental_guard=True)
+                installer.register_candidate(_experimental_guard=True)
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    self.assertEqual(mime_recovery._observe_explicit_association_applied(handle), 'applied')
+                self.assertIn(b'inode/directory=other.desktop;', target.read_bytes())
+                self.assertIn(b'text/plain=unrelated.desktop;', target.read_bytes())
+                self.assertTrue((apps / 'dpane.desktop').exists())
                 self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
                 return
             if default_draft in ('real-maintenance-active-default', 'real-maintenance-rearmed'):
@@ -1664,24 +2164,17 @@ class FormalInstallationTests(unittest.TestCase):
                 return
             if default_draft == 'explicit-driver':
                 installer.register_candidate()
-                target.write_bytes(target.read_bytes() + b'text/css=explicit-change.desktop;\n')
-                mime_recovery.set_default_file_manager(_experimental_guard=True)
-                self.assertEqual(candidate_default_probe._query_effective(), 'dpane.desktop')
-                target.write_bytes(target.read_bytes() + b'text/html=explicit-undo.desktop;\n')
-                self.assertEqual(mime_recovery.restore(_experimental_guard=True), 'restore-default')
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    names = handle.names() | handle.mime_names() | handle.menu_names()
+                    records = {name: handle.read(name) for name in names}
+                before = target.read_bytes()
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery.set_default_file_manager(_experimental_guard=True)
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    self.assertEqual(handle.names() | handle.mime_names() | handle.menu_names(), names)
+                    self.assertEqual({name: handle.read(name) for name in names}, records)
+                self.assertEqual(target.read_bytes(), before)
                 self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
-                self.assertIn(b'text/css=explicit-change.desktop;', target.read_bytes())
-                self.assertIn(b'text/html=explicit-undo.desktop;', target.read_bytes())
-                installer.register_candidate(_experimental_guard=True)
-                mime_recovery.set_default_file_manager(_experimental_guard=True)
-                self.assertEqual(candidate_default_probe._query_effective(), 'dpane.desktop')
-                self.assertEqual(mime_recovery.restore(_experimental_guard=True), 'restore-default')
-                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
-                mime_recovery.restore_candidate_registration(_experimental_guard=True)
-                self.assertIn(b'inode/directory=other.desktop;', target.read_bytes())
-                self.assertIn(b'text/css=explicit-change.desktop;', target.read_bytes())
-                self.assertIn(b'text/html=explicit-undo.desktop;', target.read_bytes())
-                installer.uninstall()
                 return
             if default_draft == 'registration-driver':
                 installer.register_candidate(_experimental_guard=True)
@@ -2627,14 +3120,16 @@ class FormalInstallationTests(unittest.TestCase):
             installer.register_candidate()
             self._candidate('1.1')
 
-            # The current observer cannot distinguish this old schema 2
-            # candidate from a newly created explicit-default candidate.
+            # Schema 2 has no provenance distinguishing old and new candidates.
             with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
                 names = handle.names() | handle.mime_names() | handle.menu_names()
                 records = {name: handle.read(name) for name in names}
                 config_before = target.read_bytes()
                 self.assertEqual(json.loads(records[installation_registry.COMMITTED][0])['mime_recovery']['schema'], 2)
-                self.assertEqual(mime_recovery._observe_guarded_candidate_base(handle), 'applied')
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery._observe_guarded_candidate_base(handle)
+                with self.assertRaises(mime_recovery.MimeRecoveryError):
+                    mime_recovery._stage_explicit_candidate_observation(handle)
                 self.assertEqual({name: handle.read(name) for name in names}, records)
                 self.assertEqual(target.read_bytes(), config_before)
 
@@ -2660,6 +3155,7 @@ class FormalInstallationTests(unittest.TestCase):
                     self.assertEqual((apps / 'dpane.desktop').read_bytes(), candidate_before)
                     self.assertEqual(candidate_default_probe._query_effective(), effective)
 
+            assert_preserved(2, 'other.desktop')
             mime_recovery.set_default_file_manager()
             assert_preserved(5, 'dpane.desktop')
             mime_recovery.restore()
@@ -2671,11 +3167,110 @@ class FormalInstallationTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), original)
             self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
 
-    def test_explicit_default_driver_preserves_unrelated_changes(self):
+    def test_experimental_default_change_rejects_unproven_candidate(self):
         self._guarded_candidate_desktop(True, default_draft='explicit-driver')
 
-    def test_experimental_guard_entry_preserves_explicit_default(self):
+    def test_experimental_registration_preserves_explicit_default(self):
         self._guarded_candidate_desktop(True, default_draft='explicit-guard-entry')
+
+    def test_explicit_observation_interruption_and_conflict(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-observation')
+
+    def test_explicit_prepare_interruption_and_conflict(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-prepare')
+
+    def test_explicit_create_interruption_and_conflict(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-create')
+
+    def test_explicit_create_preserves_unrecorded_candidate(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-create-orphan')
+
+    def test_explicit_association_plan_interruption_and_conflict(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-plan')
+
+    def test_explicit_association_plan_preserves_partial_record(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-plan-partial')
+
+    def test_explicit_association_intent_interruption_and_conflict(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-assoc-intent')
+
+    def test_explicit_association_preserves_unrecorded_source(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-assoc-source')
+
+    def test_explicit_association_resumes_after_active(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-apply-active')
+
+    def test_explicit_association_observes_after_commit(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-apply-committed')
+
+    def test_explicit_association_preserves_unrecorded_apply(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-apply-unrecorded')
+
+    def test_explicit_association_preserves_uncommitted_metadata(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-apply-metadata')
+
+    def test_explicit_association_preserves_uncommitted_operation(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-apply-pending')
+
+    def test_explicit_new_candidate_default_and_removal(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-new-full')
+
+    def test_explicit_new_candidate_removal_after_default(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-new-remove')
+
+    def test_explicit_registration_driver_resumes_after_active(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-driver-resume')
+
+    def test_explicit_candidate_update_preserves_default(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-maintenance-update')
+
+    def test_explicit_candidate_prune_preserves_default(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-maintenance-prune')
+
+    def test_explicit_update_then_default_and_uninstall(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-maintenance-update-full')
+
+    def test_explicit_prune_then_default_and_uninstall(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-maintenance-prune-full')
+
+    def test_explicit_update_resumes_before_commit(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-maintenance-update-before')
+
+    def test_explicit_update_resumes_after_commit(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-maintenance-update-after')
+
+    def test_explicit_prune_resumes_before_commit(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-maintenance-prune-before')
+
+    def test_explicit_prune_resumes_after_commit(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-maintenance-prune-after')
+
+    def test_explicit_maintenance_preserves_active_default(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-maintenance-active')
+
+    def test_explicit_maintenance_preserves_rearmed_candidate(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-maintenance-rearmed')
+
+    def test_explicit_lower_default_restores_absent_config(self):
+        self._guarded_candidate_desktop(False, default_draft='explicit-lower-absent')
+
+    def test_explicit_absence_resumes_after_finalize_marker(self):
+        self._guarded_candidate_desktop(False, default_draft='explicit-lower-marker')
+
+    def test_explicit_absence_preserves_conflicting_config(self):
+        self._guarded_candidate_desktop(False, default_draft='explicit-lower-conflict')
+
+    def test_explicit_absence_resumes_after_unlink(self):
+        self._guarded_candidate_desktop(False, default_draft='explicit-lower-unlink')
+
+    def test_explicit_absence_resumes_after_commit(self):
+        self._guarded_candidate_desktop(False, default_draft='explicit-lower-commit')
+
+    def test_explicit_absence_preserves_config_created_after_unlink(self):
+        self._guarded_candidate_desktop(False, default_draft='explicit-lower-unlink-conflict')
+
+    def test_explicit_absence_preserves_unrelated_setting(self):
+        self._guarded_candidate_desktop(False, default_draft='explicit-lower-unrelated')
 
     def test_guarded_default_restore_interrupted_after_replace_preserves_state(self):
         self._guarded_candidate_desktop(True, interrupt_default='restore')
@@ -3909,7 +4504,9 @@ class FormalInstallationTests(unittest.TestCase):
                      installation_registry.MIME_RETIRED_RESTORED, installation_registry.MIME_RETIRED_CANCEL,
                      installation_registry.MIME_RETIRED_APPLY_INTENT, installation_registry.MIME_RETIRED_STAGED,
                      installation_registry.MIME_RETIRED_STAGE_CANCEL, installation_registry.MIME_RETIRED_REPLACE,
-                     installation_registry.MIME_LEGACY_MIGRATION,
+                     installation_registry.MIME_LEGACY_MIGRATION, installation_registry.MIME_EXPLICIT_OBSERVATION,
+                     installation_registry.MIME_EXPLICIT_ASSOC_INTENT, installation_registry.MIME_EXPLICIT_ASSOC_SOURCE,
+                     installation_registry.MIME_EXPLICIT_ASSOC_ACTIVE,
                      installation_registry.MIME_GUARD_MAINTENANCE_OBSERVATION,
                      installation_registry.MIME_GUARD_MAINTENANCE_SOURCE,
                      installation_registry.MIME_GUARD_MAINTENANCE_REBIND,
@@ -3980,7 +4577,9 @@ class FormalInstallationTests(unittest.TestCase):
                      installation_registry.MIME_RETIRED_RESTORED, installation_registry.MIME_RETIRED_CANCEL,
                      installation_registry.MIME_RETIRED_APPLY_INTENT, installation_registry.MIME_RETIRED_STAGED,
                      installation_registry.MIME_RETIRED_STAGE_CANCEL, installation_registry.MIME_RETIRED_REPLACE,
-                     installation_registry.MIME_LEGACY_MIGRATION,
+                     installation_registry.MIME_LEGACY_MIGRATION, installation_registry.MIME_EXPLICIT_OBSERVATION,
+                     installation_registry.MIME_EXPLICIT_ASSOC_INTENT, installation_registry.MIME_EXPLICIT_ASSOC_SOURCE,
+                     installation_registry.MIME_EXPLICIT_ASSOC_ACTIVE,
                      installation_registry.MIME_GUARD_MAINTENANCE_OBSERVATION,
                      installation_registry.MIME_GUARD_MAINTENANCE_SOURCE,
                      installation_registry.MIME_GUARD_MAINTENANCE_REBIND,
