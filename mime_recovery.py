@@ -1706,10 +1706,11 @@ def _stage_guarded_default_replace(handle):
 
 
 def _observe_guarded_default_replace(handle, *, allow_after_unrelated=False, allow_before_unrelated=False,
-                                     allowed_after_temporary=None):
+                                     allowed_after_temporary=None, independent=False):
     """Authenticate and observe either side of the experimental rename."""
     import candidate_desktop
     if (type(allow_after_unrelated) is not bool or type(allow_before_unrelated) is not bool
+            or type(independent) is not bool
             or not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
             or not handle.mime_merge_recovery or handle.names() != {registry.COMMITTED}):
         raise MimeRecoveryError('保護付き既定変更の置換実験は利用できません')
@@ -1762,7 +1763,8 @@ def _observe_guarded_default_replace(handle, *, allow_after_unrelated=False, all
                 else:
                     current = _read(config) if allow_after_unrelated else after
                     candidate_desktop._validate_candidate(CandidateView(), after_config=current,
-                        after_identity=staged['temporary_identity'], metadata_ready=True, active=True, new_default=True)
+                        after_identity=staged['temporary_identity'], metadata_ready=True, active=True, new_default=True,
+                        independent=independent)
                 return state
             state = check()
             if (check() != state or handle.names() != {registry.COMMITTED} or handle.mime_names() != names
@@ -6241,6 +6243,179 @@ def _observe_guarded_maintenance_pending(handle, *, independent=False):
             or handle.mime_names() != names
             or any(handle.read(name) != item for name, item in records.items())):
         raise MimeRecoveryError('保護付き候補の保守予定の観測中に状態が変更されました')
+    return kind
+
+
+def _observe_active_default_maintenance_pending(handle):
+    """Read an active-default maintenance plan without permitting any writes."""
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery or handle.names() != {registry.COMMITTED, registry.PENDING}
+            or registry.MIME_GUARD_DEFAULT_REPLACE not in handle.mime_names()
+            or handle.mime_names() & registry.MIME_GUARD_DEFAULT_UNDO_RECORDS):
+        raise MimeRecoveryError('既定変更中の保守予定を観測できません')
+    committed = handle.read(registry.COMMITTED)
+    pending = handle.read(registry.PENDING)
+    names = handle.mime_names()
+    records = {name: handle.read(name) for name in names}
+    class CommittedView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def names(self):
+            if (handle.names() == {registry.COMMITTED, registry.PENDING}
+                    and handle.read(registry.COMMITTED) == committed and handle.read(registry.PENDING) == pending):
+                return {registry.COMMITTED}
+            return handle.names()
+    layout = installation_paths.release_layout()
+    kind = installation_operation.observe_maintenance_transition(
+        committed[0], pending[0], parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+    if (_observe_guarded_default_replace(CommittedView(), allow_after_unrelated=True) != 'after-replace'
+            or handle.names() != {registry.COMMITTED, registry.PENDING}
+            or handle.read(registry.COMMITTED) != committed or handle.read(registry.PENDING) != pending
+            or handle.mime_names() != names or any(handle.read(name) != item for name, item in records.items())):
+        raise MimeRecoveryError('既定変更中の保守予定の観測中に状態が変更されました')
+    return kind
+
+
+def _active_default_maintenance_evidence(handle):
+    """Describe a checked active-default plan; the record permits no writes."""
+    kind = _observe_active_default_maintenance_pending(handle)
+    names = handle.mime_names()
+    records = {name: handle.read(name) for name in names}
+    committed, pending = handle.read(registry.COMMITTED), handle.read(registry.PENDING)
+    def reference(item):
+        return {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+    value = {'schema': 1, 'kind': 'active-default-maintenance-observation', 'operation': kind,
+             'authorizes_write': False, 'committed': reference(committed), 'pending': reference(pending),
+             'records': {name: reference(item) for name, item in records.items()}}
+    if (_observe_active_default_maintenance_pending(handle) != kind or handle.mime_names() != names
+            or handle.read(registry.COMMITTED) != committed or handle.read(registry.PENDING) != pending
+            or any(handle.read(name) != item for name, item in records.items())):
+        raise MimeRecoveryError('既定変更中の保守観測記録の作成中に状態が変更されました')
+    return _json(value)
+
+
+def _resume_active_default_maintenance_observation(handle):
+    marker = registry.MIME_ACTIVE_MAINTENANCE_OBSERVATION
+    source = registry.MIME_ACTIVE_MAINTENANCE_SOURCE
+    saved = handle.read(marker)
+    snapshot = handle.read(source)
+    class SourceView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - {marker, source}
+    evidence = json.loads(_active_default_maintenance_evidence(SourceView()))
+    evidence['source_snapshot'] = {'sha256': hashlib.sha256(snapshot[0]).hexdigest(),
+                                   'identity': snapshot[1]}
+    if (snapshot[0] != handle.read(registry.COMMITTED)[0] or _json(evidence) != saved[0]
+            or handle.read(source) != snapshot or handle.read(marker) != saved):
+        raise MimeRecoveryError('既定変更中の保守観測記録が一致しません')
+    return saved
+
+
+def _stage_active_default_maintenance_observation(handle):
+    marker = registry.MIME_ACTIVE_MAINTENANCE_OBSERVATION
+    source = registry.MIME_ACTIVE_MAINTENANCE_SOURCE
+    if marker in handle.mime_names():
+        return _resume_active_default_maintenance_observation(handle)
+    if source in handle.mime_names():
+        raise MimeRecoveryError('未完成の保守元記録があるため保全停止します')
+    _active_default_maintenance_evidence(handle)
+    committed = handle.read(registry.COMMITTED)
+    handle.create(source, committed[0])
+    snapshot = handle.read(source)
+    class SourceView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - {source}
+    evidence = json.loads(_active_default_maintenance_evidence(SourceView()))
+    if (snapshot[0] != committed[0] or handle.read(registry.COMMITTED) != committed
+            or handle.read(source) != snapshot):
+        raise MimeRecoveryError('保守元記録が変更されました')
+    evidence['source_snapshot'] = {'sha256': hashlib.sha256(snapshot[0]).hexdigest(),
+                                   'identity': snapshot[1]}
+    serialized = _json(evidence)
+    if len(serialized) > registry.MAX_RECORD_BYTES:
+        raise MimeRecoveryError('保守予定の観測記録が上限を超えています')
+    handle.create(marker, serialized)
+    return _resume_active_default_maintenance_observation(handle)
+
+
+def _cancel_active_default_maintenance_observation(handle):
+    marker = registry.MIME_ACTIVE_MAINTENANCE_OBSERVATION
+    source = registry.MIME_ACTIVE_MAINTENANCE_SOURCE
+    saved = _resume_active_default_maintenance_observation(handle)
+    snapshot = handle.read(source)
+    if (_resume_active_default_maintenance_observation(handle) != saved or handle.read(marker) != saved
+            or handle.read(source) != snapshot):
+        raise MimeRecoveryError('既定変更中の保守観測記録が変更されました')
+    os.unlink(marker, dir_fd=handle.registry)
+    os.fsync(handle.registry)
+    if handle.read(source) != snapshot:
+        raise MimeRecoveryError('保守元記録が変更されました')
+    os.unlink(source, dir_fd=handle.registry)
+    os.fsync(handle.registry)
+    handle.validate()
+
+
+def _observe_active_default_maintenance_committed(handle):
+    """Compare a published operation with its saved source without authorizing cleanup."""
+    marker = registry.MIME_ACTIVE_MAINTENANCE_OBSERVATION
+    source_name = registry.MIME_ACTIVE_MAINTENANCE_SOURCE
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery
+            or handle.names() not in ({registry.COMMITTED}, {registry.COMMITTED, registry.PENDING})):
+        raise MimeRecoveryError('既定変更中の保守後記録を観測できません')
+    raw, evidence = _load_json(handle, marker)
+    fields = {'schema', 'kind', 'operation', 'authorizes_write', 'committed', 'pending',
+              'records', 'source_snapshot'}
+    if (not isinstance(evidence, dict) or set(evidence) != fields or raw[0] != _json(evidence)
+            or type(evidence['schema']) is not int or evidence['schema'] != 1
+            or evidence['kind'] != 'active-default-maintenance-observation'
+            or evidence['authorizes_write'] is not False
+            or not isinstance(evidence['committed'], dict)
+            or set(evidence['committed']) != {'sha256', 'identity'}
+            or not isinstance(evidence['pending'], dict)
+            or set(evidence['pending']) != {'sha256', 'identity'}
+            or not isinstance(evidence['records'], dict)):
+        raise MimeRecoveryError('既定変更中の保守観測記録が不正です')
+    def reference(item):
+        return {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+    source, committed = handle.read(source_name), handle.read(registry.COMMITTED)
+    old_identity = evidence['committed']['identity']
+    names, mime_names = handle.names(), handle.mime_names()
+    records = {name: handle.read(name) for name in mime_names - {marker, source_name}}
+    pending = handle.read(registry.PENDING) if registry.PENDING in names else None
+    if (not isinstance(old_identity, list) or len(old_identity) != 2
+            or any(type(part) is not int or part < 0 for part in old_identity)
+            or reference(source) != evidence['source_snapshot']
+            or hashlib.sha256(source[0]).hexdigest() != evidence['committed']['sha256']
+            or hashlib.sha256(committed[0]).hexdigest() != evidence['pending']['sha256']
+            or (pending is not None and (reference(pending) != evidence['pending'] or pending[0] != committed[0]))
+            or evidence['records'] != {name: reference(item) for name, item in records.items()}):
+        raise MimeRecoveryError('既定変更中の保守前後の記録が一致しません')
+    layout = installation_paths.release_layout()
+    kind = installation_operation.observe_maintenance_transition(
+        source[0], committed[0], parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+    if kind != evidence['operation']:
+        raise MimeRecoveryError('保守操作の種類が一致しません')
+    class SourceView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def names(self):
+            return {registry.COMMITTED}
+        def mime_names(self):
+            return handle.mime_names() - {marker, source_name}
+        def read(self, name):
+            return (source[0], old_identity) if name == registry.COMMITTED else handle.read(name)
+    if _observe_guarded_default_replace(SourceView(), allow_after_unrelated=True, independent=True) != 'after-replace':
+        raise MimeRecoveryError('保守前の既定変更が未完成です')
+    if (handle.names() != names or handle.mime_names() != mime_names or handle.read(marker) != raw
+            or handle.read(source_name) != source or handle.read(registry.COMMITTED) != committed
+            or (pending is not None and handle.read(registry.PENDING) != pending)
+            or any(handle.read(name) != item for name, item in records.items())):
+        raise MimeRecoveryError('既定変更中の保守後観測中に記録が変更されました')
     return kind
 
 

@@ -1576,6 +1576,20 @@ class FormalInstaller:
             raise InstallationError('保守後の配置観測中に記録が変更されました')
         return kind
 
+    def _observe_active_default_maintenance_runtime(self, handle):
+        """Inspect both the active-default records and the published layout, read-only."""
+        import mime_recovery
+        kind = mime_recovery._observe_active_default_maintenance_committed(handle)
+        layout = installation_paths.release_layout()
+        committed = handle.read(installation_registry.COMMITTED)
+        record = installation_operation.parse(committed[0], parent=layout.parent,
+                                              forwarder_dir=layout.forwarder_dir)
+        self._check_guarded_maintenance_layout(record)
+        if (handle.read(installation_registry.COMMITTED) != committed
+                or mime_recovery._observe_active_default_maintenance_committed(handle) != kind):
+            raise InstallationError('既定変更中の保守後配置の観測中に記録が変更されました')
+        return kind
+
     def _plan_guarded_maintenance_anchor(self, handle):
         """Describe an initial post-maintenance anchor; this does not authorize publication."""
         import mime_recovery

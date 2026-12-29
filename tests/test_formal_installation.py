@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import installation_install
+import installation_entry
 import installation_launch
 import installation_operation
 import installation_registry
@@ -1104,7 +1105,10 @@ class FormalInstallationTests(unittest.TestCase):
                              'explicit-maintenance-update-full', 'explicit-maintenance-prune-full',
                              'explicit-maintenance-update-before', 'explicit-maintenance-update-after',
                              'explicit-maintenance-prune-before', 'explicit-maintenance-prune-after',
-                             'explicit-maintenance-active', 'explicit-maintenance-rearmed'):
+                             'explicit-maintenance-active', 'explicit-maintenance-rearmed',
+                             'explicit-maintenance-rearmed-observe', 'explicit-maintenance-rearmed-observe-prune',
+                             'explicit-maintenance-active-observe', 'explicit-maintenance-active-observe-prune',
+                             'explicit-maintenance-active-interrupt'):
             original = (b'[Default Applications]\ninode/directory=other.desktop;\n'
                         b'[Added Associations]\ntext/plain=unrelated.desktop;\n')
         if original is not None:
@@ -1115,6 +1119,198 @@ class FormalInstallationTests(unittest.TestCase):
                 patch.object(mime_recovery, 'ALLOW_CANDIDATE_REMOVAL_EXPERIMENT', True):
             installer = installation_install.FormalInstaller(self.payload, self.entry)
             installer.install_basic('1.0')
+            if default_draft == 'explicit-maintenance-active-interrupt':
+                self._candidate('1.1')
+                installer.update('1.1')
+                installer.register_candidate(_experimental_guard=True)
+                mime_recovery.set_default_file_manager(_experimental_guard=True)
+                config_before = target.read_bytes()
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    committed = handle.read(installation_registry.COMMITTED)
+                    layout = installation_paths.release_layout()
+                    source = installation_operation.parse(committed[0], parent=layout.parent,
+                                                           forwarder_dir=layout.forwarder_dir)
+                    retained = dict(source['retained'])
+                    retained[source['contract']['version']] = source['runtime_files']
+                    value = dict(source, operation='update', contract=dict(source['contract'], version='1.2'),
+                                 retained=retained, prune=None, uninstall=None,
+                                 previous={'sha256': installation_operation.previous_digest(committed[0])})
+                    handle.create(installation_registry.PENDING,
+                                  (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode())
+                child = os.fork()
+                if child == 0:
+                    with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                        create = handle.create
+                        def exit_after_observation(name, data):
+                            create(name, data)
+                            if name == installation_registry.MIME_ACTIVE_MAINTENANCE_OBSERVATION:
+                                os._exit(223)
+                        with patch.object(handle, 'create', side_effect=exit_after_observation):
+                            mime_recovery._stage_active_default_maintenance_observation(handle)
+                    os._exit(224)
+                _, status = os.waitpid(child, 0)
+                self.assertEqual(os.waitstatus_to_exitcode(status), 223)
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    saved = mime_recovery._resume_active_default_maintenance_observation(handle)
+                    self.assertFalse(json.loads(saved[0])['authorizes_write'])
+                    target.write_bytes(config_before.replace(b'dpane.desktop;', b'foreign.desktop;'))
+                    with self.assertRaises(ValueError):
+                        mime_recovery._cancel_active_default_maintenance_observation(handle)
+                    self.assertEqual(handle.read(installation_registry.MIME_ACTIVE_MAINTENANCE_OBSERVATION), saved)
+                    target.write_bytes(config_before)
+                    mime_recovery._cancel_active_default_maintenance_observation(handle)
+                    handle.remove(installation_registry.PENDING, handle.read(installation_registry.PENDING))
+                    self.assertEqual(handle.read(installation_registry.COMMITTED), committed)
+                self.assertEqual(target.read_bytes(), config_before)
+                self.assertEqual(candidate_default_probe._query_effective(), 'dpane.desktop')
+                return
+            if default_draft in ('explicit-maintenance-active-observe', 'explicit-maintenance-active-observe-prune'):
+                self._candidate('1.1')
+                installer.update('1.1')
+                installer.register_candidate(_experimental_guard=True)
+                mime_recovery.set_default_file_manager(_experimental_guard=True)
+                config_before = target.read_bytes()
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    committed = handle.read(installation_registry.COMMITTED)
+                    layout = installation_paths.release_layout()
+                    source = installation_operation.parse(committed[0], parent=layout.parent,
+                                                           forwarder_dir=layout.forwarder_dir)
+                    names = handle.mime_names()
+                    records = {name: handle.read(name) for name in names}
+                    retained = dict(source['retained'])
+                    retained[source['contract']['version']] = source['runtime_files']
+                    operations = (
+                        dict(source, operation='update', contract=dict(source['contract'], version='1.2'),
+                             retained=retained, prune=None, uninstall=None,
+                             previous={'sha256': installation_operation.previous_digest(committed[0])}),
+                        dict(source, operation='prune', retained={},
+                             prune={'version': '1.0', 'files': source['retained']['1.0']}, uninstall=None,
+                             previous={'sha256': installation_operation.previous_digest(committed[0])}),
+                    )
+                    for operation in operations:
+                        pending = (json.dumps(operation, sort_keys=True, separators=(',', ':')) + '\n').encode()
+                        handle.create(installation_registry.PENDING, pending)
+                        self.assertEqual(mime_recovery._observe_active_default_maintenance_pending(handle),
+                                         operation['operation'])
+                        observation = mime_recovery._stage_active_default_maintenance_observation(handle)
+                        self.assertFalse(json.loads(observation[0])['authorizes_write'])
+                        target.write_bytes(config_before.replace(b'dpane.desktop;', b'foreign.desktop;'))
+                        with self.assertRaises(ValueError):
+                            mime_recovery._resume_active_default_maintenance_observation(handle)
+                        self.assertEqual({name: handle.read(name) for name in names}, records)
+                        self.assertEqual(handle.read(installation_registry.MIME_ACTIVE_MAINTENANCE_OBSERVATION), observation)
+                        target.write_bytes(config_before)
+                        self.assertEqual(mime_recovery._resume_active_default_maintenance_observation(handle), observation)
+                        mime_recovery._cancel_active_default_maintenance_observation(handle)
+                        handle.create(installation_registry.MIME_ACTIVE_MAINTENANCE_SOURCE, committed[0])
+                        orphan = handle.read(installation_registry.MIME_ACTIVE_MAINTENANCE_SOURCE)
+                        with self.assertRaises(ValueError):
+                            mime_recovery._stage_active_default_maintenance_observation(handle)
+                        self.assertEqual(handle.read(installation_registry.MIME_ACTIVE_MAINTENANCE_SOURCE), orphan)
+                        os.unlink(installation_registry.MIME_ACTIVE_MAINTENANCE_SOURCE, dir_fd=handle.registry)
+                        os.fsync(handle.registry)
+                        handle.remove(installation_registry.PENDING, handle.read(installation_registry.PENDING))
+                    self.assertEqual(handle.mime_names(), names)
+                    self.assertEqual(handle.read(installation_registry.COMMITTED), committed)
+                    chosen = operations[1] if default_draft.endswith('prune') else operations[0]
+                    pending = (json.dumps(chosen, sort_keys=True, separators=(',', ':')) + '\n').encode()
+                    handle.create(installation_registry.PENDING, pending)
+                    mime_recovery._stage_active_default_maintenance_observation(handle)
+                    handle.commit_staged(handle.read(installation_registry.PENDING), committed)
+                    self.assertEqual(mime_recovery._observe_active_default_maintenance_committed(handle), chosen['operation'])
+                    snapshot_name = installation_registry.MIME_ACTIVE_MAINTENANCE_SOURCE
+                    snapshot = handle.read(snapshot_name)
+                    fd = os.open(snapshot_name, os.O_WRONLY | os.O_TRUNC, dir_fd=handle.registry)
+                    try:
+                        os.write(fd, b'corrupt')
+                    finally:
+                        os.close(fd)
+                    with self.assertRaises(ValueError):
+                        mime_recovery._observe_active_default_maintenance_committed(handle)
+                    self.assertEqual(handle.read(snapshot_name)[0], b'corrupt')
+                    fd = os.open(snapshot_name, os.O_WRONLY | os.O_TRUNC, dir_fd=handle.registry)
+                    try:
+                        os.write(fd, snapshot[0])
+                    finally:
+                        os.close(fd)
+                    if chosen['operation'] == 'update':
+                        with self.assertRaises((ValueError, OSError, installation_install.InstallationError,
+                                                installation_launch.LaunchError, installation_entry.EntryError,
+                                                installation_paths.InstallationPathError)):
+                            installer._observe_active_default_maintenance_runtime(handle)
+                    after_names = handle.mime_names()
+                    after_records = {name: handle.read(name) for name in after_names}
+                    target.write_bytes(config_before.replace(b'dpane.desktop;', b'foreign.desktop;'))
+                    with self.assertRaises(ValueError):
+                        mime_recovery._observe_active_default_maintenance_committed(handle)
+                    self.assertEqual({name: handle.read(name) for name in after_names}, after_records)
+                    target.write_bytes(config_before)
+                    self.assertEqual(mime_recovery._observe_active_default_maintenance_committed(handle), chosen['operation'])
+                    runtime = layout.parent / 'runtime'
+                    if chosen['operation'] == 'update':
+                        version = runtime / 'versions' / '1.2'
+                        shutil.copytree(runtime / 'versions' / '1.1', version)
+                        (version / installation_launch.MARKER).write_text(json.dumps(
+                            {'schema': 1, 'version': '1.2', 'files': chosen['runtime_files']}, sort_keys=True))
+                        (runtime / 'current').unlink()
+                        (runtime / 'current').symlink_to('versions/1.2')
+                    else:
+                        shutil.rmtree(runtime / 'versions' / '1.0')
+                    self.assertEqual(installer._observe_active_default_maintenance_runtime(handle), chosen['operation'])
+                self.assertEqual(candidate_default_probe._query_effective(), 'dpane.desktop')
+                return
+            if default_draft in ('explicit-maintenance-rearmed-observe', 'explicit-maintenance-rearmed-observe-prune'):
+                self._candidate('1.1')
+                installer.update('1.1')
+                installer.register_candidate(_experimental_guard=True)
+                mime_recovery.set_default_file_manager(_experimental_guard=True)
+                mime_recovery.restore(_experimental_guard=True)
+                config_before = target.read_bytes()
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    committed = handle.read(installation_registry.COMMITTED)
+                    layout = installation_paths.release_layout()
+                    source = installation_operation.parse(committed[0], parent=layout.parent,
+                                                           forwarder_dir=layout.forwarder_dir)
+                    original_names = handle.mime_names()
+                    original_records = {name: handle.read(name) for name in original_names}
+                    retained = dict(source['retained'])
+                    retained[source['contract']['version']] = source['runtime_files']
+                    operations = (
+                        dict(source, operation='update', contract=dict(source['contract'], version='1.2'),
+                             retained=retained, prune=None, uninstall=None,
+                             previous={'sha256': installation_operation.previous_digest(committed[0])}),
+                        dict(source, operation='prune', retained={},
+                             prune={'version': '1.0', 'files': source['retained']['1.0']}, uninstall=None,
+                             previous={'sha256': installation_operation.previous_digest(committed[0])}),
+                    )
+                    for operation in operations:
+                        pending = (json.dumps(operation, sort_keys=True, separators=(',', ':')) + '\n').encode()
+                        handle.create(installation_registry.PENDING, pending)
+                        self.assertEqual(mime_recovery._observe_guarded_maintenance_pending(handle), operation['operation'])
+                        evidence = mime_recovery._stage_guarded_maintenance_observation(handle)
+                        self.assertFalse(evidence['authorizes_write'])
+                        mime_recovery._cancel_guarded_maintenance_observation(handle)
+                        handle.remove(installation_registry.PENDING, handle.read(installation_registry.PENDING))
+                        self.assertEqual(handle.read(installation_registry.COMMITTED), committed)
+                        self.assertEqual(handle.mime_names(), original_names)
+                        self.assertEqual({name: handle.read(name) for name in original_names}, original_records)
+                        self.assertEqual(target.read_bytes(), config_before)
+                    chosen = operations[1] if default_draft.endswith('prune') else operations[0]
+                    pending_bytes = (json.dumps(chosen, sort_keys=True, separators=(',', ':')) + '\n').encode()
+                    handle.create(installation_registry.PENDING, pending_bytes)
+                    mime_recovery._stage_guarded_maintenance_observation(handle)
+                    handle.commit_staged(handle.read(installation_registry.PENDING), committed)
+                    self.assertEqual(mime_recovery._observe_guarded_maintenance_committed(handle), chosen['operation'])
+                    names = handle.mime_names()
+                    records = {name: handle.read(name) for name in names}
+                    target.write_bytes(config_before.replace(b'other.desktop;', b'foreign.desktop;'))
+                    with self.assertRaises(ValueError):
+                        mime_recovery._observe_guarded_maintenance_committed(handle)
+                    self.assertEqual({name: handle.read(name) for name in names}, records)
+                    target.write_bytes(config_before)
+                    self.assertEqual(mime_recovery._observe_guarded_maintenance_committed(handle), chosen['operation'])
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                return
             if default_draft in ('explicit-maintenance-active', 'explicit-maintenance-rearmed'):
                 self._candidate('1.1')
                 installer.update('1.1')
@@ -3251,6 +3447,21 @@ class FormalInstallationTests(unittest.TestCase):
     def test_explicit_maintenance_preserves_rearmed_candidate(self):
         self._guarded_candidate_desktop(True, default_draft='explicit-maintenance-rearmed')
 
+    def test_explicit_rearmed_candidate_observes_maintenance_plan(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-maintenance-rearmed-observe')
+
+    def test_explicit_rearmed_candidate_observes_prune_commit(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-maintenance-rearmed-observe-prune')
+
+    def test_explicit_active_default_observes_maintenance_plan(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-maintenance-active-observe')
+
+    def test_explicit_active_default_observes_prune_commit(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-maintenance-active-observe-prune')
+
+    def test_explicit_active_maintenance_observation_resumes_after_interruption(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-maintenance-active-interrupt')
+
     def test_explicit_lower_default_restores_absent_config(self):
         self._guarded_candidate_desktop(False, default_draft='explicit-lower-absent')
 
@@ -4507,6 +4718,8 @@ class FormalInstallationTests(unittest.TestCase):
                      installation_registry.MIME_LEGACY_MIGRATION, installation_registry.MIME_EXPLICIT_OBSERVATION,
                      installation_registry.MIME_EXPLICIT_ASSOC_INTENT, installation_registry.MIME_EXPLICIT_ASSOC_SOURCE,
                      installation_registry.MIME_EXPLICIT_ASSOC_ACTIVE,
+                     installation_registry.MIME_ACTIVE_MAINTENANCE_OBSERVATION,
+                     installation_registry.MIME_ACTIVE_MAINTENANCE_SOURCE,
                      installation_registry.MIME_GUARD_MAINTENANCE_OBSERVATION,
                      installation_registry.MIME_GUARD_MAINTENANCE_SOURCE,
                      installation_registry.MIME_GUARD_MAINTENANCE_REBIND,
@@ -4580,6 +4793,8 @@ class FormalInstallationTests(unittest.TestCase):
                      installation_registry.MIME_LEGACY_MIGRATION, installation_registry.MIME_EXPLICIT_OBSERVATION,
                      installation_registry.MIME_EXPLICIT_ASSOC_INTENT, installation_registry.MIME_EXPLICIT_ASSOC_SOURCE,
                      installation_registry.MIME_EXPLICIT_ASSOC_ACTIVE,
+                     installation_registry.MIME_ACTIVE_MAINTENANCE_OBSERVATION,
+                     installation_registry.MIME_ACTIVE_MAINTENANCE_SOURCE,
                      installation_registry.MIME_GUARD_MAINTENANCE_OBSERVATION,
                      installation_registry.MIME_GUARD_MAINTENANCE_SOURCE,
                      installation_registry.MIME_GUARD_MAINTENANCE_REBIND,
