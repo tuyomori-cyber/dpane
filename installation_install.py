@@ -1576,6 +1576,19 @@ class FormalInstaller:
             raise InstallationError('保守後の配置観測中に記録が変更されました')
         return kind
 
+    def _validate_first_rearmed_maintenance(self, handle, names):
+        """Allow only a checked first maintenance over a schema-1 rearm anchor."""
+        import mime_recovery
+        anchors = names & installation_registry.MIME_GUARD_ANCHORS
+        if not anchors:
+            return False
+        if len(anchors) != 1 or installation_registry.MIME_GUARD_MAINTENANCE_SOURCE in names:
+            raise InstallationError('反復保守後の再利用候補には未対応です')
+        _, anchor = mime_recovery._validate_guarded_candidate_anchor(handle, next(iter(anchors)))
+        if anchor.get('schema') != 1:
+            raise InstallationError('反復保守後の再利用候補には未対応です')
+        return True
+
     def _observe_active_default_maintenance_runtime(self, handle):
         """Inspect both the active-default records and the published layout, read-only."""
         import mime_recovery
@@ -1625,6 +1638,163 @@ class FormalInstaller:
                 or self._observe_guarded_maintenance_runtime(handle) != kind):
             raise InstallationError('保守後の候補結合案の観測中に状態が変更されました')
         return {'operation': kind, 'authorizes_write': False, 'anchor': anchor}
+
+    def _plan_rearmed_maintenance_anchor(self, handle):
+        """Describe a first post-maintenance successor to a schema-1 anchor, read-only."""
+        import mime_recovery
+        if handle.names() != {installation_registry.COMMITTED}:
+            raise InstallationError('保守後の後処理が未完了です')
+        marker = installation_registry.MIME_GUARD_MAINTENANCE_OBSERVATION
+        source = installation_registry.MIME_GUARD_MAINTENANCE_SOURCE
+        names = handle.mime_names()
+        anchors = names & installation_registry.MIME_GUARD_ANCHORS
+        if len(anchors) != 1:
+            raise InstallationError('保守前の再利用記録が一つではありません')
+        old_name = next(iter(anchors))
+        old_raw, old_anchor = mime_recovery._load_json(handle, old_name)
+        if not isinstance(old_anchor, dict) or old_anchor.get('schema') != 1:
+            raise InstallationError('反復保守後の再利用記録には未対応です')
+        kind = self._observe_guarded_maintenance_runtime(handle)
+        committed = handle.read(installation_registry.COMMITTED)
+        evidence_raw, evidence = mime_recovery._load_json(handle, marker)
+        base = names - {marker, old_name}
+        records = {name: handle.read(name) for name in base}
+        if set(old_anchor.get('base_records', {})) != base - {source}:
+            raise InstallationError('保守前の再利用元記録が一致しません')
+        _, _, prepared = mime_recovery._prepared(handle)
+        config = mime_recovery._open_target(prepared['target_directory'])
+        try:
+            mime_recovery._check_parent(config, prepared)
+            installation_paths.verify_xdg_directory_path(prepared['target_directory'], config)
+            identity = mime_recovery._file_identity(config)
+        finally:
+            os.close(config)
+        anchor = {'schema': 2, 'kind': 'guarded-candidate-anchor',
+                  'committed': {'sha256': hashlib.sha256(committed[0]).hexdigest(), 'identity': committed[1]},
+                  'base_records': {name: {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+                                   for name, item in records.items()},
+                  'target_identity': identity, 'origin_identity': evidence['committed']['identity']}
+        successor = (installation_registry.MIME_GUARD_ANCHOR_B if old_name == installation_registry.MIME_GUARD_ANCHOR_A
+                     else installation_registry.MIME_GUARD_ANCHOR_A)
+        if (source not in base or identity != old_anchor['target_identity']
+                or handle.mime_names() != names or handle.read(marker) != evidence_raw
+                or handle.read(old_name) != old_raw or handle.read(installation_registry.COMMITTED) != committed
+                or any(handle.read(name) != item for name, item in records.items())
+                or self._observe_guarded_maintenance_runtime(handle) != kind):
+            raise InstallationError('保守後の再利用結合案の観測中に状態が変更されました')
+        return {'operation': kind, 'authorizes_write': False, 'old_anchor': old_name,
+                'successor': successor, 'anchor': anchor}
+
+    def _stage_rearmed_maintenance_rebind(self, handle):
+        """Stage test-only ordered cleanup after authenticating both anchors."""
+        import mime_recovery
+        staged = installation_registry.MIME_REARMED_MAINTENANCE_REBIND
+        observation = installation_registry.MIME_GUARD_MAINTENANCE_OBSERVATION
+        if staged in handle.mime_names():
+            return self._resume_rearmed_maintenance_rebind(handle)
+        plan = self._plan_rearmed_maintenance_anchor(handle)
+        old = handle.read(plan['old_anchor'])
+        observed = handle.read(observation)
+        handle.create(plan['successor'], mime_recovery._json(plan['anchor']))
+        successor = handle.read(plan['successor'])
+        mime_recovery._validate_guarded_candidate_anchor(handle, plan['successor'])
+        class OriginalView:
+            def __getattr__(self, name):
+                return getattr(handle, name)
+            def mime_names(self):
+                return handle.mime_names() - {plan['successor']}
+        if (self._plan_rearmed_maintenance_anchor(OriginalView()) != plan
+                or handle.read(plan['old_anchor']) != old or handle.read(observation) != observed
+                or handle.read(plan['successor']) != successor):
+            raise InstallationError('保守後の再利用結合前に状態が変更されました')
+        def reference(item):
+            return {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+        value = {'schema': 1, 'kind': 'rearmed-maintenance-rebind', 'authorizes_cleanup': True,
+                 'operation': plan['operation'], 'old_name': plan['old_anchor'], 'old': reference(old),
+                 'successor_name': plan['successor'], 'successor': reference(successor),
+                 'observation': reference(observed)}
+        handle.create(staged, mime_recovery._json(value))
+        return self._resume_rearmed_maintenance_rebind(handle)
+
+    def _resume_rearmed_maintenance_rebind(self, handle):
+        """Finish only cleanup authenticated by a new, independently checked anchor."""
+        import mime_recovery
+        staged = installation_registry.MIME_REARMED_MAINTENANCE_REBIND
+        observation = installation_registry.MIME_GUARD_MAINTENANCE_OBSERVATION
+        if (not mime_recovery.ALLOW_GUARD_EXPERIMENT or not handle.exclusive
+                or not handle.mime_recovery or not handle.mime_merge_recovery):
+            raise InstallationError('再利用候補の保守結合実験は利用できません')
+        raw, value = mime_recovery._load_json(handle, staged)
+        fields = {'schema', 'kind', 'authorizes_cleanup', 'operation', 'old_name', 'old',
+                  'successor_name', 'successor', 'observation'}
+        if (not isinstance(value, dict) or set(value) != fields or type(value['schema']) is not int
+                or value['schema'] != 1 or value['kind'] != 'rearmed-maintenance-rebind'
+                or value['authorizes_cleanup'] is not True or value['operation'] not in ('update', 'prune')
+                or not isinstance(value['old_name'], str) or not isinstance(value['successor_name'], str)
+                or {value['old_name'], value['successor_name']} != installation_registry.MIME_GUARD_ANCHORS
+                or raw[0] != mime_recovery._json(value)):
+            raise InstallationError('再利用候補の保守結合記録が不正です')
+        for field in ('old', 'successor', 'observation'):
+            ref = value[field]
+            if (not isinstance(ref, dict) or set(ref) != {'sha256', 'identity'}
+                    or not isinstance(ref['identity'], list) or len(ref['identity']) != 2
+                    or any(type(part) is not int or part < 0 for part in ref['identity'])):
+                raise InstallationError('再利用候補の保守結合参照が不正です')
+            installation_operation._sha256(ref['sha256'], '再利用候補の保守結合参照')
+        def reference(item):
+            return {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+        def verify():
+            names = handle.mime_names()
+            successor_raw, anchor = mime_recovery._validate_guarded_candidate_anchor(handle, value['successor_name'])
+            committed = handle.read(installation_registry.COMMITTED)
+            layout = installation_paths.release_layout()
+            record = installation_operation.parse(committed[0], parent=layout.parent,
+                                                  forwarder_dir=layout.forwarder_dir)
+            old_present, observation_present = value['old_name'] in names, observation in names
+            if (handle.names() != {installation_registry.COMMITTED} or anchor.get('schema') != 2
+                    or reference(successor_raw) != value['successor'] or record['operation'] != value['operation']
+                    or handle.read(staged) != raw or (old_present and not observation_present)
+                    or names - {staged, value['successor_name'], value['old_name'], observation}
+                       != set(anchor['base_records'])):
+                raise InstallationError('再利用候補の保守結合状態が一致しません')
+            if old_present and reference(handle.read(value['old_name'])) != value['old']:
+                raise InstallationError('以前の再利用記録が変更されました')
+            if observation_present and reference(handle.read(observation)) != value['observation']:
+                raise InstallationError('保守観測記録が変更されました')
+            if old_present:
+                class OriginalView:
+                    def __getattr__(self, name):
+                        return getattr(handle, name)
+                    def mime_names(self):
+                        return handle.mime_names() - {staged, value['successor_name']}
+                plan = self._plan_rearmed_maintenance_anchor(OriginalView())
+                if plan['anchor'] != anchor or plan['operation'] != value['operation']:
+                    raise InstallationError('再利用結合案が一致しません')
+            self._check_guarded_maintenance_layout(record)
+            if (handle.mime_names() != names or handle.read(staged) != raw
+                    or handle.read(installation_registry.COMMITTED) != committed
+                    or mime_recovery._validate_guarded_candidate_anchor(handle, value['successor_name'])
+                       != (successor_raw, anchor)
+                    or (old_present and reference(handle.read(value['old_name'])) != value['old'])
+                    or (observation_present and reference(handle.read(observation)) != value['observation'])):
+                raise InstallationError('再利用結合の確認中に記録が変更されました')
+            return old_present, observation_present
+        old_present, _ = verify()
+        if old_present:
+            os.unlink(value['old_name'], dir_fd=handle.registry)
+            os.fsync(handle.registry)
+        _, observation_present = verify()
+        if observation_present:
+            os.unlink(observation, dir_fd=handle.registry)
+            os.fsync(handle.registry)
+        if verify() != (False, False):
+            raise InstallationError('保守前の再利用記録が残っています')
+        os.unlink(staged, dir_fd=handle.registry)
+        os.fsync(handle.registry)
+        handle.validate()
+        if mime_recovery._observe_guarded_candidate_base(handle) != 'applied':
+            raise InstallationError('保守後の再利用候補を確認できません')
+        return value['operation']
 
     def _stage_guarded_maintenance_rebind(self, handle):
         """Publish a test-only anchor and record permission for ordered cleanup."""
@@ -1735,6 +1905,8 @@ class FormalInstaller:
             with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
                 self._verify_menu(handle)
                 names = handle.mime_names()
+                if installation_registry.MIME_REARMED_MAINTENANCE_REBIND in names:
+                    return self._resume_rearmed_maintenance_rebind(handle)
                 if installation_registry.MIME_GUARD_MAINTENANCE_REBIND in names:
                     return self._resume_guarded_maintenance_rebind(handle)
                 operations = handle.names()
@@ -1770,7 +1942,11 @@ class FormalInstaller:
                     kind = self._observe_guarded_maintenance_runtime(handle)
                 else:
                     raise InstallationError('この保守中断状態は自動再開できません')
-                if self._stage_guarded_maintenance_rebind(handle) != kind:
+                if handle.mime_names() & installation_registry.MIME_GUARD_ANCHORS:
+                    rebound = self._stage_rearmed_maintenance_rebind(handle)
+                else:
+                    rebound = self._stage_guarded_maintenance_rebind(handle)
+                if rebound != kind:
                     raise InstallationError('保守後の候補結合が一致しません')
                 return kind
         except (OSError, ValueError, installation_registry.RegistryError,
@@ -1790,10 +1966,19 @@ class FormalInstaller:
         names = handle.mime_names()
         marker = installation_registry.MIME_GUARD_MAINTENANCE_OBSERVATION
         source = installation_registry.MIME_GUARD_MAINTENANCE_SOURCE
-        if (installation_registry.MIME_GUARD_ASSOC_INTENT not in names
-                or names & installation_registry.MIME_GUARD_ANCHORS
+        if ((installation_registry.MIME_GUARD_ASSOC_INTENT not in names
+             and not installation_registry.MIME_EXPLICIT_RECORDS <= names)
                 or (source in names and marker not in names)):
             raise InstallationError('未着手の保守対象を確認できません')
+        source_names = names - {source, marker}
+        class PreviousView:
+            def __getattr__(self, name):
+                return getattr(handle, name)
+            def names(self):
+                return {installation_registry.COMMITTED}
+            def mime_names(self):
+                return handle.mime_names() - {source, marker}
+        self._validate_first_rearmed_maintenance(PreviousView(), source_names)
         self._check_guarded_maintenance_layout(old)
         if marker in names:
             kind = mime_recovery._resume_guarded_maintenance_observation(handle)['operation']
@@ -1931,9 +2116,9 @@ class FormalInstaller:
             if _experimental_guard:
                 if ((installation_registry.MIME_GUARD_ASSOC_INTENT not in mime_names
                         and not installation_registry.MIME_EXPLICIT_RECORDS <= mime_names)
-                        or mime_names & installation_registry.MIME_GUARD_ANCHORS
                         or mime_recovery._observe_guarded_candidate_base(handle) != 'applied'):
                     raise InstallationError('保護付き候補の旧版整理開始状態に未対応です')
+                self._validate_first_rearmed_maintenance(handle, mime_names)
             else:
                 if mime_names not in (expected, nested, rebound):
                     raise InstallationError('既定変更または候補復旧中の旧版削除には未対応です')
@@ -2008,7 +2193,10 @@ class FormalInstaller:
             mime_recovery.validate_for_launch(PreviousView(), _independent=True)
         handle.commit_staged(handle.read('operation.pending'), committed)
         if _experimental_guard:
-            if self._stage_guarded_maintenance_rebind(handle) != 'prune':
+            rebound = (self._stage_rearmed_maintenance_rebind(handle)
+                       if mime_names & installation_registry.MIME_GUARD_ANCHORS
+                       else self._stage_guarded_maintenance_rebind(handle))
+            if rebound != 'prune':
                 raise InstallationError('保護付き候補の旧版整理後処理を確認できません')
 
     def _validate_forwarder(self, parent_fd, record):
@@ -2071,9 +2259,9 @@ class FormalInstaller:
             if _experimental_guard:
                 if ((installation_registry.MIME_GUARD_ASSOC_INTENT not in mime_names
                         and not installation_registry.MIME_EXPLICIT_RECORDS <= mime_names)
-                        or mime_names & installation_registry.MIME_GUARD_ANCHORS
                         or mime_recovery._observe_guarded_candidate_base(handle) != 'applied'):
                     raise InstallationError('保護付き候補の更新開始状態に未対応です')
+                self._validate_first_rearmed_maintenance(handle, mime_names)
             else:
                 if mime_names not in (expected, nested, rebound):
                     raise InstallationError('既定変更または候補復旧中の更新には未対応です')
@@ -2175,7 +2363,10 @@ class FormalInstaller:
             mime_recovery.validate_for_launch(PreviousView(), _independent=True)
         handle.commit_staged(handle.read('operation.pending'), committed)
         if _experimental_guard:
-            if self._stage_guarded_maintenance_rebind(handle) != 'update':
+            rebound = (self._stage_rearmed_maintenance_rebind(handle)
+                       if mime_names & installation_registry.MIME_GUARD_ANCHORS
+                       else self._stage_guarded_maintenance_rebind(handle))
+            if rebound != 'update':
                 raise InstallationError('保護付き候補の更新後処理を確認できません')
 
     def _install_locked(self, handle, layout, parent_fd, forwarder_fd, version, config_directory,
