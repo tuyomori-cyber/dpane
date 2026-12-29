@@ -1735,6 +1735,123 @@ class FormalInstaller:
         return {'operation': kind, 'authorizes_write': False, 'old_anchor': old_name,
                 'successor': successor, 'anchor': anchor}
 
+    def _stage_repeat_maintenance_rebind(self, handle):
+        """Stage an experimental two-transition anchor and authenticated cleanup."""
+        import mime_recovery
+        staged = installation_registry.MIME_REPEAT_MAINTENANCE_REBIND
+        observation = installation_registry.MIME_REPEAT_MAINTENANCE_OBSERVATION
+        if staged in handle.mime_names():
+            return self._resume_repeat_maintenance_rebind(handle)
+        plan = self._plan_repeat_maintenance_anchor(handle)
+        old, observed = handle.read(plan['old_anchor']), handle.read(observation)
+        handle.create(plan['successor'], mime_recovery._json(plan['anchor']))
+        successor = handle.read(plan['successor'])
+        if (successor[0] != mime_recovery._json(plan['anchor'])
+                or mime_recovery._validate_two_maintenance_anchor_plan(handle, plan['anchor']) != 'applied'):
+            raise InstallationError('反復保守後の候補結合案を検証できません')
+        class OriginalView:
+            def __getattr__(self, name):
+                return getattr(handle, name)
+            def mime_names(self):
+                return handle.mime_names() - {plan['successor']}
+        if (self._plan_repeat_maintenance_anchor(OriginalView()) != plan
+                or handle.read(plan['old_anchor']) != old or handle.read(observation) != observed
+                or handle.read(plan['successor']) != successor):
+            raise InstallationError('反復保守の候補結合前に状態が変更されました')
+        def reference(item):
+            return {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+        value = {'schema': 1, 'kind': 'repeat-maintenance-rebind', 'authorizes_cleanup': True,
+                 'operation': plan['operation'], 'old_name': plan['old_anchor'], 'old': reference(old),
+                 'successor_name': plan['successor'], 'successor': reference(successor),
+                 'observation': reference(observed)}
+        handle.create(staged, mime_recovery._json(value))
+        return self._resume_repeat_maintenance_rebind(handle)
+
+    def _resume_repeat_maintenance_rebind(self, handle):
+        """Finish only the ordered cleanup authenticated by the experimental marker."""
+        import mime_recovery
+        staged = installation_registry.MIME_REPEAT_MAINTENANCE_REBIND
+        observation = installation_registry.MIME_REPEAT_MAINTENANCE_OBSERVATION
+        if (not mime_recovery.ALLOW_GUARD_EXPERIMENT or not handle.exclusive
+                or not handle.mime_recovery or not handle.mime_merge_recovery):
+            raise InstallationError('反復保守の候補結合実験は利用できません')
+        raw, value = mime_recovery._load_json(handle, staged)
+        fields = {'schema', 'kind', 'authorizes_cleanup', 'operation', 'old_name', 'old',
+                  'successor_name', 'successor', 'observation'}
+        if (not isinstance(value, dict) or set(value) != fields or type(value['schema']) is not int
+                or value['schema'] != 1 or value['kind'] != 'repeat-maintenance-rebind'
+                or value['authorizes_cleanup'] is not True or value['operation'] not in ('update', 'prune')
+                or not isinstance(value['old_name'], str) or not isinstance(value['successor_name'], str)
+                or {value['old_name'], value['successor_name']} != installation_registry.MIME_GUARD_ANCHORS
+                or raw[0] != mime_recovery._json(value)):
+            raise InstallationError('反復保守の候補結合記録が不正です')
+        for field in ('old', 'successor', 'observation'):
+            ref = value[field]
+            if (not isinstance(ref, dict) or set(ref) != {'sha256', 'identity'}
+                    or not isinstance(ref['identity'], list) or len(ref['identity']) != 2
+                    or any(type(part) is not int or part < 0 for part in ref['identity'])):
+                raise InstallationError('反復保守の候補結合参照が不正です')
+            installation_operation._sha256(ref['sha256'], '反復保守の候補結合参照')
+        def reference(item):
+            return {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+        def verify():
+            names = handle.mime_names()
+            successor_raw, anchor = mime_recovery._load_json(handle, value['successor_name'])
+            committed = handle.read(installation_registry.COMMITTED)
+            layout = installation_paths.release_layout()
+            record = installation_operation.parse(committed[0], parent=layout.parent,
+                                                  forwarder_dir=layout.forwarder_dir)
+            old_present, observation_present = value['old_name'] in names, observation in names
+            if (not isinstance(anchor, dict) or not isinstance(anchor.get('base_records'), dict)
+                    or handle.names() != {installation_registry.COMMITTED} or successor_raw[0] != mime_recovery._json(anchor)
+                    or reference(successor_raw) != value['successor'] or record['operation'] != value['operation']
+                    or handle.read(staged) != raw or (old_present and not observation_present)
+                    or names - {staged, value['successor_name'], value['old_name'], observation}
+                       != set(anchor.get('base_records', {}))):
+                raise InstallationError('反復保守の候補結合状態が一致しません')
+            if old_present and reference(handle.read(value['old_name'])) != value['old']:
+                raise InstallationError('以前の候補記録が変更されました')
+            if observation_present and reference(handle.read(observation)) != value['observation']:
+                raise InstallationError('反復保守の観測記録が変更されました')
+            if old_present:
+                class OriginalView:
+                    def __getattr__(self, name):
+                        return getattr(handle, name)
+                    def mime_names(self):
+                        return handle.mime_names() - {staged, value['successor_name']}
+                plan = self._plan_repeat_maintenance_anchor(OriginalView())
+                if plan['anchor'] != anchor or plan['operation'] != value['operation']:
+                    raise InstallationError('反復保守の候補結合案が一致しません')
+            if mime_recovery._validate_two_maintenance_anchor_plan(handle, anchor) != 'applied':
+                raise InstallationError('反復保守後の候補を検証できません')
+            self._check_guarded_maintenance_layout(record)
+            if (handle.mime_names() != names or handle.read(staged) != raw
+                    or handle.read(installation_registry.COMMITTED) != committed
+                    or handle.read(value['successor_name']) != successor_raw
+                    or (old_present and reference(handle.read(value['old_name'])) != value['old'])
+                    or (observation_present and reference(handle.read(observation)) != value['observation'])):
+                raise InstallationError('反復保守の候補結合の確認中に記録が変更されました')
+            return old_present, observation_present
+        old_present, _ = verify()
+        if old_present:
+            os.unlink(value['old_name'], dir_fd=handle.registry)
+            os.fsync(handle.registry)
+        _, observation_present = verify()
+        if observation_present:
+            os.unlink(observation, dir_fd=handle.registry)
+            os.fsync(handle.registry)
+        if verify() != (False, False):
+            raise InstallationError('反復保守前の候補記録が残っています')
+        os.unlink(staged, dir_fd=handle.registry)
+        os.fsync(handle.registry)
+        handle.validate()
+        successor_raw, anchor = mime_recovery._load_json(handle, value['successor_name'])
+        if (handle.mime_names() != set(anchor['base_records']) | {value['successor_name']}
+                or reference(successor_raw) != value['successor']
+                or mime_recovery._validate_two_maintenance_anchor_plan(handle, anchor) != 'applied'):
+            raise InstallationError('反復保守後の候補記録が一致しません')
+        return value['operation']
+
     def _stage_rearmed_maintenance_rebind(self, handle):
         """Stage test-only ordered cleanup after authenticating both anchors."""
         import mime_recovery
