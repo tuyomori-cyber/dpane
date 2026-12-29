@@ -1562,17 +1562,17 @@ class FormalInstaller:
             raise InstallationError('保守予定の配置観測中に記録が変更されました')
         return evidence['operation']
 
-    def _observe_guarded_maintenance_runtime(self, handle):
+    def _observe_guarded_maintenance_runtime(self, handle, *, _repeat=False):
         """Inspect a published guarded maintenance state without authorizing recovery."""
         import mime_recovery
-        kind = mime_recovery._observe_guarded_maintenance_committed(handle)
+        kind = mime_recovery._observe_guarded_maintenance_committed(handle, _repeat=_repeat)
         layout = installation_paths.release_layout()
         committed = handle.read(installation_registry.COMMITTED)
         record = installation_operation.parse(committed[0], parent=layout.parent,
                                               forwarder_dir=layout.forwarder_dir)
         self._check_guarded_maintenance_layout(record)
         if (handle.read(installation_registry.COMMITTED) != committed
-                or mime_recovery._observe_guarded_maintenance_committed(handle) != kind):
+                or mime_recovery._observe_guarded_maintenance_committed(handle, _repeat=_repeat) != kind):
             raise InstallationError('保守後の配置観測中に記録が変更されました')
         return kind
 

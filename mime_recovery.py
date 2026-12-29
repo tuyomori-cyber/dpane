@@ -6494,6 +6494,90 @@ def _stage_guarded_maintenance_observation(handle):
     return _resume_guarded_maintenance_observation(handle)
 
 
+def _resume_repeat_maintenance_observation(handle):
+    """Recheck a non-authorizing repeat-maintenance observation and both sources."""
+    marker = registry.MIME_REPEAT_MAINTENANCE_OBSERVATION
+    source = registry.MIME_REPEAT_MAINTENANCE_SOURCE
+    raw = handle.read(marker)
+    snapshot = handle.read(source)
+    class OriginalView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - {marker, source}
+    view = OriginalView()
+    anchors = view.mime_names() & registry.MIME_GUARD_ANCHORS
+    if len(anchors) != 1:
+        raise MimeRecoveryError('反復保守前の候補記録を特定できません')
+    evidence = json.loads(_guarded_maintenance_evidence(view))
+    anchor_name = next(iter(anchors))
+    anchor_raw, anchor = _load_json(view, anchor_name)
+    if anchor['schema'] != 2 or registry.MIME_GUARD_MAINTENANCE_SOURCE not in anchor['base_records']:
+        raise MimeRecoveryError('反復保守前の来歴が一致しません')
+    evidence['source_snapshot'] = {'sha256': hashlib.sha256(snapshot[0]).hexdigest(),
+                                   'identity': snapshot[1]}
+    if (snapshot[0] != handle.read(registry.COMMITTED)[0] or _json(evidence) != raw[0]
+            or handle.read(source) != snapshot or handle.read(marker) != raw
+            or handle.read(anchor_name) != anchor_raw):
+        raise MimeRecoveryError('反復保守の観測記録または対象が変更されました')
+    return evidence
+
+
+def _stage_repeat_maintenance_observation(handle):
+    """Record a repeat plan for inspection only, keeping the original source intact."""
+    marker = registry.MIME_REPEAT_MAINTENANCE_OBSERVATION
+    source = registry.MIME_REPEAT_MAINTENANCE_SOURCE
+    names = handle.mime_names()
+    if marker in names:
+        return _resume_repeat_maintenance_observation(handle)
+    if source in names:
+        raise MimeRecoveryError('未完成の反復保守元記録があるため保全停止します')
+    anchors = names & registry.MIME_GUARD_ANCHORS
+    if len(anchors) != 1:
+        raise MimeRecoveryError('反復保守前の候補記録を特定できません')
+    _guarded_maintenance_evidence(handle)
+    anchor_name = next(iter(anchors))
+    anchor_raw, anchor = _load_json(handle, anchor_name)
+    if anchor['schema'] != 2 or registry.MIME_GUARD_MAINTENANCE_SOURCE not in anchor['base_records']:
+        raise MimeRecoveryError('反復保守前の来歴が一致しません')
+    committed = handle.read(registry.COMMITTED)
+    handle.create(source, committed[0])
+    snapshot = handle.read(source)
+    class OriginalView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return handle.mime_names() - {source}
+    evidence = json.loads(_guarded_maintenance_evidence(OriginalView()))
+    if (snapshot[0] != committed[0] or handle.read(registry.COMMITTED) != committed
+            or handle.read(source) != snapshot or handle.read(anchor_name) != anchor_raw):
+        raise MimeRecoveryError('反復保守元記録が変更されました')
+    evidence['source_snapshot'] = {'sha256': hashlib.sha256(snapshot[0]).hexdigest(),
+                                   'identity': snapshot[1]}
+    serialized = _json(evidence)
+    if len(serialized) > registry.MAX_RECORD_BYTES:
+        raise MimeRecoveryError('反復保守の観測記録が上限を超えています')
+    handle.create(marker, serialized)
+    return _resume_repeat_maintenance_observation(handle)
+
+
+def _cancel_repeat_maintenance_observation(handle):
+    marker = registry.MIME_REPEAT_MAINTENANCE_OBSERVATION
+    source = registry.MIME_REPEAT_MAINTENANCE_SOURCE
+    _resume_repeat_maintenance_observation(handle)
+    raw, snapshot = handle.read(marker), handle.read(source)
+    _resume_repeat_maintenance_observation(handle)
+    if handle.read(marker) != raw or handle.read(source) != snapshot:
+        raise MimeRecoveryError('反復保守の観測記録が変更されました')
+    os.unlink(marker, dir_fd=handle.registry)
+    os.fsync(handle.registry)
+    if handle.read(source) != snapshot:
+        raise MimeRecoveryError('反復保守元記録が変更されました')
+    os.unlink(source, dir_fd=handle.registry)
+    os.fsync(handle.registry)
+    handle.validate()
+
+
 def _cancel_guarded_maintenance_observation(handle):
     marker = registry.MIME_GUARD_MAINTENANCE_OBSERVATION
     source = registry.MIME_GUARD_MAINTENANCE_SOURCE
@@ -6512,14 +6596,18 @@ def _cancel_guarded_maintenance_observation(handle):
     handle.validate()
 
 
-def _observe_guarded_maintenance_committed(handle):
+def _observe_guarded_maintenance_committed(handle, *, _repeat=False):
     """Observe a published record against the saved source, without permitting cleanup.
 
     Runtime and retained-version ownership still require separate validation;
     this observation is not an update/prune completion or recovery decision.
     """
-    marker, source_name = (registry.MIME_GUARD_MAINTENANCE_OBSERVATION,
-                           registry.MIME_GUARD_MAINTENANCE_SOURCE)
+    if type(_repeat) is not bool:
+        raise MimeRecoveryError('保守後の観測種別が不正です')
+    marker, source_name = ((registry.MIME_REPEAT_MAINTENANCE_OBSERVATION,
+                            registry.MIME_REPEAT_MAINTENANCE_SOURCE) if _repeat else
+                           (registry.MIME_GUARD_MAINTENANCE_OBSERVATION,
+                            registry.MIME_GUARD_MAINTENANCE_SOURCE))
     if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
             or not handle.mime_merge_recovery
             or handle.names() not in ({registry.COMMITTED}, {registry.COMMITTED, registry.PENDING})):

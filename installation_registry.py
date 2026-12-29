@@ -115,6 +115,8 @@ MIME_GUARD_REARM_PLAN = 'mime-guard-rearm-plan-v1.json'
 MIME_GUARD_REARM_STAGED = 'mime-guard-rearm-staged-v1.json'
 MIME_GUARD_MAINTENANCE_OBSERVATION = 'mime-guard-maintenance-observation-v1.json'
 MIME_GUARD_MAINTENANCE_SOURCE = 'mime-guard-maintenance-source-v1.snapshot'
+MIME_REPEAT_MAINTENANCE_OBSERVATION = 'mime-repeat-maintenance-observation-v1.json'
+MIME_REPEAT_MAINTENANCE_SOURCE = 'mime-repeat-maintenance-source-v1.snapshot'
 MIME_GUARD_MAINTENANCE_REBIND = 'mime-guard-maintenance-rebind-v1.json'
 MIME_REARMED_MAINTENANCE_REBIND = 'mime-rearmed-maintenance-rebind-v1.json'
 MIME_GUARD_ANCHORS = frozenset({MIME_GUARD_ANCHOR_A, MIME_GUARD_ANCHOR_B})
@@ -160,6 +162,8 @@ MIME_GUARD_RECORDS = MIME_GUARD_DRAFT_RECORDS | {MIME_GUARD_CANCEL, MIME_GUARD_I
                                                 MIME_GUARD_DEFAULT_UNDO_REPLACE_CANCEL,
                                                 MIME_GUARD_MAINTENANCE_OBSERVATION,
                                                 MIME_GUARD_MAINTENANCE_SOURCE,
+                                                MIME_REPEAT_MAINTENANCE_OBSERVATION,
+                                                MIME_REPEAT_MAINTENANCE_SOURCE,
                                                 MIME_GUARD_MAINTENANCE_REBIND,
                                                 MIME_REARMED_MAINTENANCE_REBIND} | MIME_GUARD_RELEASE_RECORDS | MIME_GUARD_DEFAULT_DRAFT_RECORDS | MIME_GUARD_DEFAULT_UNDO_RECORDS | MIME_GUARD_REARM_RECORDS
 MIME_MERGE_DRAFT_RECORDS = frozenset({MIME_MERGE_INTENT, MIME_MERGE_CURRENT, MIME_MERGE_RESTORED})
