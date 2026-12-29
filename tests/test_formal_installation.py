@@ -1534,6 +1534,44 @@ class FormalInstallationTests(unittest.TestCase):
                                     (runtime / 'current').symlink_to('versions/1.3')
                                     self.assertEqual(installer._observe_guarded_maintenance_runtime(
                                         handle, _repeat=True), 'update')
+                                    plan_names = handle.mime_names()
+                                    plan_records = {name: handle.read(name) for name in plan_names}
+                                    plan = installer._plan_repeat_maintenance_anchor(handle)
+                                    self.assertFalse(plan['authorizes_write'])
+                                    self.assertEqual(plan['operation'], 'update')
+                                    self.assertEqual(plan['anchor']['schema'], 3)
+                                    self.assertIn(installation_registry.MIME_GUARD_MAINTENANCE_SOURCE,
+                                                  plan['anchor']['base_records'])
+                                    self.assertIn(installation_registry.MIME_REPEAT_MAINTENANCE_SOURCE,
+                                                  plan['anchor']['base_records'])
+                                    self.assertNotIn(plan['successor'], plan_names)
+                                    self.assertEqual(mime_recovery._validate_two_maintenance_anchor_plan(
+                                        handle, plan['anchor']), 'applied')
+                                    class CleanupView:
+                                        def __getattr__(self, name):
+                                            return getattr(handle, name)
+                                        def mime_names(self):
+                                            return handle.mime_names() - {
+                                                plan['old_anchor'],
+                                                installation_registry.MIME_REPEAT_MAINTENANCE_OBSERVATION}
+                                    self.assertEqual(mime_recovery._validate_two_maintenance_anchor_plan(
+                                        CleanupView(), plan['anchor']), 'applied')
+                                    altered = dict(plan['anchor'], previous_source=installation_registry.MIME_GUARD_MAINTENANCE_SOURCE)
+                                    with self.assertRaises(ValueError):
+                                        mime_recovery._validate_two_maintenance_anchor_plan(handle, altered)
+                                    altered_records = dict(plan['anchor']['base_records'])
+                                    previous_name = installation_registry.MIME_REPEAT_MAINTENANCE_SOURCE
+                                    altered_records[previous_name] = dict(altered_records[previous_name], sha256='0' * 64)
+                                    with self.assertRaises(ValueError):
+                                        mime_recovery._validate_two_maintenance_anchor_plan(
+                                            handle, dict(plan['anchor'], base_records=altered_records))
+                                    self.assertEqual(handle.mime_names(), plan_names)
+                                    self.assertEqual({name: handle.read(name) for name in plan_names}, plan_records)
+                                    target.write_bytes(config_before.replace(b'other.desktop;', b'foreign.desktop;'))
+                                    with self.assertRaises(ValueError):
+                                        installer._plan_repeat_maintenance_anchor(handle)
+                                    self.assertEqual({name: handle.read(name) for name in plan_names}, plan_records)
+                                    target.write_bytes(config_before)
                                     return
                                 target.write_bytes(config_before.replace(b'other.desktop;', b'foreign.desktop;'))
                                 with self.assertRaises(ValueError):

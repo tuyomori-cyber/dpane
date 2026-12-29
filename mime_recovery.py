@@ -1430,6 +1430,60 @@ def _validate_guarded_candidate_anchor(handle, anchor_name, *, allowed_temporary
     return raw, value
 
 
+def _validate_two_maintenance_anchor_plan(handle, value):
+    """Independently inspect a two-transition anchor proposal, without publishing it."""
+    fields = {'schema', 'kind', 'committed', 'base_records', 'target_identity',
+              'origin_identity', 'previous_source'}
+    origin = registry.MIME_GUARD_MAINTENANCE_SOURCE
+    previous = registry.MIME_REPEAT_MAINTENANCE_SOURCE
+    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+            or not handle.mime_merge_recovery or handle.names() != {registry.COMMITTED}
+            or not isinstance(value, dict) or set(value) != fields or type(value['schema']) is not int
+            or value['schema'] != 3 or value['kind'] != 'guarded-candidate-anchor'
+            or value['previous_source'] != previous or not isinstance(value['base_records'], dict)
+            or not isinstance(value['origin_identity'], list) or len(value['origin_identity']) != 2
+            or any(type(part) is not int or part < 0 for part in value['origin_identity'])):
+        raise MimeRecoveryError('２回の保守後の候補結合案が不正です')
+    base = set(value['base_records'])
+    names = handle.mime_names()
+    if not {origin, previous} <= base or not base <= names:
+        raise MimeRecoveryError('２回の保守後の候補元記録が不足しています')
+    committed = handle.read(registry.COMMITTED)
+    records = {name: handle.read(name) for name in base}
+    def reference(item):
+        return {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+    if (value['committed'] != reference(committed)
+            or value['base_records'] != {name: reference(item) for name, item in records.items()}):
+        raise MimeRecoveryError('２回の保守後の候補元記録が変更されました')
+    layout = installation_paths.release_layout()
+    installation_operation.observe_maintenance_transition(records[origin][0], records[previous][0],
+        parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+    installation_operation.observe_maintenance_transition(records[previous][0], committed[0],
+        parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+    import candidate_desktop
+    candidate_desktop._validated_committed(handle, active=True, independent=True)
+    class BaseView:
+        def __getattr__(self, name):
+            return getattr(handle, name)
+        def mime_names(self):
+            return (handle.mime_names() & base) - {origin, previous}
+        def read(self, name):
+            if name == registry.COMMITTED:
+                return records[origin][0], value['origin_identity']
+            return handle.read(name)
+    if registry.MIME_GUARD_ASSOC_INTENT in base:
+        observed = _observe_experimental_guarded_association(BaseView(), allow_unrelated=True,
+                     _rearmed_identity=value['target_identity'], _independent=True)
+    else:
+        observed = _observe_unguarded_candidate(BaseView(), rearmed_identity=value['target_identity'],
+                                                independent=True)
+    if (observed != 'applied' or handle.names() != {registry.COMMITTED}
+            or handle.mime_names() != names or handle.read(registry.COMMITTED) != committed
+            or any(handle.read(name) != item for name, item in records.items())):
+        raise MimeRecoveryError('２回の保守後の候補結合案の検証中に状態が変更されました')
+    return 'applied'
+
+
 def _observe_guarded_candidate_base(handle, *, allowed_temporary=None, independent=False):
     anchors = handle.mime_names() & registry.MIME_GUARD_ANCHORS
     if not anchors:

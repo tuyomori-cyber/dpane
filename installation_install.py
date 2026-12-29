@@ -1685,6 +1685,56 @@ class FormalInstaller:
         return {'operation': kind, 'authorizes_write': False, 'old_anchor': old_name,
                 'successor': successor, 'anchor': anchor}
 
+    def _plan_repeat_maintenance_anchor(self, handle):
+        """Describe a two-transition anchor without creating it or authorizing cleanup."""
+        import mime_recovery
+        marker = installation_registry.MIME_REPEAT_MAINTENANCE_OBSERVATION
+        previous = installation_registry.MIME_REPEAT_MAINTENANCE_SOURCE
+        origin = installation_registry.MIME_GUARD_MAINTENANCE_SOURCE
+        if handle.names() != {installation_registry.COMMITTED}:
+            raise InstallationError('反復保守後の操作記録が未完成です')
+        names = handle.mime_names()
+        anchors = names & installation_registry.MIME_GUARD_ANCHORS
+        if len(anchors) != 1 or not {marker, previous, origin} <= names:
+            raise InstallationError('反復保守後の来歴記録が不足しています')
+        old_name = next(iter(anchors))
+        old_raw, old_anchor = mime_recovery._load_json(handle, old_name)
+        if (not isinstance(old_anchor, dict) or old_anchor.get('schema') != 2
+                or origin not in old_anchor.get('base_records', {})):
+            raise InstallationError('反復保守前の候補記録を確認できません')
+        kind = self._observe_guarded_maintenance_runtime(handle, _repeat=True)
+        committed = handle.read(installation_registry.COMMITTED)
+        observed = handle.read(marker)
+        base = names - {marker, old_name}
+        records = {name: handle.read(name) for name in base}
+        layout = installation_paths.release_layout()
+        installation_operation.observe_maintenance_transition(
+            records[origin][0], records[previous][0], parent=layout.parent,
+            forwarder_dir=layout.forwarder_dir)
+        installation_operation.observe_maintenance_transition(
+            records[previous][0], committed[0], parent=layout.parent,
+            forwarder_dir=layout.forwarder_dir)
+        def reference(item):
+            return {'sha256': hashlib.sha256(item[0]).hexdigest(), 'identity': item[1]}
+        anchor = {'schema': 3, 'kind': 'guarded-candidate-anchor',
+                  'committed': reference(committed),
+                  'base_records': {name: reference(item) for name, item in records.items()},
+                  'target_identity': old_anchor['target_identity'],
+                  'origin_identity': old_anchor['origin_identity'], 'previous_source': previous}
+        if len(mime_recovery._json(anchor)) > installation_registry.MAX_RECORD_BYTES:
+            raise InstallationError('反復保守の候補結合案が上限を超えています')
+        if (handle.names() != {installation_registry.COMMITTED} or handle.mime_names() != names
+                or handle.read(marker) != observed or handle.read(old_name) != old_raw
+                or handle.read(installation_registry.COMMITTED) != committed
+                or any(handle.read(name) != item for name, item in records.items())
+                or self._observe_guarded_maintenance_runtime(handle, _repeat=True) != kind):
+            raise InstallationError('反復保守後の候補結合案の観測中に状態が変更されました')
+        successor = (installation_registry.MIME_GUARD_ANCHOR_B
+                     if old_name == installation_registry.MIME_GUARD_ANCHOR_A
+                     else installation_registry.MIME_GUARD_ANCHOR_A)
+        return {'operation': kind, 'authorizes_write': False, 'old_anchor': old_name,
+                'successor': successor, 'anchor': anchor}
+
     def _stage_rearmed_maintenance_rebind(self, handle):
         """Stage test-only ordered cleanup after authenticating both anchors."""
         import mime_recovery
