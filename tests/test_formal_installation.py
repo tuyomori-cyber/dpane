@@ -52,9 +52,9 @@ class FormalInstallationTests(unittest.TestCase):
                 return os.stat_result(values)
             return info
         fstat = patch.object(installation_paths.os, 'fstat',
-                             side_effect=lambda fd: normalize(real_fstat(fd)))
+                             new=lambda fd: normalize(real_fstat(fd)))
         stat_patch = patch.object(installation_paths.os, 'stat',
-                                  side_effect=lambda *a, **kw: normalize(real_stat(*a, **kw)))
+                                  new=lambda *a, **kw: normalize(real_stat(*a, **kw)))
         fstat.start()
         stat_patch.start()
         self.addCleanup(fstat.stop)
@@ -1091,7 +1091,7 @@ class FormalInstallationTests(unittest.TestCase):
                    DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent/dpane-test-bus')
         target = config / 'mimeapps.list'
         original = b'[Added Associations]\ntext/plain=unrelated.desktop;\n' if existing else None
-        if default_draft == 'explicit-driver':
+        if default_draft in ('explicit-driver', 'explicit-guard-entry'):
             original = (b'[Default Applications]\ninode/directory=other.desktop;\n'
                         b'[Added Associations]\ntext/plain=unrelated.desktop;\n')
         if original is not None:
@@ -1102,6 +1102,60 @@ class FormalInstallationTests(unittest.TestCase):
                 patch.object(mime_recovery, 'ALLOW_CANDIDATE_REMOVAL_EXPERIMENT', True):
             installer = installation_install.FormalInstaller(self.payload, self.entry)
             installer.install_basic('1.0')
+            if default_draft == 'explicit-guard-entry':
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    names = handle.names() | handle.mime_names() | handle.menu_names()
+                    records = {name: handle.read(name) for name in names}
+                before = target.read_bytes()
+                with self.assertRaises(installation_install.InstallationError):
+                    installer.register_candidate(_experimental_guard=True)
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    self.assertEqual(handle.names() | handle.mime_names() | handle.menu_names(), names)
+                    self.assertEqual({name: handle.read(name) for name in names}, records)
+                self.assertEqual(target.read_bytes(), before)
+                self.assertFalse((apps / 'dpane.desktop').exists())
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                return
+            if default_draft in ('real-maintenance-active-default', 'real-maintenance-rearmed'):
+                self._candidate('1.1')
+                installer.update('1.1')
+                installer.register_candidate(_experimental_guard=True)
+                mime_recovery.set_default_file_manager(_experimental_guard=True)
+                expected_default = 'dpane.desktop'
+                if default_draft == 'real-maintenance-rearmed':
+                    mime_recovery.restore(_experimental_guard=True)
+                    expected_default = 'other.desktop'
+                self._candidate('1.2')
+                with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                    names = handle.names()
+                    mime_names = handle.mime_names()
+                    menu_names = handle.menu_names()
+                    records = {name: handle.read(name) for name in names | mime_names | menu_names}
+                before = target.read_bytes()
+                candidate = apps / 'dpane.desktop'
+                candidate_before = candidate.read_bytes(), candidate.stat().st_ino
+                self.assertEqual(candidate_default_probe._query_effective(), expected_default)
+                for operation in (lambda: installer.update('1.2', _experimental_guard=True),
+                                  lambda: installer.prune('1.0', _experimental_guard=True)):
+                    with self.assertRaises(installation_install.InstallationError):
+                        operation()
+                    with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                        self.assertEqual(handle.names(), names)
+                        self.assertEqual(handle.mime_names(), mime_names)
+                        self.assertEqual(handle.menu_names(), menu_names)
+                        self.assertEqual({name: handle.read(name) for name in names | mime_names | menu_names}, records)
+                    self.assertEqual(target.read_bytes(), before)
+                    self.assertEqual((candidate.read_bytes(), candidate.stat().st_ino), candidate_before)
+                    self.assertEqual(candidate_default_probe._query_effective(), expected_default)
+                if default_draft == 'real-maintenance-active-default':
+                    mime_recovery.restore(_experimental_guard=True)
+                mime_recovery.restore_candidate_registration(_experimental_guard=True)
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                installer.update('1.2')
+                installer.prune('1.0')
+                installer.register_candidate(_experimental_guard=True)
+                self.assertEqual(candidate_default_probe._query_effective(), 'other.desktop')
+                return
             if default_draft in ('real-guarded-prune', 'real-guarded-prune-full', 'real-guarded-prune-crash-before',
                                  'real-guarded-prune-crash-after', 'real-guarded-prune-crash-pending',
                                  'real-guarded-prune-crash-observation'):
@@ -2537,6 +2591,12 @@ class FormalInstallationTests(unittest.TestCase):
     def test_guarded_maintenance_rejects_active_default(self):
         self._guarded_candidate_desktop(False, default_draft='observe-maintenance-default')
 
+    def test_experimental_maintenance_preserves_active_default(self):
+        self._guarded_candidate_desktop(False, default_draft='real-maintenance-active-default')
+
+    def test_experimental_maintenance_preserves_rearmed_candidate(self):
+        self._guarded_candidate_desktop(False, default_draft='real-maintenance-rearmed')
+
     def test_guarded_maintenance_observation_after_runtime_publish(self):
         self._guarded_candidate_desktop(False, default_draft='observe-new-runtime-before-commit')
 
@@ -2566,6 +2626,17 @@ class FormalInstallationTests(unittest.TestCase):
             installer.install_basic('1.0')
             installer.register_candidate()
             self._candidate('1.1')
+
+            # The current observer cannot distinguish this old schema 2
+            # candidate from a newly created explicit-default candidate.
+            with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
+                names = handle.names() | handle.mime_names() | handle.menu_names()
+                records = {name: handle.read(name) for name in names}
+                config_before = target.read_bytes()
+                self.assertEqual(json.loads(records[installation_registry.COMMITTED][0])['mime_recovery']['schema'], 2)
+                self.assertEqual(mime_recovery._observe_guarded_candidate_base(handle), 'applied')
+                self.assertEqual({name: handle.read(name) for name in names}, records)
+                self.assertEqual(target.read_bytes(), config_before)
 
             def assert_preserved(schema, effective):
                 with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
@@ -2602,6 +2673,9 @@ class FormalInstallationTests(unittest.TestCase):
 
     def test_explicit_default_driver_preserves_unrelated_changes(self):
         self._guarded_candidate_desktop(True, default_draft='explicit-driver')
+
+    def test_experimental_guard_entry_preserves_explicit_default(self):
+        self._guarded_candidate_desktop(True, default_draft='explicit-guard-entry')
 
     def test_guarded_default_restore_interrupted_after_replace_preserves_state(self):
         self._guarded_candidate_desktop(True, interrupt_default='restore')
