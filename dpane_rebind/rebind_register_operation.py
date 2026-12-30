@@ -1,8 +1,8 @@
-"""Isolated journalled registration using the R/C/J experiment.
+"""Journalled registration using the R/C/J protocol.
 
 The caller must independently verify the installed application, provide the
-expected desktop bytes and refresh only the isolated desktop cache. This is
-not a product CLI or a complete implementation of Q3.
+expected desktop bytes and refresh the selected desktop cache. This module
+is called through a separately validated management entry.
 """
 import hashlib
 import os
@@ -16,7 +16,7 @@ import installation_paths as paths
 import installation_operation as operation
 import installation_registry as registry
 import mime_recovery as mime
-from tests.experiments import rebind_journal as journal, rebind_restoration as restoration, rebind_state
+from dpane_rebind import rebind_journal as journal, rebind_restoration as restoration, rebind_state
 
 
 class RegisterError(Exception):

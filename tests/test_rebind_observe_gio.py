@@ -12,7 +12,7 @@ import installation_registry as registry
 import installation_launch as launch
 import tests.test_installation_registry as registry_tests
 from tests.test_installation_operation import record
-from tests.experiments import (rebind_restoration as restoration, rebind_state, rebind_journal as journal,
+from dpane_rebind import (rebind_restoration as restoration, rebind_state, rebind_journal as journal,
                                rebind_update_operation as update, rebind_prune_operation as prune)
 
 

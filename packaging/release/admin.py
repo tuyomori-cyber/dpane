@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """Independent installation, diagnostic and recovery command."""
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -16,7 +17,7 @@ import installation_registry as registry
 def inspect():
     """Attempt a locked snapshot, then report a non-authoritative fallback."""
     try:
-        handle = registry.acquire(shared=True, mime_recovery=True, menu_recovery=True)
+        handle = registry.acquire(shared=True, mime_recovery=True, menu_recovery=True, rebind_recovery=True)
     except (registry.RegistryError, foundation.FoundationError, OSError) as error:
         result = {'lock': 'unavailable', 'lock_error': str(error), 'authorizes_recovery': False}
         return _snapshots(result)
@@ -37,6 +38,17 @@ def _management(handle):
         result = {'status': 'available', 'operation_records': sorted(names),
                   'mime_records': sorted(mime_names), 'menu_records': sorted(menu_names), 'records': {},
                   'ownership_verified': False}
+        from dpane_rebind import rebind_journal
+        result['rebind_records'] = {}
+        for name in sorted(mime_names & registry.REBIND_RECORDS):
+            try:
+                raw, identity = handle.read(name)
+                details = {'size': len(raw), 'sha256': hashlib.sha256(raw).hexdigest(), 'identity': identity}
+                if name.endswith('.json'):
+                    details['value'] = rebind_journal._decode(raw)
+                result['rebind_records'][name] = details
+            except (OSError, ValueError, registry.RegistryError, rebind_journal.RebindError) as error:
+                result['rebind_records'][name] = {'status': 'unreadable-or-invalid', 'error': str(error)}
         menu_status = 'absent'
         if menu_names == {registry.MENU_PREPARE, registry.MENU_METADATA}:
             import installation_launch
@@ -106,8 +118,19 @@ def _management(handle):
                     _sha256(marker['committed_sha256'], '候補取消し前の確定記録')
                     result['records'][name] = {'status': 'parsed', 'value': marker}
                     continue
-                record = parse(handle.read(name)[0], parent=layout.parent,
-                               forwarder_dir=layout.forwarder_dir)
+                raw = handle.read(name)[0]
+                value = json.loads(raw)
+                reference = value.get('mime_recovery') if isinstance(value, dict) else None
+                if (name == registry.COMMITTED and isinstance(reference, dict)
+                        and reference.get('format') == 'dpane-current-rebind'):
+                    from dpane_rebind import rebind_access, rebind_journal, rebind_restoration
+                    try:
+                        record = rebind_access.read_stable(handle, layout)
+                    except (ValueError, OSError, registry.RegistryError, rebind_access.AccessError,
+                            rebind_journal.RebindError, rebind_restoration.RestorationError) as error:
+                        raise ValueError(f'新形式の確定状態を確認できません: {error}') from error
+                else:
+                    record = parse(raw, parent=layout.parent, forwarder_dir=layout.forwarder_dir)
                 result['records'][name] = {'status': 'parsed', 'value': record}
             except (OSError, ValueError, registry.RegistryError) as error:
                 result['records'][name] = {'status': 'unknown', 'error': str(error)}
@@ -251,6 +274,45 @@ def main():
             return 3
         print('Dpane: 設定を引継ぎました: ' + (', '.join(copied) if copied else '対象なし'))
         return 0
+    managed_actions = {'register-candidate': 'register', 'resume-candidate-install': 'register',
+                       'set-default-file-manager': 'select',
+                       'restore-default-file-manager': 'restore', 'restore-candidate-registration': 'retire',
+                       'update': 'update', 'prune': 'prune',
+                       'resume-published-update': 'resume-update', 'resume-unstarted-prune': 'resume-prune'}
+    if args.command in managed_actions:
+        from dpane_rebind import rebind_manager as manager
+        from installation_install import FormalInstaller
+        action = managed_actions[args.command]
+        if action in ('update', 'prune') and not args.version:
+            parser.error('--version が必要です')
+        if action not in ('update', 'prune') and (args.version or args.from_dir):
+            parser.error('この操作に --version / --from-dir は指定できません')
+        try:
+            use_new = args.command == 'register-candidate' or manager.is_new()
+            if use_new:
+                archive_root = Path(__file__).resolve().parent.parent
+                installer = FormalInstaller(archive_root / 'runtime', archive_root / 'entry')
+                if action == 'retire':
+                    manager.retire_with_restore(installer)
+                elif action.startswith('resume-'):
+                    manager.resume_maintenance(installer, action.removeprefix('resume-'))
+                else:
+                    manager.perform(action, installer, version=args.version)
+                print('Dpane: 操作を完了しました。')
+                return 0
+        except manager.ERRORS as error:
+            print(f'Dpane: {args.command} を停止しました: {error}', file=sys.stderr)
+            try:
+                import mime_recovery
+                target = Path(mime_recovery._target_directory()) / 'mimeapps.list'
+                print(f'Dpane: 設定対象: {target}、配置: {paths.release_layout().parent}、'
+                      f'管理領域: {paths.management_directory().parent / registry.REGISTRY}', file=sys.stderr)
+            except (OSError, ValueError, paths.InstallationPathError):
+                print('Dpane: 対象のパスを確定できません。', file=sys.stderr)
+            print('Dpane: 対象と残存する設定・配置・管理記録を保持し、inspect で状態を確認してください。'
+                  '途中まで操作されている場合があります。記録と対象を照合してから再開してください。',
+                  file=sys.stderr)
+            return 3
     if args.command in ('begin-default-file-manager-change',
                         'capture-default-file-manager-change', 'restore-default-file-manager',
                         'set-default-file-manager',

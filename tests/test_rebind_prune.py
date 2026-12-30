@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import installation_launch as launch
-from tests.experiments import rebind_prune as prune
+from dpane_rebind import rebind_prune as prune
 
 
 class RebindPruneTests(unittest.TestCase):

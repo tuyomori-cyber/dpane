@@ -8,6 +8,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+import installation_registry
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -67,7 +68,7 @@ class ReleasePayloadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             bundle = Path(temp) / 'admin'
             builder.build_admin_candidate(bundle)
-            self.assertEqual({p.name for p in bundle.iterdir()},
+            self.assertEqual({str(p.relative_to(bundle)) for p in bundle.rglob('*') if p.is_file()},
                              {'dpane-admin', *builder.ADMIN_SUPPORT})
             self.assertEqual((bundle / 'dpane-admin').stat().st_mode & 0o777, 0o700)
             with self.assertRaises(FileExistsError):
@@ -310,12 +311,20 @@ class ReleasePayloadTests(unittest.TestCase):
                          "real_create = installation_registry.RegistryHandle.create\n"
                          "def create(handle, name, data):\n"
                          "    real_create(handle, name, data)\n"
-                         "    selected = {'entry': installation_registry.ENTRY_PLACED, "
-                         "'stage': installation_registry.UPDATE_STAGED, "
-                         "'default-before': installation_registry.MIME_DEFAULT_PREPARE, "
-                         "'default-after': installation_registry.MIME_DEFAULT_METADATA}\n"
+                         "    selected = {'entry': installation_registry.ENTRY_PLACED}\n"
                          "    if selected.get(fault) == name: os._exit(73)\n"
+                         "    if name == installation_registry.REBIND_JOURNAL:\n"
+                         "        kind = json.loads(data)['kind']\n"
+                         "        if (fault, kind) in (('stage', 'update'), ('default-before', 'default-select')): os._exit(73)\n"
                          "installation_registry.RegistryHandle.create = create\n"
+                         "from dpane_rebind import rebind_journal\n"
+                         "real_publish = rebind_journal.RebindJournal.publish\n"
+                         "def publish(journal, verify):\n"
+                         "    kind = json.loads(journal.h.read(installation_registry.REBIND_JOURNAL)[0])['kind']\n"
+                         "    result = real_publish(journal, verify)\n"
+                         "    if (fault, kind) in (('default-after', 'default-select'), ('commit-update', 'update')): os._exit(73)\n"
+                         "    return result\n"
+                         "rebind_journal.RebindJournal.publish = publish\n"
                          "real_commit = installation_registry.RegistryHandle.commit_staged\n"
                          "def commit(handle, pending, committed=None):\n"
                          "    if fault == 'commit-' + json.loads(pending[0])['operation']: os._exit(73)\n"
@@ -374,16 +383,16 @@ class ReleasePayloadTests(unittest.TestCase):
                 requirements.write_text(json.dumps(value))
                 run(['update', '--version', '1.1'], fault='stage', expected=73)
                 inspected = json.loads(run(['inspect']).stdout)['management']
-                self.assertEqual(inspected['records']['operation.update-staged']['status'], 'parsed')
+                self.assertEqual(inspected['rebind_records'][installation_registry.REBIND_JOURNAL]['value']['kind'], 'update')
                 self.assertFalse(inspected['ownership_verified'])
-                run(['cancel-unstarted-update'])
                 run(['update', '--version', '1.1'], fault='commit-update', expected=73)
                 run(['resume-published-update'])
                 self.assertEqual(bookmarks.read_text(), '{"version":1,"bookmarks":[]}')
                 self.assertEqual(view_settings.read_text(), '{"startupPaneCount":3}')
                 updated_record = json.loads(record_path.read_text())
                 self.assertEqual(updated_record['config_directory'], str(settings))
-                self.assertEqual(updated_record['mime_recovery'], old_record['mime_recovery'])
+                self.assertEqual({k: v for k, v in updated_record['mime_recovery'].items() if k != 'seal'},
+                                 {k: v for k, v in old_record['mime_recovery'].items() if k != 'seal'})
                 forwarder = home / '.local/bin/dpane'
                 forwarder_bytes = forwarder.read_bytes()
                 run(['uninstall'], fault='uninstall', expected=73)
@@ -417,7 +426,7 @@ class ReleasePayloadTests(unittest.TestCase):
             destination = base / "本体 ' $"
             bundle = base / 'entry'
             builder.build_entry_candidate(bundle, destination)
-            self.assertEqual({p.name for p in bundle.iterdir()},
+            self.assertEqual({str(p.relative_to(bundle)) for p in bundle.rglob('*') if p.is_file()},
                              {'dpane-entry', *builder.ENTRY_SUPPORT})
             tree = ast.parse((bundle / 'dpane-entry').read_text())
             setting = next(node for node in tree.body if isinstance(node, ast.Assign)
@@ -450,7 +459,7 @@ class ReleasePayloadTests(unittest.TestCase):
                       for target in node.targets if isinstance(target, ast.Name)
                       and target.id in ('PARENT', 'FORWARDER_DIR')}
             self.assertEqual(values, {'PARENT': str(install), 'FORWARDER_DIR': str(bin_dir)})
-            for path in bundle.iterdir():
+            for path in (p for p in bundle.rglob('*') if p.is_file()):
                 tree = ast.parse(path.read_text())
                 imports = {node.module.split('.')[0] for node in ast.walk(tree)
                            if isinstance(node, ast.ImportFrom) and node.module}
@@ -490,6 +499,7 @@ class ReleasePayloadTests(unittest.TestCase):
             shutil.copyfile(ROOT / 'packaging/release/fixed_entry.py',
                             source / 'packaging/release/fixed_entry.py')
             for name in builder.ENTRY_SUPPORT:
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / name, source / name)
             (source / builder.ENTRY_SUPPORT[0]).unlink()
             (source / builder.ENTRY_SUPPORT[0]).symlink_to(ROOT / builder.ENTRY_SUPPORT[0])

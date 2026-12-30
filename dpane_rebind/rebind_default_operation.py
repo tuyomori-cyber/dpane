@@ -1,7 +1,7 @@
-"""Isolated journalled default selection and restoration for R/C/J.
+"""Journalled default selection and restoration for R/C/J.
 
-Only the expected Dpane/current states are implemented here. A later external
-change to the default is preserved and stopped for separate assessment.
+Expected Dpane/current states and verified later external defaults are handled.
+Ambiguous external changes are preserved and stopped.
 The caller must independently validate the application layout.
 """
 import hashlib
@@ -14,7 +14,7 @@ import installation_paths as paths
 import installation_registry as registry
 import mime_recovery as mime
 from mime_restore_plan import _directory_targets
-from tests.experiments import (rebind_journal as journal, rebind_restoration as restoration,
+from dpane_rebind import (rebind_journal as journal, rebind_restoration as restoration,
                                rebind_state, rebind_register_operation as registration)
 
 

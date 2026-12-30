@@ -11,7 +11,7 @@ import installation_paths as paths
 import installation_registry as registry
 import mime_recovery
 import tests.test_formal_installation as formal_tests
-from tests.experiments import (rebind_journal as journal, rebind_restoration as restoration, rebind_register_operation as registration,
+from dpane_rebind import (rebind_journal as journal, rebind_restoration as restoration, rebind_register_operation as registration,
     rebind_default_operation as default, rebind_update_operation as update,
     rebind_prune_operation as prune, rebind_retire_operation as retire,
     rebind_layout as layout_verify, rebind_state)

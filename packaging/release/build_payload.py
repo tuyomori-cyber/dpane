@@ -31,19 +31,24 @@ RUNTIME_FILES = (
     'icon/window-64.png', 'icon/window-128.png',
 )
 
+REBIND_SUPPORT = tuple('dpane_rebind/' + name for name in (
+    '__init__.py', 'rebind_access.py', 'rebind_manager.py', 'rebind_journal.py', 'rebind_restoration.py', 'rebind_state.py',
+    'rebind_register_operation.py', 'rebind_default_operation.py', 'rebind_retire_operation.py',
+    'rebind_layout.py', 'rebind_update_operation.py', 'rebind_prune.py', 'rebind_prune_operation.py'))
+
 ENTRY_SUPPORT = ('installation_paths.py', 'installation_foundation.py',
                  'installation_registry.py', 'installation_launch.py',
                  'installation_contract.py', 'installation_entry.py', 'installation_joint.py',
                  'installation_operation.py', 'mime_restore_plan.py', 'mime_recovery.py',
                  'installation_install.py', 'installation_settings.py', 'keybindings.py',
                  'desktop_registration.py', 'candidate_default_probe.py', 'candidate_desktop.py',
-                 'menu_registration.py')
+                 'menu_registration.py') + REBIND_SUPPORT
 ADMIN_SUPPORT = ('installation_paths.py', 'installation_foundation.py', 'installation_registry.py',
                  'installation_launch.py', 'installation_contract.py', 'installation_entry.py',
                  'installation_joint.py', 'installation_operation.py', 'installation_install.py',
                  'installation_settings.py', 'keybindings.py', 'mime_restore_plan.py', 'mime_recovery.py',
                  'desktop_registration.py', 'candidate_default_probe.py', 'candidate_desktop.py',
-                 'menu_registration.py')
+                 'menu_registration.py', 'rebind_entry_template.py') + REBIND_SUPPORT
 
 ARCHIVE_DOCUMENTS = (('LICENSE', 'LICENSE'),
                      ('packaging/release/INSTALL.md', 'INSTALL.md'),
@@ -88,7 +93,8 @@ def build_admin_candidate(destination, *, source_root=ROOT):
         files = []
         for source_name, output_name in [
             ('packaging/release/admin.py', 'dpane-admin'),
-            *((name, name) for name in ADMIN_SUPPORT),
+            *((('packaging/release/formal_entry.py' if name == 'rebind_entry_template.py' else name), name)
+              for name in ADMIN_SUPPORT),
         ]:
             parent = os.dup(root)
             try:
@@ -108,9 +114,11 @@ def build_admin_candidate(destination, *, source_root=ROOT):
         destination = Path(destination)
         destination.mkdir(mode=0o700)
         for fd, name in files:
-            with os.fdopen(os.dup(fd), 'rb') as source, (destination / name).open('xb') as output:
+            target = destination / name
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with os.fdopen(os.dup(fd), 'rb') as source, target.open('xb') as output:
                 shutil.copyfileobj(source, output)
-            os.chmod(destination / name, 0o700 if name == 'dpane-admin' else 0o600)
+            os.chmod(target, 0o700 if name == 'dpane-admin' else 0o600)
 
 
 def build_entry_candidate(destination, install_destination, *, source_root=ROOT, joint=False,
@@ -177,6 +185,7 @@ def build_entry_candidate(destination, install_destination, *, source_root=ROOT,
                     if value is not None:
                         content = content.replace(marker, (variable + ' = ' + repr(value)).encode())
             target = destination / name
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with target.open('xb') as output:
                 output.write(content)
             os.chmod(target, 0o700 if name == 'dpane-entry' else 0o600)

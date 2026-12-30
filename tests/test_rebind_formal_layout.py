@@ -8,7 +8,7 @@ import installation_install as installation
 import installation_paths as paths
 import installation_registry as registry
 import tests.test_formal_installation as formal_tests
-from tests.experiments import (rebind_journal as journal, rebind_layout as layout_verify,
+from dpane_rebind import (rebind_journal as journal, rebind_layout as layout_verify,
                                rebind_update_operation as update, rebind_prune_operation as prune)
 
 

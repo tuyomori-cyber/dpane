@@ -68,6 +68,7 @@ class FormalInstallationTests(unittest.TestCase):
         path.chmod(0o600)
 
     def test_admin_failure_guides_inspection_without_choosing_recovery(self):
+        from dpane_rebind import rebind_manager
         admin_path = Path(__file__).parents[1] / 'packaging/release/admin.py'
         spec = importlib.util.spec_from_file_location('failure_guidance_admin', admin_path)
         admin = importlib.util.module_from_spec(spec)
@@ -79,12 +80,23 @@ class FormalInstallationTests(unittest.TestCase):
              mime_recovery.MimeRecoveryError('模擬読取障害')),
         ):
             with self.subTest(command=command), patch('sys.argv', ['dpane-admin', command]), \
+                    patch('dpane_rebind.rebind_manager.is_new', return_value=False), \
                     patch(target, side_effect=exception), contextlib.redirect_stderr(io.StringIO()) as output:
                 self.assertEqual(admin.main(), 3)
             self.assertIn(command, output.getvalue())
             self.assertIn('模擬読取障害', output.getvalue())
             self.assertIn('inspect', output.getvalue())
             self.assertIn('安全な再開方法を確認', output.getvalue())
+        with patch('sys.argv', ['dpane-admin', 'set-default-file-manager']), \
+                patch('dpane_rebind.rebind_manager.is_new', return_value=True), \
+                patch('dpane_rebind.rebind_manager.perform',
+                      side_effect=rebind_manager.ManagerError('対象が競合')), \
+                patch('mime_recovery._target_directory', return_value=str(self.home / '.config')), \
+                contextlib.redirect_stderr(io.StringIO()) as output:
+            self.assertEqual(admin.main(), 3)
+        self.assertIn('対象が競合', output.getvalue())
+        self.assertIn(str(self.home / '.config/mimeapps.list'), output.getvalue())
+        self.assertIn('inspect', output.getvalue())
 
     def test_admin_settings_copy_failure_reports_partial_output_and_preserves_it(self):
         import installation_settings
@@ -5240,6 +5252,8 @@ class FormalInstallationTests(unittest.TestCase):
         admin = self._independent_admin()
         try:
             for item in admin.iterdir():
+                if item.is_dir() or item.name == 'rebind_entry_template.py':
+                    continue
                 source = 'packaging/release/admin.py' if item.name == 'dpane-admin' else item.name
                 old = subprocess.check_output(['git', 'show', '38b2ac5:' + source],
                                               cwd=root, stderr=subprocess.DEVNULL)
@@ -5306,7 +5320,7 @@ class FormalInstallationTests(unittest.TestCase):
                      installation_registry.MIME_GUARD_RELEASE_INTENT, installation_registry.MIME_GUARD_RELEASE_STAGED,
                      installation_registry.MIME_GUARD_RELEASE_ACTIVE, installation_registry.MIME_GUARD_RELEASE_CANCEL,
                      installation_registry.MIME_GUARD_RELEASE_DRAFT_CANCEL,
-                     installation_registry.MIME_GUARD_FINALIZE):
+                     installation_registry.MIME_GUARD_FINALIZE, *sorted(installation_registry.REBIND_RECORDS)):
             marker = area / name
             marker.write_bytes(b'{"schema":1}\n')
             marker.chmod(0o600)

@@ -5,6 +5,7 @@ It derives every path from the account record, retains the shared registry
 lock while the application runs, and never accepts a pending operation.
 """
 import os
+import json
 import runpy
 import sys
 from pathlib import Path
@@ -18,13 +19,15 @@ def main():
     from installation_launch import DIR_FLAGS, LaunchError, _validate_version, validate_install_candidate
     from installation_operation import OperationRecordError, parse
     from installation_paths import InstallationPathError, release_layout
-    from installation_registry import RegistryError, acquire
+    from installation_registry import RegistryError, REBIND_RECORDS, acquire
     from mime_recovery import MimeRecoveryError, validate_for_launch
     from menu_registration import MenuError, verify as verify_menu
+    from dpane_rebind import (rebind_access, rebind_journal, rebind_restoration, rebind_state)
+    import candidate_desktop
 
     try:
         layout = release_layout()
-        with acquire(shared=True, mime_recovery=True) as handle:
+        with acquire(shared=True, mime_recovery=True, rebind_recovery=True) as handle:
             # ``dpane <path>`` is a short-lived CLI client which starts the
             # GUI in a child process when necessary.  Pass this already-held
             # descriptor through that single handoff so the child keeps the
@@ -38,7 +41,15 @@ def main():
             os.environ['DPANE_INSTALL_LOCK_FD'] = str(lock_fd)
             names = handle.names()
             try:
-                if handle.mime_names():
+                mime_names = handle.mime_names()
+                raw = handle.read('operation.committed')[0] if 'operation.committed' in names else b'{}'
+                decoded = json.loads(raw)
+                if not isinstance(decoded, dict):
+                    raise LaunchError('操作記録の形式が不正です')
+                reference = decoded.get('mime_recovery')
+                new_format = bool(mime_names & REBIND_RECORDS) or (
+                    isinstance(reference, dict) and reference.get('format') == 'dpane-current-rebind')
+                if mime_names and not new_format:
                     validate_for_launch(handle)
                 if handle.menu_names():
                     verify_menu(handle)
@@ -51,10 +62,14 @@ def main():
                         raise LaunchError('未完了または不明な操作記録があります')
                 elif names != {'operation.committed'}:
                     raise LaunchError('未完了または不明な操作記録があります')
-                record = parse(handle.read('operation.committed')[0], parent=layout.parent,
-                               forwarder_dir=layout.forwarder_dir)
+                if new_format:
+                    record = rebind_access.read_stable(handle, layout)
+                    if record['mime_recovery']['state'] != 'none':
+                        rebind_state.verify_active(handle, record, candidate_desktop._expected(layout))
+                else:
+                    record = parse(raw, parent=layout.parent, forwarder_dir=layout.forwarder_dir)
                 reference = record['mime_recovery']
-                if (reference is not None and not handle.mime_names()
+                if (not new_format and reference is not None and not handle.mime_names()
                         and (reference['schema'], reference.get('phase')) not in
                             ((3, 'restored'), (6, 'settings-restored'))):
                     raise LaunchError('参照されたMIME復旧記録がありません')
@@ -88,7 +103,9 @@ def main():
                 else:
                     os.environ['DPANE_INSTALL_LOCK_FD'] = previous_lock_fd
     except (EntryError, LaunchError, OperationRecordError, InstallationPathError,
-            RegistryError, MimeRecoveryError, MenuError, OSError, RuntimeError) as error:
+            RegistryError, MimeRecoveryError, MenuError, OSError, RuntimeError, ValueError,
+            rebind_access.AccessError, rebind_journal.RebindError,
+            rebind_restoration.RestorationError, rebind_state.StateError) as error:
         print(f'Dpane: 起動できません: {error}', file=sys.stderr)
         return 3
     return 0

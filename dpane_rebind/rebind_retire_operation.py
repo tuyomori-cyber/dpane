@@ -1,9 +1,9 @@
-"""Isolated candidate retirement through the R/C/J journal.
+"""Candidate retirement through the R/C/J journal.
 
 The verified original-default and later explicit external-default states are
 handled. Other ambiguous external changes remain recorded and stopped.
 The caller must validate the installed application and refresh only the
-isolated desktop cache. This is not a product CLI.
+selected desktop cache. This module is not a standalone CLI.
 """
 import hashlib
 import os
@@ -16,7 +16,7 @@ import installation_paths as paths
 import installation_registry as registry
 import mime_recovery as mime
 from mime_restore_plan import _directory_targets
-from tests.experiments import (rebind_journal as journal, rebind_restoration as restoration,
+from dpane_rebind import (rebind_journal as journal, rebind_restoration as restoration,
     rebind_state, rebind_register_operation as registration)
 
 

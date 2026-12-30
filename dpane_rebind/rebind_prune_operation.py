@@ -1,4 +1,4 @@
-"""Isolated Q2 journal adapter for a recorded retained-version prune.
+"""R/C/J adapter for a recorded retained-version prune.
 
 The caller owns the lock, verifies the installation's pinned parents and
 current candidate/settings, and provides retained R names. This is not a CLI.
@@ -6,7 +6,7 @@ current candidate/settings, and provides retained R names. This is not a CLI.
 import hashlib
 
 import installation_registry as registry
-from tests.experiments import rebind_journal as journal, rebind_prune as prune
+from dpane_rebind import rebind_journal as journal, rebind_prune as prune
 
 
 class PruneOperationError(Exception):

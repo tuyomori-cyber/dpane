@@ -8,7 +8,7 @@ import installation_registry as registry
 import candidate_default_probe
 from tests.test_installation_operation import record
 import tests.test_rebind_observe_gio as gio_tests
-from tests.experiments import (rebind_journal as journal, rebind_restoration as restoration,
+from dpane_rebind import (rebind_journal as journal, rebind_restoration as restoration,
     rebind_register_operation as registration, rebind_default_operation as default,
     rebind_retire_operation as retire, rebind_state)
 

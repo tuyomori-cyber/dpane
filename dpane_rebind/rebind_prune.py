@@ -1,4 +1,4 @@
-"""Isolated resumable deletion of one recorded retained version.
+"""Resumable deletion of one recorded retained version.
 
 Caller must hold the installation lock, authenticate C0 and the J operation
 plan, and check all enclosing installation parents through check_parents.

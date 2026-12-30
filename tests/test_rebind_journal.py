@@ -7,7 +7,7 @@ from unittest.mock import patch
 import installation_registry as registry
 import tests.test_installation_registry as registry_tests
 from tests.test_installation_operation import record
-from tests.experiments import rebind_journal as rebind
+from dpane_rebind import rebind_journal as rebind
 
 
 class RebindTests(unittest.TestCase):

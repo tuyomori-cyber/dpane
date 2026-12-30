@@ -873,10 +873,17 @@ class FormalInstaller:
         layout = installation_paths.release_layout()
         restored = False
         try:
+            from dpane_rebind import rebind_manager, rebind_access
+            try:
+                new_protocol = not _experimental_guard and rebind_manager.is_new()
+                if new_protocol:
+                    restored = rebind_manager.retire_with_restore(self)
+            except rebind_manager.ERRORS as error:
+                raise InstallationError(f'候補と既定の復元を停止しました: {error}') from error
             if _experimental_guard and (not mime_recovery.ALLOW_GUARD_EXPERIMENT
                                         or not mime_recovery.ALLOW_CANDIDATE_REMOVAL_EXPERIMENT):
                 raise InstallationError('保護付き候補撤去の実験は利用できません')
-            with installation_registry.acquire(mime_recovery=True, menu_recovery=True,
+            with installation_registry.acquire(mime_recovery=True, menu_recovery=True, rebind_recovery=new_protocol,
                                                mime_merge_recovery=_experimental_guard) as handle:
                 if handle.names() & {installation_registry.CANDIDATE_PENDING,
                                      installation_registry.CANDIDATE_CANCEL}:
@@ -893,8 +900,9 @@ class FormalInstaller:
                     os.close(parent_fd)
                     raise
                 try:
-                    old = installation_operation.parse(handle.read(installation_registry.COMMITTED)[0],
-                                                       parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+                    old = (rebind_access.read_stable(handle, layout) if new_protocol else
+                           installation_operation.parse(handle.read(installation_registry.COMMITTED)[0],
+                                                        parent=layout.parent, forwarder_dir=layout.forwarder_dir))
                     self._uninstall_preflight(handle, layout, parent_fd, forwarder_fd, old)
                     menu_names = handle.menu_names()
                     if menu_names == {installation_registry.MENU_PREPARE,
@@ -915,11 +923,12 @@ class FormalInstaller:
                             mime_recovery._restore_candidate(handle)
                         restored = True
                     committed = handle.read(installation_registry.COMMITTED)
-                    old = installation_operation.parse(committed[0], parent=layout.parent,
-                                                       forwarder_dir=layout.forwarder_dir)
+                    old = (rebind_access.read_stable(handle, layout) if new_protocol else
+                           installation_operation.parse(committed[0], parent=layout.parent,
+                                                        forwarder_dir=layout.forwarder_dir))
                     reference = old['mime_recovery']
                     if (handle.names() != {installation_registry.COMMITTED} or handle.mime_names()
-                            or (reference is not None and (reference['schema'], reference.get('phase'))
+                            or (not new_protocol and reference is not None and (reference['schema'], reference.get('phase'))
                                 not in ((3, 'restored'), (6, 'settings-restored')))):
                         raise InstallationError('候補取消しの完了を確認できません')
                     self._uninstall_preflight(handle, layout, parent_fd, forwarder_fd, old)
@@ -928,6 +937,7 @@ class FormalInstaller:
                     versions = dict(old['retained'])
                     versions[old['contract']['version']] = old['runtime_files']
                     value = dict(old, operation='uninstall', prune=None,
+                                 mime_recovery=None if new_protocol else old['mime_recovery'],
                                  uninstall={'versions': versions, 'entry_files': old['contract']['entry_files'],
                                             'forwarder': old['forwarder']},
                                  previous={'sha256': installation_operation.previous_digest(committed[0])})
@@ -949,17 +959,14 @@ class FormalInstaller:
                 finally:
                     os.close(forwarder_fd)
                     os.close(parent_fd)
-        except (OSError, ValueError, installation_registry.RegistryError,
-                installation_paths.InstallationPathError, installation_launch.LaunchError,
-                installation_entry.EntryError, installation_contract.ContractError,
-                installation_operation.OperationRecordError, mime_recovery.MimeRecoveryError,
-                InstallationError) as error:
+        except rebind_manager.ERRORS as error:
             stage = '候補取消し完了後' if restored else '候補取消し完了前'
             raise InstallationError(f'アンインストールを停止しました（{stage}）: {error}') from error
         return 'candidate-restored' if restored else 'no-candidate'
 
     def resume_unstarted_uninstall(self):
         """Resume a verified uninstall, including a missing forwarder."""
+        from dpane_rebind import rebind_manager
         layout = installation_paths.release_layout()
         try:
             with installation_registry.acquire(mime_recovery=True) as handle:
@@ -971,17 +978,26 @@ class FormalInstaller:
                 committed, pending = handle.read(installation_registry.COMMITTED), handle.read(installation_registry.PENDING)
                 forwarder_record = (handle.read(installation_registry.UNINSTALL_FORWARDER)
                                     if installation_registry.UNINSTALL_FORWARDER in names else None)
-                old = installation_operation.parse(committed[0], parent=layout.parent, forwarder_dir=layout.forwarder_dir)
+                raw_old = json.loads(committed[0])
+                old_ref = raw_old.get('mime_recovery') if isinstance(raw_old, dict) else None
+                new_protocol = isinstance(old_ref, dict) and old_ref.get('format') == 'dpane-current-rebind'
+                if new_protocol:
+                    from dpane_rebind import rebind_access
+                    old = rebind_access.read_stable(handle, layout, uninstall_pending=True)
+                else:
+                    old = installation_operation.parse(committed[0], parent=layout.parent,
+                                                       forwarder_dir=layout.forwarder_dir)
                 value = installation_operation.parse(pending[0], parent=layout.parent, forwarder_dir=layout.forwarder_dir)
                 versions = dict(old['retained'])
                 versions[old['contract']['version']] = old['runtime_files']
                 expected = dict(old, operation='uninstall', prune=None,
+                                mime_recovery=None if new_protocol else old['mime_recovery'],
                                 uninstall={'versions': versions, 'entry_files': old['contract']['entry_files'],
                                            'forwarder': old['forwarder']},
                                 previous={'sha256': installation_operation.previous_digest(committed[0])})
                 reference = old['mime_recovery']
                 if (old['operation'] == 'uninstall' or value != expected or
-                        (reference is not None and (reference['schema'], reference.get('phase'))
+                        (not new_protocol and reference is not None and (reference['schema'], reference.get('phase'))
                          not in ((3, 'restored'), (6, 'settings-restored')))):
                     raise InstallationError('削除記録の前後関係が不正です')
                 parent_fd = installation_paths.open_release_directory(layout.parent)
@@ -1020,6 +1036,8 @@ class FormalInstaller:
                 finally:
                     os.close(forwarder_fd)
                     os.close(parent_fd)
+        except rebind_manager.ERRORS as error:
+            raise InstallationError(f'アンインストールの再開を停止しました: {error}') from error
         except (OSError, ValueError, installation_registry.RegistryError,
                 installation_paths.InstallationPathError, installation_launch.LaunchError,
                 installation_entry.EntryError, installation_contract.ContractError,

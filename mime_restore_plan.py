@@ -349,7 +349,9 @@ def plan_candidate_restoration(before, applied, current, desktop_id):
         end = next((i for i in range(index + 1, len(lines)) if lines[i].strip().startswith('[')), len(lines))
         if end == index + 1:
             del lines[index]
-    return Plan(proposal.status, ''.join(lines).encode('utf-8'), proposal.prior_file_absent)
+    result = ''.join(lines).encode('utf-8')
+    return Plan(proposal.status, None if proposal.prior_file_absent and not result else result,
+                proposal.prior_file_absent)
 
 
 def _directory_targets(data):
@@ -380,4 +382,14 @@ def plan_guarded_default_restore(before, applied, current, desktop_id):
     applied_targets, current_targets = _directory_targets(applied), _directory_targets(current)
     if any(applied_targets[section] != current_targets[section] for section in _SECTIONS):
         return Plan('changed-by-others', current, False)
-    return plan_associations(before, applied, current)
+    result = plan_associations(before, applied, current)
+    if result.status != 'restore-target' or result.content is None:
+        return result
+    _, previous_sections, _ = _locate_all(before)
+    lines, sections, _ = _locate_all(result.content)
+    if 'Default Applications' not in previous_sections and 'Default Applications' in sections:
+        index = sections['Default Applications']
+        end = next((i for i in range(index + 1, len(lines)) if lines[i].strip().startswith('[')), len(lines))
+        if end == index + 1:
+            del lines[index]
+    return Plan(result.status, ''.join(lines).encode('utf-8'), result.prior_file_absent)

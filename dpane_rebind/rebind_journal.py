@@ -1,4 +1,4 @@
-"""Isolated R/C/J publication experiment; not an installation entry point.
+"""R/C/J publication primitives; callers must validate operation-specific state.
 
 The operation-specific verifier must independently check the filesystem and
 settings described by the immutable plan/seal under the same registry lock.

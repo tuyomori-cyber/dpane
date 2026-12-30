@@ -10,8 +10,8 @@ import installation_launch as launch
 import installation_registry as registry
 import tests.test_installation_registry as registry_tests
 from tests.test_installation_operation import record
-from tests.experiments import rebind_journal as journal, rebind_update_operation as update
-from tests.experiments import rebind_prune_operation as prune, rebind_restoration as restoration
+from dpane_rebind import rebind_journal as journal, rebind_update_operation as update
+from dpane_rebind import rebind_prune_operation as prune, rebind_restoration as restoration
 
 
 class RebindUpdateTests(unittest.TestCase):

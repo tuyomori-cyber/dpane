@@ -1,7 +1,7 @@
-"""Isolated current-state update adapter for the Q2 journal.
+"""Current-state update adapter for the R/C/J journal.
 
 The caller pins and validates the enclosing installation parents, candidate,
-R, configuration and GIO. This is not a CLI or a release entry point.
+R, configuration and GIO. This module is not a standalone entry point.
 Unrecorded stages and links are preserved rather than adopted.
 """
 import hashlib
@@ -13,7 +13,7 @@ import installation_contract as contract
 import installation_install as installer
 import installation_launch as launch
 import installation_registry as registry
-from tests.experiments import rebind_journal as journal
+from dpane_rebind import rebind_journal as journal
 
 
 class UpdateError(Exception):

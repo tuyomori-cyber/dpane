@@ -1,4 +1,4 @@
-"""Read-only candidate/R verification for isolated new-format maintenance.
+"""Read-only candidate/R verification for new-format maintenance.
 
 This checks the current MIME keys, candidate and GIO. The caller separately
 validates the active runtime, retained versions, forwarder and pinned parents.
@@ -13,7 +13,7 @@ import installation_launch as launch
 import installation_paths as paths
 import mime_recovery as mime
 from mime_restore_plan import _directory_targets
-from tests.experiments import rebind_journal as journal, rebind_restoration as restoration
+from dpane_rebind import rebind_journal as journal, rebind_restoration as restoration
 
 
 class StateError(Exception):

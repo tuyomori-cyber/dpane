@@ -1,4 +1,4 @@
-"""Immutable R registration/default records for the isolated rebind protocol.
+"""Immutable R registration/default records for the rebind protocol.
 
 These helpers only save and plan. They never modify MIME files or create a
 candidate, and do not establish precedence or the GIO effective default.
@@ -8,7 +8,7 @@ import installation_registry as registry
 from mime_restore_plan import (MimePlanError, plan_candidate_association,
     plan_candidate_restoration, plan_default_change, plan_default_guard,
     plan_guard_restore, plan_guarded_default_restore)
-from tests.experiments import rebind_journal as journal
+from dpane_rebind import rebind_journal as journal
 
 
 class RestorationError(Exception):

@@ -76,6 +76,13 @@ class MimeRestorePlanTests(unittest.TestCase):
             plan_candidate_association(b'[Other]\ntext/plain=unchanged', 'dpane.desktop')
 
     def test_candidate_restoration_removes_only_its_empty_added_section(self):
+        applied_absent = plan_candidate_association(None, 'dpane.desktop')
+        self.assertIsNone(plan_candidate_restoration(None, applied_absent, applied_absent,
+                                                    'dpane.desktop').content)
+        self.assertIn(b'# kept', plan_candidate_restoration(None, applied_absent, applied_absent + b'# kept\n',
+                                                           'dpane.desktop').content)
+        applied_empty = plan_candidate_association(b'', 'dpane.desktop')
+        self.assertEqual(plan_candidate_restoration(b'', applied_empty, applied_empty, 'dpane.desktop').content, b'')
         guard = plan_default_guard(None, 'other.desktop')
         applied = plan_candidate_association(guard, 'dpane.desktop')
         restored = plan_candidate_restoration(guard, applied, applied, 'dpane.desktop')
@@ -93,6 +100,13 @@ class MimeRestorePlanTests(unittest.TestCase):
         self.assertEqual(restored.content, existing)
 
     def test_guarded_default_plans_preserve_unrelated_changes_and_refuse_target_conflicts(self):
+        associated_without_default = plan_candidate_association(None, 'dpane.desktop')
+        selected_without_default = plan_default_change(associated_without_default, 'dpane.desktop')
+        restored_without_default = plan_guarded_default_restore(associated_without_default,
+            selected_without_default, selected_without_default, 'dpane.desktop')
+        self.assertEqual(restored_without_default.content, associated_without_default)
+        self.assertIn(b'# kept', plan_guarded_default_restore(associated_without_default,
+            selected_without_default, selected_without_default + b'# kept\n', 'dpane.desktop').content)
         guard = plan_default_guard(None, 'other.desktop')
         associated = plan_candidate_association(guard, 'dpane.desktop')
         current = associated + b'text/plain=editor.desktop;\n'

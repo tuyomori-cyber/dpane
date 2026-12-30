@@ -672,7 +672,7 @@ def _open(*, create, linked_recovery=False, exclusive=True, mime_recovery=False,
                 raise RegistryError('管理記録が変更されました')
         if mime_merge_recovery and (not mime_recovery or linked_recovery or create):
             raise RegistryError('MIME復元計画の操作条件が不正です')
-        if rebind_recovery and (not mime_recovery or linked_recovery or create or not exclusive):
+        if rebind_recovery and (not mime_recovery or linked_recovery or create):
             raise RegistryError('新形式記録の操作条件が不正です')
         handle = RegistryHandle(parent, registry, lock_fd, record, linked_recovery=linked_recovery,
                                 exclusive=exclusive, mime_recovery=mime_recovery, menu_recovery=menu_recovery,

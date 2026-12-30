@@ -1,4 +1,4 @@
-"""Read-only formal-layout verification for isolated R/C/J operations."""
+"""Read-only formal-layout verification for R/C/J operations."""
 import os
 import stat
 
@@ -7,7 +7,7 @@ import installation_install
 import installation_launch as launch
 import installation_paths as paths
 import installation_settings
-from tests.experiments import rebind_journal as journal
+from dpane_rebind import rebind_journal as journal
 
 
 class LayoutError(Exception):

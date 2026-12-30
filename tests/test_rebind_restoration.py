@@ -3,8 +3,8 @@ from unittest.mock import patch
 
 import installation_registry as registry
 import tests.test_installation_registry as registry_tests
-from tests.experiments import rebind_restoration as restore
-from tests.experiments import rebind_journal as journal
+from dpane_rebind import rebind_restoration as restore
+from dpane_rebind import rebind_journal as journal
 
 
 CANDIDATE = 'dpane-test.desktop'
