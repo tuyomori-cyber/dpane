@@ -243,3 +243,51 @@ def observe_maintenance_transition(source_bytes, successor_bytes, *, parent, for
     if successor != expected:
         raise OperationRecordError('更新または旧版整理の記録の前後関係が一致しません')
     return successor['operation']
+
+
+def describe_maintenance_delta(source_bytes, successor_bytes, *, parent, forwarder_dir):
+    """Describe a canonical maintenance transition; this authorizes no changes."""
+    kind = observe_maintenance_transition(source_bytes, successor_bytes,
+                                          parent=parent, forwarder_dir=forwarder_dir)
+    successor = parse(successor_bytes, parent=parent, forwarder_dir=forwarder_dir)
+    canonical = (json.dumps(successor, sort_keys=True, separators=(',', ':')) + '\n').encode()
+    if canonical != successor_bytes:
+        raise OperationRecordError('後継操作記録が正規の形式ではありません')
+    value = {'operation': kind, 'sha256': previous_digest(successor_bytes)}
+    if kind == 'update':
+        value.update(contract=successor['contract'], runtime_files=successor['runtime_files'])
+    else:
+        value['version'] = successor['prune']['version']
+    return value
+
+
+def replay_maintenance_delta(source_bytes, delta, *, parent, forwarder_dir):
+    """Reconstruct and validate one transition; the result is not ownership proof."""
+    source = parse(source_bytes, parent=parent, forwarder_dir=forwarder_dir)
+    if not isinstance(delta, dict) or delta.get('operation') not in ('update', 'prune'):
+        raise OperationRecordError('保守差分が不正です')
+    kind = delta['operation']
+    fields = {'operation', 'sha256'} | ({'contract', 'runtime_files'} if kind == 'update' else {'version'})
+    if set(delta) != fields:
+        raise OperationRecordError('保守差分の項目が不正です')
+    _sha256(delta['sha256'], '保守差分の後継ハッシュ')
+    if kind == 'update':
+        retained = dict(source['retained'])
+        retained[source['contract']['version']] = source['runtime_files']
+        result = dict(source, operation='update', contract=delta['contract'], runtime_files=delta['runtime_files'],
+                      retained=retained, prune=None, uninstall=None,
+                      previous={'sha256': previous_digest(source_bytes)})
+    else:
+        version = delta['version']
+        if not isinstance(version, str) or version not in source['retained']:
+            raise OperationRecordError('保守差分の削除対象が不正です')
+        retained = dict(source['retained'])
+        files = retained.pop(version)
+        result = dict(source, operation='prune', retained=retained, prune={'version': version, 'files': files},
+                      uninstall=None, previous={'sha256': previous_digest(source_bytes)})
+    data = (json.dumps(result, sort_keys=True, separators=(',', ':')) + '\n').encode()
+    if previous_digest(data) != delta['sha256']:
+        raise OperationRecordError('保守差分の後継記録が一致しません')
+    if observe_maintenance_transition(source_bytes, data, parent=parent, forwarder_dir=forwarder_dir) != kind:
+        raise OperationRecordError('保守差分の遷移が一致しません')
+    return data

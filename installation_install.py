@@ -1548,17 +1548,19 @@ class FormalInstaller:
         finally:
             os.close(parent_fd)
 
-    def _observe_guarded_maintenance_pending_runtime(self, handle):
+    def _observe_guarded_maintenance_pending_runtime(self, handle, *, _repeat=False):
         """Inspect the published candidate while the old record remains committed."""
         import mime_recovery
-        evidence = mime_recovery._resume_guarded_maintenance_observation(handle, independent=True)
+        observe = (mime_recovery._resume_repeat_maintenance_observation if _repeat else
+                   mime_recovery._resume_guarded_maintenance_observation)
+        evidence = observe(handle, independent=True)
         pending = handle.read(installation_registry.PENDING)
         layout = installation_paths.release_layout()
         record = installation_operation.parse(pending[0], parent=layout.parent,
                                               forwarder_dir=layout.forwarder_dir)
         self._check_guarded_maintenance_layout(record)
         if (handle.read(installation_registry.PENDING) != pending
-                or mime_recovery._resume_guarded_maintenance_observation(handle, independent=True) != evidence):
+                or observe(handle, independent=True) != evidence):
             raise InstallationError('保守予定の配置観測中に記録が変更されました')
         return evidence['operation']
 
@@ -1587,6 +1589,22 @@ class FormalInstaller:
         _, anchor = mime_recovery._validate_guarded_candidate_anchor(handle, next(iter(anchors)))
         if anchor.get('schema') != 1:
             raise InstallationError('反復保守後の再利用候補には未対応です')
+        return True
+
+    def _is_first_repeat_maintenance(self, handle, names):
+        """Recognize only a checked schema-2 anchor before its next maintenance."""
+        import mime_recovery
+        anchors = names & installation_registry.MIME_GUARD_ANCHORS
+        if len(anchors) != 1:
+            return False
+        _, anchor = mime_recovery._validate_guarded_candidate_anchor(handle, next(iter(anchors)))
+        if anchor.get('schema') != 2:
+            return False
+        if (installation_registry.MIME_GUARD_MAINTENANCE_SOURCE not in anchor['base_records']
+                or installation_registry.MIME_REPEAT_MAINTENANCE_SOURCE in names
+                or installation_registry.MIME_REPEAT_MAINTENANCE_OBSERVATION in names
+                or installation_registry.MIME_REPEAT_MAINTENANCE_REBIND in names):
+            raise InstallationError('反復保守の開始状態を確認できません')
         return True
 
     def _observe_active_default_maintenance_runtime(self, handle):
@@ -2072,18 +2090,29 @@ class FormalInstaller:
             with installation_registry.acquire(mime_recovery=True, mime_merge_recovery=True) as handle:
                 self._verify_menu(handle)
                 names = handle.mime_names()
+                if installation_registry.MIME_REPEAT_MAINTENANCE_REBIND in names:
+                    return self._resume_repeat_maintenance_rebind(handle)
                 if installation_registry.MIME_REARMED_MAINTENANCE_REBIND in names:
                     return self._resume_rearmed_maintenance_rebind(handle)
                 if installation_registry.MIME_GUARD_MAINTENANCE_REBIND in names:
                     return self._resume_guarded_maintenance_rebind(handle)
+                anchors = names & installation_registry.MIME_GUARD_ANCHORS
+                if len(anchors) > 1:
+                    raise InstallationError('記録前の候補結合があるため保全停止します')
+                repeat = False
+                if anchors:
+                    _, anchor = mime_recovery._load_json(handle, next(iter(anchors)))
+                    repeat = isinstance(anchor, dict) and anchor.get('schema') == 2
+                marker = (installation_registry.MIME_REPEAT_MAINTENANCE_OBSERVATION if repeat else
+                          installation_registry.MIME_GUARD_MAINTENANCE_OBSERVATION)
                 operations = handle.names()
                 if operations == {installation_registry.COMMITTED, installation_registry.PENDING}:
                     committed = handle.read(installation_registry.COMMITTED)
                     pending = handle.read(installation_registry.PENDING)
                     if committed[0] == pending[0]:
-                        if installation_registry.MIME_GUARD_MAINTENANCE_OBSERVATION not in names:
+                        if marker not in names:
                             raise InstallationError('再開可能な保守観測記録がありません')
-                        kind = self._observe_guarded_maintenance_runtime(handle)
+                        kind = self._observe_guarded_maintenance_runtime(handle, _repeat=repeat)
                         handle.finalize_committed_cleanup()
                     else:
                         layout = installation_paths.release_layout()
@@ -2095,21 +2124,23 @@ class FormalInstaller:
                                 installation_entry.EntryError, installation_paths.InstallationPathError):
                             pass
                         else:
-                            return self._cancel_unstarted_guarded_maintenance(handle)
-                        if installation_registry.MIME_GUARD_MAINTENANCE_OBSERVATION not in names:
+                            return self._cancel_unstarted_guarded_maintenance(handle, _repeat=repeat)
+                        if marker not in names:
                             raise InstallationError('再開可能な保守観測記録がありません')
-                        kind = self._observe_guarded_maintenance_pending_runtime(handle)
+                        kind = self._observe_guarded_maintenance_pending_runtime(handle, _repeat=repeat)
                         if (handle.read(installation_registry.COMMITTED) != committed
                                 or handle.read(installation_registry.PENDING) != pending):
                             raise InstallationError('保守再開の操作記録が変更されました')
                         handle.commit_staged(pending, committed)
                 elif operations == {installation_registry.COMMITTED}:
-                    if installation_registry.MIME_GUARD_MAINTENANCE_OBSERVATION not in names:
+                    if marker not in names:
                         raise InstallationError('再開可能な保守観測記録がありません')
-                    kind = self._observe_guarded_maintenance_runtime(handle)
+                    kind = self._observe_guarded_maintenance_runtime(handle, _repeat=repeat)
                 else:
                     raise InstallationError('この保守中断状態は自動再開できません')
-                if handle.mime_names() & installation_registry.MIME_GUARD_ANCHORS:
+                if repeat:
+                    rebound = self._stage_repeat_maintenance_rebind(handle)
+                elif handle.mime_names() & installation_registry.MIME_GUARD_ANCHORS:
                     rebound = self._stage_rearmed_maintenance_rebind(handle)
                 else:
                     rebound = self._stage_guarded_maintenance_rebind(handle)
@@ -2122,7 +2153,7 @@ class FormalInstaller:
                 installation_operation.OperationRecordError) as error:
             raise InstallationError(f'保護付き候補の保守再開を停止しました: {error}') from error
 
-    def _cancel_unstarted_guarded_maintenance(self, handle):
+    def _cancel_unstarted_guarded_maintenance(self, handle, *, _repeat=False):
         """Cancel a recorded operation only when its old layout remains intact."""
         import mime_recovery
         if handle.names() != {installation_registry.COMMITTED, installation_registry.PENDING}:
@@ -2131,8 +2162,10 @@ class FormalInstaller:
         layout = installation_paths.release_layout()
         old = installation_operation.parse(committed[0], parent=layout.parent, forwarder_dir=layout.forwarder_dir)
         names = handle.mime_names()
-        marker = installation_registry.MIME_GUARD_MAINTENANCE_OBSERVATION
-        source = installation_registry.MIME_GUARD_MAINTENANCE_SOURCE
+        marker = (installation_registry.MIME_REPEAT_MAINTENANCE_OBSERVATION if _repeat else
+                  installation_registry.MIME_GUARD_MAINTENANCE_OBSERVATION)
+        source = (installation_registry.MIME_REPEAT_MAINTENANCE_SOURCE if _repeat else
+                  installation_registry.MIME_GUARD_MAINTENANCE_SOURCE)
         if ((installation_registry.MIME_GUARD_ASSOC_INTENT not in names
              and not installation_registry.MIME_EXPLICIT_RECORDS <= names)
                 or (source in names and marker not in names)):
@@ -2145,12 +2178,20 @@ class FormalInstaller:
                 return {installation_registry.COMMITTED}
             def mime_names(self):
                 return handle.mime_names() - {source, marker}
-        self._validate_first_rearmed_maintenance(PreviousView(), source_names)
+        if _repeat:
+            if not self._is_first_repeat_maintenance(PreviousView(), source_names):
+                raise InstallationError('反復保守の取消し元が一致しません')
+        else:
+            self._validate_first_rearmed_maintenance(PreviousView(), source_names)
         self._check_guarded_maintenance_layout(old)
         if marker in names:
-            kind = mime_recovery._resume_guarded_maintenance_observation(handle)['operation']
+            observe = (mime_recovery._resume_repeat_maintenance_observation if _repeat else
+                       mime_recovery._resume_guarded_maintenance_observation)
+            cancel = (mime_recovery._cancel_repeat_maintenance_observation if _repeat else
+                      mime_recovery._cancel_guarded_maintenance_observation)
+            kind = observe(handle)['operation']
             self._check_guarded_maintenance_layout(old)
-            mime_recovery._cancel_guarded_maintenance_observation(handle)
+            cancel(handle)
         else:
             kind = mime_recovery._observe_guarded_maintenance_pending(handle)
         if (handle.read(installation_registry.COMMITTED) != committed
@@ -2273,6 +2314,7 @@ class FormalInstaller:
             raise InstallationError('未完了または不明な操作記録があります')
         mime_names = handle.mime_names()
         mime_records = {name: handle.read(name) for name in mime_names}
+        repeat_maintenance = False
         if mime_names:
             import mime_recovery
             expected = installation_registry.MIME_RECORDS | {installation_registry.DESKTOP_PREPARE,
@@ -2285,7 +2327,9 @@ class FormalInstaller:
                         and not installation_registry.MIME_EXPLICIT_RECORDS <= mime_names)
                         or mime_recovery._observe_guarded_candidate_base(handle) != 'applied'):
                     raise InstallationError('保護付き候補の旧版整理開始状態に未対応です')
-                self._validate_first_rearmed_maintenance(handle, mime_names)
+                repeat_maintenance = self._is_first_repeat_maintenance(handle, mime_names)
+                if not repeat_maintenance:
+                    self._validate_first_rearmed_maintenance(handle, mime_names)
             else:
                 if mime_names not in (expected, nested, rebound):
                     raise InstallationError('既定変更または候補復旧中の旧版削除には未対応です')
@@ -2318,7 +2362,10 @@ class FormalInstaller:
         pending = (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode()
         handle.create('operation.pending', pending)
         if _experimental_guard:
-            mime_recovery._stage_guarded_maintenance_observation(handle)
+            if repeat_maintenance:
+                mime_recovery._stage_repeat_maintenance_observation(handle)
+            else:
+                mime_recovery._stage_guarded_maintenance_observation(handle)
         runtime_fd = os.open('runtime', _DIR_FLAGS, dir_fd=parent_fd)
         try:
             versions_fd = os.open('versions', _DIR_FLAGS, dir_fd=runtime_fd)
@@ -2341,7 +2388,7 @@ class FormalInstaller:
         if handle.read('operation.committed') != committed or handle.read('operation.pending')[0] != pending:
             raise InstallationError('操作記録が変更されました')
         if mime_names and _experimental_guard:
-            if self._observe_guarded_maintenance_pending_runtime(handle) != 'prune':
+            if self._observe_guarded_maintenance_pending_runtime(handle, _repeat=repeat_maintenance) != 'prune':
                 raise InstallationError('保護付き候補の旧版整理状態を確認できません')
         elif mime_names:
             class PreviousView:
@@ -2360,7 +2407,8 @@ class FormalInstaller:
             mime_recovery.validate_for_launch(PreviousView(), _independent=True)
         handle.commit_staged(handle.read('operation.pending'), committed)
         if _experimental_guard:
-            rebound = (self._stage_rearmed_maintenance_rebind(handle)
+            rebound = (self._stage_repeat_maintenance_rebind(handle) if repeat_maintenance else
+                       self._stage_rearmed_maintenance_rebind(handle)
                        if mime_names & installation_registry.MIME_GUARD_ANCHORS
                        else self._stage_guarded_maintenance_rebind(handle))
             if rebound != 'prune':
@@ -2416,6 +2464,7 @@ class FormalInstaller:
             raise InstallationError('未完了または不明な操作記録があります')
         mime_names = handle.mime_names()
         mime_records = {name: handle.read(name) for name in mime_names}
+        repeat_maintenance = False
         if mime_names:
             import mime_recovery
             expected = installation_registry.MIME_RECORDS | {installation_registry.DESKTOP_PREPARE,
@@ -2428,7 +2477,9 @@ class FormalInstaller:
                         and not installation_registry.MIME_EXPLICIT_RECORDS <= mime_names)
                         or mime_recovery._observe_guarded_candidate_base(handle) != 'applied'):
                     raise InstallationError('保護付き候補の更新開始状態に未対応です')
-                self._validate_first_rearmed_maintenance(handle, mime_names)
+                repeat_maintenance = self._is_first_repeat_maintenance(handle, mime_names)
+                if not repeat_maintenance:
+                    self._validate_first_rearmed_maintenance(handle, mime_names)
             else:
                 if mime_names not in (expected, nested, rebound):
                     raise InstallationError('既定変更または候補復旧中の更新には未対応です')
@@ -2468,7 +2519,10 @@ class FormalInstaller:
         pending = (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode()
         handle.create('operation.pending', pending)
         if _experimental_guard:
-            mime_recovery._stage_guarded_maintenance_observation(handle)
+            if repeat_maintenance:
+                mime_recovery._stage_repeat_maintenance_observation(handle)
+            else:
+                mime_recovery._stage_guarded_maintenance_observation(handle)
         runtime_fd = os.open('runtime', _DIR_FLAGS, dir_fd=parent_fd)
         try:
             versions_fd = os.open('versions', _DIR_FLAGS, dir_fd=runtime_fd)
@@ -2511,7 +2565,7 @@ class FormalInstaller:
                 or handle.read('operation.pending')[0] != pending):
             raise InstallationError('操作記録が変更されました')
         if mime_names and _experimental_guard:
-            if self._observe_guarded_maintenance_pending_runtime(handle) != 'update':
+            if self._observe_guarded_maintenance_pending_runtime(handle, _repeat=repeat_maintenance) != 'update':
                 raise InstallationError('保護付き候補の更新状態を確認できません')
         elif mime_names:
             class PreviousView:
@@ -2530,7 +2584,8 @@ class FormalInstaller:
             mime_recovery.validate_for_launch(PreviousView(), _independent=True)
         handle.commit_staged(handle.read('operation.pending'), committed)
         if _experimental_guard:
-            rebound = (self._stage_rearmed_maintenance_rebind(handle)
+            rebound = (self._stage_repeat_maintenance_rebind(handle) if repeat_maintenance else
+                       self._stage_rearmed_maintenance_rebind(handle)
                        if mime_names & installation_registry.MIME_GUARD_ANCHORS
                        else self._stage_guarded_maintenance_rebind(handle))
             if rebound != 'update':

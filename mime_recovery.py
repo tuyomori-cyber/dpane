@@ -1379,6 +1379,12 @@ def _validate_guarded_candidate_anchor(handle, anchor_name, *, allowed_temporary
     if anchor_name not in registry.MIME_GUARD_ANCHORS:
         raise MimeRecoveryError('保護付き候補の再利用記録名が不正です')
     raw, value = _load_json(handle, anchor_name)
+    if isinstance(value, dict) and type(value.get('schema')) is int and value['schema'] == 3:
+        if (raw[0] != _json(value) or _validate_two_maintenance_anchor_plan(
+                handle, value, allowed_temporary=allowed_temporary, independent=independent) != 'applied'
+                or handle.read(anchor_name) != raw):
+            raise MimeRecoveryError('２回の保守後の候補記録が変更されました')
+        return raw, value
     fields = {'schema', 'kind', 'committed', 'base_records', 'target_identity'}
     if (not isinstance(value, dict) or type(value.get('schema')) is not int
             or value['schema'] not in (1, 2)
@@ -1430,13 +1436,13 @@ def _validate_guarded_candidate_anchor(handle, anchor_name, *, allowed_temporary
     return raw, value
 
 
-def _validate_two_maintenance_anchor_plan(handle, value):
+def _validate_two_maintenance_anchor_plan(handle, value, *, allowed_temporary=None, independent=False):
     """Independently inspect a two-transition anchor proposal, without publishing it."""
     fields = {'schema', 'kind', 'committed', 'base_records', 'target_identity',
               'origin_identity', 'previous_source'}
     origin = registry.MIME_GUARD_MAINTENANCE_SOURCE
     previous = registry.MIME_REPEAT_MAINTENANCE_SOURCE
-    if (not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
+    if (type(independent) is not bool or not ALLOW_GUARD_EXPERIMENT or not handle.exclusive or not handle.mime_recovery
             or not handle.mime_merge_recovery or handle.names() != {registry.COMMITTED}
             or not isinstance(value, dict) or set(value) != fields or type(value['schema']) is not int
             or value['schema'] != 3 or value['kind'] != 'guarded-candidate-anchor'
@@ -1461,7 +1467,7 @@ def _validate_two_maintenance_anchor_plan(handle, value):
     installation_operation.observe_maintenance_transition(records[previous][0], committed[0],
         parent=layout.parent, forwarder_dir=layout.forwarder_dir)
     import candidate_desktop
-    candidate_desktop._validated_committed(handle, active=True, independent=True)
+    candidate_desktop._validated_committed(handle, active=True, independent=independent)
     class BaseView:
         def __getattr__(self, name):
             return getattr(handle, name)
@@ -1473,9 +1479,11 @@ def _validate_two_maintenance_anchor_plan(handle, value):
             return handle.read(name)
     if registry.MIME_GUARD_ASSOC_INTENT in base:
         observed = _observe_experimental_guarded_association(BaseView(), allow_unrelated=True,
-                     _rearmed_identity=value['target_identity'], _independent=True)
+                     allowed_temporary=allowed_temporary, _rearmed_identity=value['target_identity'],
+                     _independent=True)
     else:
-        observed = _observe_unguarded_candidate(BaseView(), rearmed_identity=value['target_identity'],
+        observed = _observe_unguarded_candidate(BaseView(), allowed_temporary=allowed_temporary,
+                                                rearmed_identity=value['target_identity'],
                                                 independent=True)
     if (observed != 'applied' or handle.names() != {registry.COMMITTED}
             or handle.mime_names() != names or handle.read(registry.COMMITTED) != committed
@@ -2915,8 +2923,10 @@ def _validate_experimental_guarded_removal(handle):
     anchors = set(marker['records']) & registry.MIME_GUARD_ANCHORS
     if len(anchors) == 1:
         _, anchor = _load_json(handle, next(iter(anchors)))
-        if isinstance(anchor, dict) and anchor.get('schema') == 2:
+        if isinstance(anchor, dict) and anchor.get('schema') in (2, 3):
             baseline |= {registry.MIME_GUARD_MAINTENANCE_SOURCE}
+            if anchor['schema'] == 3:
+                baseline |= {registry.MIME_REPEAT_MAINTENANCE_SOURCE}
     names = handle.mime_names()
     if set(marker['records']) != baseline or not baseline | {registry.MIME_GUARD_REMOVE_INTENT} <= names:
         raise MimeRecoveryError('保護付き候補の撤去元記録が不足しています')
@@ -3960,9 +3970,11 @@ def _stage_guarded_candidate_rearm(handle):
               'target_identity': undo['temporary_identity']}
     if anchors:
         prior = json.loads(records[next(iter(anchors))][0])
-        if prior.get('schema') == 2:
-            anchor['schema'] = 2
+        if prior.get('schema') in (2, 3):
+            anchor['schema'] = prior['schema']
             anchor['origin_identity'] = prior['origin_identity']
+            if prior['schema'] == 3:
+                anchor['previous_source'] = prior['previous_source']
     plan = {'schema': 1, 'kind': 'guarded-candidate-rearm', 'authorizes_cleanup': False,
             'new_anchor': new_anchor, 'anchor': anchor,
             'order': sorted(registry.MIME_GUARD_DEFAULT_MERGED_RECORDS | anchors),
@@ -6548,7 +6560,7 @@ def _stage_guarded_maintenance_observation(handle):
     return _resume_guarded_maintenance_observation(handle)
 
 
-def _resume_repeat_maintenance_observation(handle):
+def _resume_repeat_maintenance_observation(handle, *, independent=False):
     """Recheck a non-authorizing repeat-maintenance observation and both sources."""
     marker = registry.MIME_REPEAT_MAINTENANCE_OBSERVATION
     source = registry.MIME_REPEAT_MAINTENANCE_SOURCE
@@ -6563,7 +6575,7 @@ def _resume_repeat_maintenance_observation(handle):
     anchors = view.mime_names() & registry.MIME_GUARD_ANCHORS
     if len(anchors) != 1:
         raise MimeRecoveryError('反復保守前の候補記録を特定できません')
-    evidence = json.loads(_guarded_maintenance_evidence(view))
+    evidence = json.loads(_guarded_maintenance_evidence(view, independent=independent))
     anchor_name = next(iter(anchors))
     anchor_raw, anchor = _load_json(view, anchor_name)
     if anchor['schema'] != 2 or registry.MIME_GUARD_MAINTENANCE_SOURCE not in anchor['base_records']:

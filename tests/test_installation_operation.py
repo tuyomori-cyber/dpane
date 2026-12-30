@@ -28,6 +28,34 @@ def record(kind='install'):
 
 
 class OperationRecordTests(unittest.TestCase):
+    def test_maintenance_deltas_replay_exact_chain_and_reject_changes(self):
+        def encode(value):
+            return (json.dumps(value, sort_keys=True, separators=(',', ':')) + '\n').encode()
+        first = record('mime-change')
+        first['retained'] = {'0.9': inventory('old')}
+        original = encode(first)
+        second = dict(first, operation='update', contract=dict(first['contract'], version='1.1'),
+                      runtime_files=inventory('new'), retained={**first['retained'], '1.0': first['runtime_files']},
+                      previous={'sha256': operation.previous_digest(original)})
+        second_bytes = encode(second)
+        third = dict(second, operation='prune', retained={'1.0': first['runtime_files']},
+                     prune={'version': '0.9', 'files': first['retained']['0.9']},
+                     previous={'sha256': operation.previous_digest(second_bytes)})
+        third_bytes = encode(third)
+        update = operation.describe_maintenance_delta(original, second_bytes, parent=PARENT, forwarder_dir=FORWARDER)
+        prune = operation.describe_maintenance_delta(second_bytes, third_bytes, parent=PARENT, forwarder_dir=FORWARDER)
+        self.assertEqual(operation.replay_maintenance_delta(original, update, parent=PARENT, forwarder_dir=FORWARDER),
+                         second_bytes)
+        self.assertEqual(operation.replay_maintenance_delta(second_bytes, prune, parent=PARENT, forwarder_dir=FORWARDER),
+                         third_bytes)
+        for source, delta in ((original, prune), (second_bytes, update),
+                              (original, dict(update, sha256='0' * 64)),
+                              (second_bytes, dict(prune, version='1.0'))):
+            with self.subTest(delta=delta['operation']), self.assertRaises(operation.OperationRecordError):
+                operation.replay_maintenance_delta(source, delta, parent=PARENT, forwarder_dir=FORWARDER)
+        with self.assertRaises(operation.OperationRecordError):
+            operation.describe_maintenance_delta(original, second_bytes.rstrip(), parent=PARENT, forwarder_dir=FORWARDER)
+
     def test_maintenance_observation_binds_all_unchanged_fields(self):
         source = record('mime-change')
         source['mime_recovery'] = {'schema': 2, 'target_directory': '/home/test/.config',
