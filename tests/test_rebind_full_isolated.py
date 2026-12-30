@@ -11,7 +11,7 @@ import installation_paths as paths
 import installation_registry as registry
 import mime_recovery
 import tests.test_formal_installation as formal_tests
-from tests.experiments import (rebind_restoration as restoration, rebind_register_operation as registration,
+from tests.experiments import (rebind_journal as journal, rebind_restoration as restoration, rebind_register_operation as registration,
     rebind_default_operation as default, rebind_update_operation as update,
     rebind_prune_operation as prune, rebind_retire_operation as retire,
     rebind_layout as layout_verify, rebind_state)
@@ -94,7 +94,12 @@ class FullIsolatedRebindTests(unittest.TestCase):
                             seal={'name': registry.REBIND_SEAL, 'sha256': 'a' * 64, 'identity': [1, 1]}))
                     return (layout_verify.verify(value, parent, forwarder, update=updating, prune=pruning)
                             and rebind_state.verify_active(h, value, desktop))
-                def do_update(version, retained):
+                def restart_lock():
+                    nonlocal h
+                    h.close()
+                    h = registry.acquire(mime_recovery=True, rebind_recovery=True)
+                    self.addCleanup(h.close)
+                def do_update(version, retained, interrupt=None):
                     self._candidate(version)
                     (self.payload / 'dpane').write_text('#!/usr/bin/python3\n# ' + version + '\n')
                     _, files, entries = installation._candidate_snapshot(self.payload, self.entry, version)
@@ -102,16 +107,37 @@ class FullIsolatedRebindTests(unittest.TestCase):
                     contract = dict(old['contract'], version=version, entry_files=entries)
                     update.begin(h, runtime, versions, self.payload, version, contract, files,
                                  parents, maintenance_verify)
+                    if interrupt:
+                        publish = journal.RebindJournal.publish
+                        def stop_at_publish(j, verify):
+                            if interrupt == 'after':
+                                publish(j, verify)
+                            raise RuntimeError('simulated interruption at C publication')
+                        with patch.object(journal.RebindJournal, 'publish', stop_at_publish):
+                            with self.assertRaisesRegex(RuntimeError, 'simulated interruption'):
+                                update.resume(h, runtime, versions, parents, maintenance_verify,
+                                              retained_names=retained)
+                        restart_lock()
                     update.resume(h, runtime, versions, parents, maintenance_verify, retained_names=retained)
-                def do_prune(version, retained):
+                def do_prune(version, retained, interrupt=False):
                     prune.begin(h, versions, version, parents, maintenance_verify)
+                    if interrupt:
+                        unlink = os.unlink
+                        def stop_after_unlink(*args, **kwargs):
+                            unlink(*args, **kwargs)
+                            raise RuntimeError('simulated interruption during prune')
+                        with patch.object(os, 'unlink', side_effect=stop_after_unlink):
+                            with self.assertRaisesRegex(RuntimeError, 'simulated interruption'):
+                                prune.resume(h, versions, parents, maintenance_verify, retained_names=retained)
+                        restart_lock()
                     prune.resume(h, versions, parents, maintenance_verify, retained_names=retained)
                 do_update('1.1', reg_names)
                 default.begin(h, 'select', desktop, basic_verify)
                 default.resume(h, desktop, basic_verify)
                 all_names = reg_names + [restoration.R_DEFAULT_BEFORE, restoration.R_DEFAULT_AFTER]
-                do_update('1.2', all_names)
-                do_prune('1.0', all_names)
+                do_update('1.2', all_names, interrupt='before')
+                do_update('1.2.1', all_names, interrupt='after')
+                do_prune('1.0', all_names, interrupt=True)
                 target = config / 'mimeapps.list'
                 target.write_bytes(target.read_bytes() + b'\n[Other]\ntext/plain=editor.desktop;\n')
                 default.begin(h, 'restore', desktop, basic_verify)
@@ -130,3 +156,4 @@ class FullIsolatedRebindTests(unittest.TestCase):
                 self.assertEqual(settings.read_text(), '{"scale":100}\n')
                 self.assertFalse((data / 'applications' / mime_recovery.DESKTOP_ID).exists())
                 self.assertTrue(layout_verify.verify(final, parent, forwarder))
+                h.close()
