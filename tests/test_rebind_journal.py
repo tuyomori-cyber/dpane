@@ -26,7 +26,9 @@ class RebindTests(unittest.TestCase):
         value['mime_recovery'] = {'schema': 8, 'format': 'dpane-current-rebind',
                                   'state': state, 'target_directory': '/home/test/.config',
                                   'file_name': 'mimeapps.list', 'registration': registration,
-                                  'default': default}
+                                  'default': default, 'candidate': None if state == 'none' else
+                                  {'desktop_id': 'dpane-test.desktop', 'sha256': 'a' * 64,
+                                   'identity': [1, 2, 0o600], 'parent_identity': [3, 4]}}
         return value
 
     def prepare(self, h, with_r=True):

@@ -37,8 +37,11 @@ REBIND_JOURNAL = 'mime-rebind-journal-v1.json'
 REBIND_SOURCE = 'mime-rebind-before-committed-v1.snapshot'
 REBIND_SEAL = 'mime-rebind-seal-v1.json'
 REBIND_PUBLISH = 'mime-rebind-publish-v1.json'
+REBIND_SETTINGS_CURRENT = 'mime-rebind-settings-current-v1.snapshot'
+REBIND_SETTINGS_PROPOSED = 'mime-rebind-settings-proposed-v1.snapshot'
 REBIND_RECORDS = frozenset({REBIND_FORMAT, REBIND_REGISTRATION, REBIND_DEFAULT,
-    REBIND_JOURNAL, REBIND_SOURCE, REBIND_SEAL, REBIND_PUBLISH,
+    REBIND_JOURNAL, REBIND_SOURCE, REBIND_SEAL, REBIND_PUBLISH, REBIND_SETTINGS_CURRENT,
+    REBIND_SETTINGS_PROPOSED,
     'mime-rebind-registration-before-v1.snapshot', 'mime-rebind-registration-after-v1.snapshot',
     'mime-rebind-registration-protection-v1.snapshot', 'mime-rebind-default-before-v1.snapshot',
     'mime-rebind-default-after-v1.snapshot'})

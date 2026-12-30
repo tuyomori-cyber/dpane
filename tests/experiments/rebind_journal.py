@@ -7,6 +7,7 @@ This module alone cannot authorise changing or deleting application data.
 import hashlib
 import json
 import os
+import re
 import uuid
 
 import installation_foundation as foundation
@@ -144,7 +145,8 @@ def _check_known(handle, seal, record):
 def _validate_next(record):
     try:
         mime = record['mime_recovery']
-        fields = {'schema', 'format', 'state', 'target_directory', 'file_name', 'registration', 'default'}
+        fields = {'schema', 'format', 'state', 'target_directory', 'file_name', 'registration', 'default',
+                  'candidate'}
         if (not isinstance(mime, dict) or set(mime) != fields or type(mime['schema']) is not int
                 or mime['schema'] != 8 or mime['format'] != 'dpane-current-rebind'
                 or mime['state'] not in {'candidate', 'dpane-default', 'external-default', 'none'}
@@ -152,11 +154,26 @@ def _validate_next(record):
             raise ValueError('mime')
         operation._absolute(mime['target_directory'], 'MIME設定先')
         registration, default = mime['registration'], mime['default']
+        candidate = mime['candidate']
         if ((mime['state'] == 'none' and (registration is not None or default is not None))
                 or (mime['state'] != 'none' and registration is None)
                 or (mime['state'] == 'candidate' and default is not None)
+                or (mime['state'] == 'external-default' and default is not None)
                 or (mime['state'] == 'dpane-default' and default is None)):
             raise ValueError('R')
+        if mime['state'] == 'none':
+            if candidate is not None:
+                raise ValueError('candidate')
+        elif (not isinstance(candidate, dict)
+              or set(candidate) != {'desktop_id', 'sha256', 'identity', 'parent_identity'}
+              or not isinstance(candidate['desktop_id'], str)
+              or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*\.desktop', candidate['desktop_id'])
+              or not isinstance(candidate['sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', candidate['sha256'])
+              or not isinstance(candidate['identity'], list) or len(candidate['identity']) != 3
+              or not isinstance(candidate['parent_identity'], list) or len(candidate['parent_identity']) != 2
+              or any(type(n) is not int or n < 0 for n in candidate['identity'] + candidate['parent_identity'])
+              or candidate['identity'][2] != 0o600):
+            raise ValueError('candidate')
         for ref, name in ((registration, registry.REBIND_REGISTRATION), (default, registry.REBIND_DEFAULT)):
             if ref is not None and (not isinstance(ref, dict)
                     or set(ref) != {'name', 'sha256', 'identity'} or ref['name'] != name):
