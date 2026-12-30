@@ -30,6 +30,18 @@ UNINSTALL_FORWARDER = 'operation.uninstall-forwarder'
 MENU_PREPARE = 'menu-prepare.json'
 MENU_METADATA = 'menu-metadata.json'
 MENU_REMOVE = 'menu-remove.json'
+REBIND_FORMAT = 'mime-rebind-format-v1.json'
+REBIND_REGISTRATION = 'mime-rebind-registration-v1.json'
+REBIND_DEFAULT = 'mime-rebind-default-v1.json'
+REBIND_JOURNAL = 'mime-rebind-journal-v1.json'
+REBIND_SOURCE = 'mime-rebind-before-committed-v1.snapshot'
+REBIND_SEAL = 'mime-rebind-seal-v1.json'
+REBIND_PUBLISH = 'mime-rebind-publish-v1.json'
+REBIND_RECORDS = frozenset({REBIND_FORMAT, REBIND_REGISTRATION, REBIND_DEFAULT,
+    REBIND_JOURNAL, REBIND_SOURCE, REBIND_SEAL, REBIND_PUBLISH,
+    'mime-rebind-registration-before-v1.snapshot', 'mime-rebind-registration-after-v1.snapshot',
+    'mime-rebind-registration-protection-v1.snapshot', 'mime-rebind-default-before-v1.snapshot',
+    'mime-rebind-default-after-v1.snapshot'})
 MENU_RECORDS = frozenset({MENU_PREPARE, MENU_METADATA, MENU_REMOVE})
 OPERATION_RECORDS = frozenset({PENDING, COMMITTED, TRANSITION, CANDIDATE_PENDING, BASIC_PENDING, CANDIDATE_CANCEL, ENTRY_PLACED,
                                UPDATE_STAGED, UNINSTALL_FORWARDER})
@@ -178,7 +190,7 @@ MIME_MERGE_RECORDS = (MIME_MERGE_DRAFT_RECORDS | MIME_RETIRED_ALL_RECORDS | MIME
                        MIME_EXPLICIT_OBSERVATION, MIME_EXPLICIT_ASSOC_INTENT, MIME_EXPLICIT_ASSOC_SOURCE,
                        MIME_EXPLICIT_ASSOC_ACTIVE, MIME_ACTIVE_MAINTENANCE_OBSERVATION,
                        MIME_ACTIVE_MAINTENANCE_SOURCE})
-ALL_MIME_RECORDS = MIME_RECORDS | {MIME_NEXT_METADATA, MIME_DEFAULT_PREPARE,
+ALL_MIME_RECORDS = MIME_RECORDS | REBIND_RECORDS | {MIME_NEXT_METADATA, MIME_DEFAULT_PREPARE,
                                    MIME_DEFAULT_APPLIED, MIME_DEFAULT_METADATA, MIME_DEFAULT_SOURCE,
                                    MIME_REBIND, MIME_OLD_METADATA,
                                    DESKTOP_PREPARE, DESKTOP_METADATA} | MIME_MERGE_RECORDS
@@ -255,13 +267,14 @@ def _snapshot(parent, registry, lock_fd):
 class RegistryHandle:
     """Owns the foundation lock and pinned registry and parent descriptors."""
     def __init__(self, parent, registry, lock_fd, record, *, linked_recovery=False, exclusive=True,
-                 mime_recovery=False, menu_recovery=False, mime_merge_recovery=False):
+                 mime_recovery=False, menu_recovery=False, mime_merge_recovery=False, rebind_recovery=False):
         self.parent, self.registry, self.lock_fd, self.record = parent, registry, lock_fd, record
         self.linked_recovery = linked_recovery
         self.exclusive = exclusive
         self.mime_recovery = mime_recovery
         self.menu_recovery = menu_recovery
         self.mime_merge_recovery = mime_merge_recovery
+        self.rebind_recovery = rebind_recovery
 
     def _require_exclusive(self):
         if not self.exclusive:
@@ -280,6 +293,8 @@ class RegistryHandle:
                 raise RegistryError('未検証のMIME復旧記録があるため操作を停止します')
             if not self.mime_merge_recovery and foundation._entries(self.registry) & MIME_MERGE_RECORDS:
                 raise RegistryError('未完了のMIME復元計画があるため操作を停止します')
+            if not self.rebind_recovery and foundation._entries(self.registry) & REBIND_RECORDS:
+                raise RegistryError('未検証の新形式記録があるため操作を停止します')
             if not self.mime_recovery and not self.linked_recovery and COMMITTED in foundation._entries(self.registry):
                 reference = _operation_mime_reference(self.registry)
                 if (reference is not None and (not isinstance(reference, dict)
@@ -401,6 +416,8 @@ class RegistryHandle:
             raise RegistryError('操作記録が不正です')
         if name in MIME_MERGE_RECORDS and not self.mime_merge_recovery:
             raise RegistryError('MIME復元計画の記録権限がありません')
+        if name in REBIND_RECORDS and not self.rebind_recovery:
+            raise RegistryError('新形式記録の操作権限がありません')
         self.validate()
         fd = None
         try:
@@ -542,6 +559,20 @@ class RegistryHandle:
         except (OSError, foundation.FoundationError) as error:
             raise RegistryError(f'メニュー記録を削除できません: {error}') from error
 
+    def remove_rebind(self, name, expected):
+        """Remove one identified new-format record under the exclusive lock."""
+        self._require_exclusive()
+        if not self.rebind_recovery or name not in REBIND_RECORDS or self.read(name) != expected:
+            raise RegistryError('削除対象の新形式記録が一致しません')
+        try:
+            if self.read(name) != expected:
+                raise RegistryError('新形式記録が変更されました')
+            os.unlink(name, dir_fd=self.registry)
+            os.fsync(self.registry)
+            self.validate()
+        except (OSError, foundation.FoundationError) as error:
+            raise RegistryError(f'新形式記録を削除できません: {error}') from error
+
     def remove_mime(self, name, expected):
         """Remove one verified auxiliary record only during MIME finalization."""
         self._require_exclusive()
@@ -607,7 +638,7 @@ class RegistryHandle:
 
 
 def _open(*, create, linked_recovery=False, exclusive=True, mime_recovery=False, menu_recovery=False,
-          mime_merge_recovery=False):
+          mime_merge_recovery=False, rebind_recovery=False):
     parent = registry = lock_fd = None
     try:
         lock_fd = foundation.acquire(exclusive=exclusive)
@@ -638,9 +669,11 @@ def _open(*, create, linked_recovery=False, exclusive=True, mime_recovery=False,
                 raise RegistryError('管理記録が変更されました')
         if mime_merge_recovery and (not mime_recovery or linked_recovery or create):
             raise RegistryError('MIME復元計画の操作条件が不正です')
+        if rebind_recovery and (not mime_recovery or linked_recovery or create or not exclusive):
+            raise RegistryError('新形式記録の操作条件が不正です')
         handle = RegistryHandle(parent, registry, lock_fd, record, linked_recovery=linked_recovery,
                                 exclusive=exclusive, mime_recovery=mime_recovery, menu_recovery=menu_recovery,
-                                mime_merge_recovery=mime_merge_recovery)
+                                mime_merge_recovery=mime_merge_recovery, rebind_recovery=rebind_recovery)
         handle.validate()
         parent = registry = lock_fd = None
         return handle
@@ -657,10 +690,11 @@ def initialize():
     return _open(create=True)
 
 
-def acquire(*, shared=False, mime_recovery=False, menu_recovery=False, mime_merge_recovery=False):
+def acquire(*, shared=False, mime_recovery=False, menu_recovery=False, mime_merge_recovery=False,
+            rebind_recovery=False):
     """Open an already initialized registry without creating or repairing it."""
     return _open(create=False, exclusive=not shared, mime_recovery=mime_recovery, menu_recovery=menu_recovery,
-                 mime_merge_recovery=mime_merge_recovery)
+                 mime_merge_recovery=mime_merge_recovery, rebind_recovery=rebind_recovery)
 
 
 def recover_first_commit(expected_data=None, *, validate=None):
