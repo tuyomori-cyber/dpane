@@ -4,9 +4,11 @@ Run only inside a filesystem/PID/network namespace with a temporary HOME, XDG
 and runtime directory, and a private X server and D-Bus session.
 """
 import ctypes
+import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import tarfile
@@ -40,8 +42,19 @@ def close_window(window):
     x.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.POINTER(XEvent)]
     x.XFlush.argtypes = [ctypes.c_void_p]
     x.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    x.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    handler_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+    x.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+    x.XSetErrorHandler.restype = ctypes.c_void_p
+    errors = []
+    @handler_type
+    def handle_error(_display, _event):
+        errors.append(True)
+        return 0
+    previous_handler = x.XSetErrorHandler(ctypes.cast(handle_error, ctypes.c_void_p))
     display = x.XOpenDisplay(None)
     if not display:
+        x.XSetErrorHandler(previous_handler)
         raise RuntimeError('isolated X11 display is unavailable')
     try:
         event = XEvent()
@@ -55,10 +68,14 @@ def close_window(window):
         if not x.XSendEvent(display, window, 0, 0, ctypes.byref(event)):
             raise RuntimeError('WM_DELETE_WINDOW could not be sent')
         x.XFlush(display)
+        x.XSync(display, 0)
+        return not errors
     finally:
         x.XCloseDisplay(display)
+        x.XSetErrorHandler(previous_handler)
 
 
+@unittest.skipUnless(os.environ.get("DPANE_Q6_ISOLATED") == "1", "isolated GUI launcher required")
 class GuiLockTests(unittest.TestCase):
     def test_formal_gui_blocks_management_then_releases_lock_after_close(self):
         self.assertEqual(os.environ.get('DPANE_Q6_ISOLATED'), '1')
@@ -72,8 +89,13 @@ class GuiLockTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='dpane-q6-gui-', dir='/tmp') as temp:
             base = Path(temp)
             archive = base / 'candidate.tar.gz'
-            builder.build_archive_candidate(archive, version='1.0')
+            supplied_archive = os.environ.get('DPANE_E_ARCHIVE')
+            if supplied_archive:
+                shutil.copyfile(supplied_archive, archive)
+            else:
+                builder.build_archive_candidate(archive, version='1.0')
             with tarfile.open(archive, 'r:gz') as source:
+                version = json.load(source.extractfile('dpane-candidate/runtime/candidate-requirements.json'))['version']
                 source.extractall(base / 'unpacked', filter='data')
             root = base / 'unpacked'
             for directory in [root, *(p for p in root.rglob('*') if p.is_dir())]:
@@ -105,7 +127,7 @@ class GuiLockTests(unittest.TestCase):
             def run(*args):
                 return subprocess.run([str(admin), *args], cwd=base, env=env, capture_output=True, text=True, timeout=60)
             subprocess.run(['/usr/bin/update-desktop-database', str(data / 'applications')], env=env, check=True)
-            for args in (('install', '--version', '1.0'), ('register-candidate',)):
+            for args in (('install', '--version', version), ('register-candidate',)):
                 result = run(*args)
                 self.assertEqual(result.returncode, 0, result.stderr)
             entry = home / '.local/lib/dpane/entry/dpane-entry'
@@ -135,8 +157,18 @@ class GuiLockTests(unittest.TestCase):
                     self.assertIn('ロック', blocked.stderr)
                     self.assertEqual(committed.read_bytes(), old)
                     self.assertEqual(target.read_bytes(), settings)
-                    close_window(window)
-                    gui.wait(timeout=30)
+                    deadline = time.monotonic() + 30
+                    while gui.poll() is None and time.monotonic() < deadline:
+                        result = subprocess.run(['xwininfo', '-root', '-tree'], env=env,
+                                                capture_output=True, text=True, timeout=5)
+                        match = re.search(r'(0x[0-9a-fA-F]+)\s+"Dpane"', result.stdout)
+                        if match:
+                            close_window(int(match.group(1), 16))
+                        try:
+                            gui.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            continue
+                    self.assertIsNotNone(gui.poll(), 'GUI did not exit after WM_DELETE_WINDOW')
                     self.assertEqual(gui.returncode, 0)
                     deadline = time.monotonic() + 20
                     while True:
