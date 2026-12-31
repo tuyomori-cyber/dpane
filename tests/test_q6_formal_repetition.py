@@ -309,7 +309,7 @@ class FormalRepetitionTests(unittest.TestCase):
             run('uninstall')
 
     def test_initial_mime_conditions_through_packaged_cli(self):
-        for case in ('implicit-absent', 'implicit-unrelated', 'explicit-user', 'explicit-lower', 'fail-default', 'fail-journal', 'fail-pending', 'fail-target', 'fail-cleanup', 'fail-register-link'):
+        for case in ('implicit-absent', 'implicit-unrelated', 'explicit-user', 'explicit-lower', 'absent-external', 'fail-default', 'fail-journal', 'fail-pending', 'fail-target', 'fail-cleanup', 'fail-register-link'):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
                 base = Path(temp)
                 archive = base / 'candidate.tar.gz'
@@ -332,6 +332,7 @@ class FormalRepetitionTests(unittest.TestCase):
                            'implicit-unrelated': b'[Default Applications]\ntext/plain=editor.desktop;\n',
                            'explicit-user': b'[Default Applications]\ninode/directory=other.desktop;\n',
                            'explicit-lower': None,
+                           'absent-external': None,
                            'fail-default': b'[Default Applications]\ninode/directory=other.desktop;\n',
                            'fail-journal': b'[Default Applications]\ninode/directory=other.desktop;\n',
                            'fail-pending': b'[Default Applications]\ninode/directory=other.desktop;\n',
@@ -417,6 +418,9 @@ class FormalRepetitionTests(unittest.TestCase):
                     self.assertEqual(stopped.returncode, 73, stopped.stderr)
                 run('register-candidate')
                 self.assertEqual(effective(), 'other.desktop')
+                if case == 'absent-external':
+                    with target.open('ab') as stream:
+                        stream.write(b'\n[Other]\n# added externally\ntext/plain=editor.desktop;\n')
                 subprocess.run(['/usr/bin/update-desktop-database', str(data / 'applications')], env=env, check=True)
                 self.assertEqual(effective(), 'other.desktop')
                 if case.startswith('fail-'):
@@ -444,6 +448,12 @@ class FormalRepetitionTests(unittest.TestCase):
                     continue
                 run('set-default-file-manager')
                 self.assertEqual(effective(), 'io.github.tuyomori_cyber.Dpane.desktop')
+                if case == 'absent-external':
+                    selected = target.read_bytes()
+                    start = selected.index(b'inode/directory=')
+                    end = selected.index(b'\n', start)
+                    target.write_bytes(selected[:start] + b'inode/directory=other.desktop;' + selected[end:])
+                    self.assertEqual(effective(), 'other.desktop')
                 if case == 'explicit-user':
                     stopped = subprocess.run([str(admin), 'restore-default-file-manager'], cwd=base,
                         env=dict(env, DPANE_TEST_FAULT='settings-replaced'), capture_output=True, text=True, timeout=60)
@@ -462,5 +472,9 @@ class FormalRepetitionTests(unittest.TestCase):
                     self.assertEqual(stopped.returncode, 73, stopped.stderr)
                 run('restore-candidate-registration')
                 self.assertEqual(effective(), 'other.desktop')
-                self.assertEqual(target.read_bytes() if target.exists() else None, initial)
+                if case == 'absent-external':
+                    self.assertIn(b'# added externally\ntext/plain=editor.desktop;', target.read_bytes())
+                    self.assertIn(b'inode/directory=other.desktop;', target.read_bytes())
+                else:
+                    self.assertEqual(target.read_bytes() if target.exists() else None, initial)
                 run('uninstall')
