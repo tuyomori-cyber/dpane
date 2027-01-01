@@ -4,6 +4,8 @@ from time import perf_counter
 
 DPANE_PROCESS_START = perf_counter()
 import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
 from app import main
 import external_cli

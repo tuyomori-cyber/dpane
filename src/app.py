@@ -84,6 +84,8 @@ STARTUP_TIMING.mark("T1", "import完了", _IMPORT_END)
 
 
 APP_DIR = Path(__file__).resolve().parent
+if not PROFILE.desktop_integration_allowed and APP_DIR.name == "src" and (APP_DIR.parent / "ui").is_dir():
+    APP_DIR = APP_DIR.parent
 UI_FILE = APP_DIR / "ui" / "index.html"
 MINIMAL_UI_FILE = APP_DIR / "ui" / "startup-minimal.html"
 _inline_ui_file = None

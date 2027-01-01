@@ -12,7 +12,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 import desktop_registration
 
 
@@ -96,7 +96,7 @@ def main() -> int:
         (config / "mimeapps.list").write_text("[Default Applications]\ninode/directory=thunar.desktop;\n")
         (base / "folders/日本語 空白").mkdir(parents=True)
         (base / "folders/フォルダ 二").mkdir()
-        command = desktop_registration.exec_argument(str(ROOT / "desktop_launch.py"))
+        command = desktop_registration.exec_argument(str(ROOT / "src/desktop_launch.py"))
         entry = ("[Desktop Entry]\nType=Application\nName=Dpane (試験用)\n"
                  f"Exec=/usr/bin/python3 {command} %U\n"
                  f"Icon={desktop_registration.desktop_string(str(ROOT / 'icon/window-128.png'))}\n"

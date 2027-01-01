@@ -13,6 +13,10 @@ from gi.repository import Gio, GLib
 from application_profile import PROFILE
 import external_targets
 
+_MODULE_DIR = Path(__file__).resolve().parent
+DPANE = (_MODULE_DIR.parent if not PROFILE.desktop_integration_allowed and _MODULE_DIR.name == "src"
+         else _MODULE_DIR) / "dpane"
+
 PROTOCOL_VERSION = 1
 BUS_NAME = PROFILE.application_id
 OBJECT_PATH = "/local/dirgroup/webui/External"
@@ -60,7 +64,7 @@ def main(arguments: list[str]) -> int:
                 descriptor = int(lock_fd)
                 os.fstat(descriptor)
                 pass_fds = (descriptor,)
-            subprocess.Popen([sys.executable, "-B", str(Path(__file__).with_name("dpane")), "--dpane-internal-gui"],
+            subprocess.Popen([sys.executable, "-B", str(DPANE), "--dpane-internal-gui"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True, pass_fds=pass_fds)
         deadline = time.monotonic() + 10

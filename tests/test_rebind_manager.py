@@ -109,7 +109,7 @@ class ManagerTests(unittest.TestCase):
             installer.install_basic('1.0')
             current = self._independent_admin()
             (current / 'installation_paths.py').write_bytes(
-                (Path(__file__).parents[1] / 'installation_paths.py').read_bytes())
+                (Path(__file__).parents[1] / 'src/installation_paths.py').read_bytes())
             command = current / 'dpane-admin'
             script = command.read_text()
             setup = ("import installation_paths, os\nfrom types import SimpleNamespace\n"

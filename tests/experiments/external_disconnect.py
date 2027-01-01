@@ -32,7 +32,7 @@ def wait_for(predicate, message, timeout=20):
 
 
 def worker(base, mode):
-    sys.path.insert(0, str(ROOT))
+    sys.path.insert(0, str(ROOT / "src"))
     import validation_worker
     import external_targets
 
@@ -54,7 +54,7 @@ def worker(base, mode):
 
 
 def server(base, mode):
-    sys.path.insert(0, str(ROOT))
+    sys.path.insert(0, str(ROOT / "src"))
     import app
     import external_batch_validation
     from gi.repository import GLib
@@ -270,7 +270,7 @@ def scenario(mode):
                 raise RuntimeError(f"受付結果不明の通知が不正です: {client.returncode}, {stdout!r}, {stderr!r}")
             # An automatic resend could start a new GUI. Check the bus owner
             # after the client has returned, using the real CLI helper.
-            sys.path.insert(0, str(ROOT))
+            sys.path.insert(0, str(ROOT / "src"))
             import external_cli
             from gi.repository import Gio
             bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)

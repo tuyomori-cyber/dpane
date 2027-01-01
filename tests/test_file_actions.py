@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-spec = importlib.util.spec_from_file_location("dir_group_app", Path(__file__).resolve().parents[1] / "app.py")
+spec = importlib.util.spec_from_file_location("dir_group_app", Path(__file__).resolve().parents[1] / "src/app.py")
 app = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(app)
 

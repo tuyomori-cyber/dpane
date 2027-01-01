@@ -92,7 +92,7 @@ def fuse_server(base):
 
 
 def gui_server(base, mode):
-    sys.path.insert(0, str(ROOT))
+    sys.path.insert(0, str(ROOT / "src"))
     import app
     from gi.repository import GLib
 

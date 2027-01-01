@@ -41,7 +41,7 @@ def worker(base, fd, mode):
     write_marker(base / "worker-pid", str(os.getpid()))
     try:
         if mode == "partial":
-            sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+            sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
             from external_targets import validate_target
             for target in ("missing", "valid"):
                 result = validate_target(str(base / target), base)

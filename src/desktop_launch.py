@@ -6,7 +6,11 @@ import subprocess
 import sys
 import tempfile
 
-DPANE = Path(__file__).resolve().with_name("dpane")
+from application_profile import PROFILE
+
+_MODULE_DIR = Path(__file__).resolve().parent
+DPANE = (_MODULE_DIR.parent if not PROFILE.desktop_integration_allowed and _MODULE_DIR.name == "src"
+         else _MODULE_DIR) / "dpane"
 MAX_MESSAGE_BYTES = 16 * 1024
 
 

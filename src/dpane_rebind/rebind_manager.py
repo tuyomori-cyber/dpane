@@ -44,7 +44,7 @@ def _check_entry_capability(record):
     package = Path(__file__).resolve().parent
     template = package.parent / 'rebind_entry_template.py'
     if not template.is_file():
-        template = package.parent / 'packaging/release/formal_entry.py'
+        template = package.parent.parent / 'packaging/release/formal_entry.py'
     required = {'dpane-entry': template}
     required.update({'dpane_rebind/' + name: package / name for name in (
         '__init__.py', 'rebind_access.py', 'rebind_manager.py', 'rebind_journal.py',

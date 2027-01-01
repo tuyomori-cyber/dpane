@@ -22,7 +22,7 @@ def run_child(mode):
         base = Path(temporary)
         os.environ["XDG_CONFIG_HOME"] = str(base / "config")
         os.environ["XDG_STATE_HOME"] = str(base / "state")
-        sys.path.insert(0, str(ROOT))
+        sys.path.insert(0, str(ROOT / "src"))
         import app
         from gi.repository import GLib
 

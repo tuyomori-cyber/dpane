@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 from lifecycle_transaction import acquire, initialize, TransactionError
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from install_tree_probe import ROOT, copy_runtime
@@ -36,9 +36,9 @@ def main():
         base = Path(tmp)
         tree = base / "installed"
         copy_runtime(ROOT, tree)
-        shutil.copyfile(ROOT / "lifecycle_lock.py", tree / "lifecycle_lock.py")
+        shutil.copyfile(ROOT / "src/lifecycle_lock.py", tree / "lifecycle_lock.py")
         lock_dir = base / "test-lock"
-        shutil.copyfile(ROOT / "lifecycle_transaction.py", tree / "lifecycle_transaction.py")
+        shutil.copyfile(ROOT / "src/lifecycle_transaction.py", tree / "lifecycle_transaction.py")
         initialize(lock_dir)
         (tree / "dpane").rename(tree / "dpane-original")
         (tree / "dpane").write_text(WRAPPER)

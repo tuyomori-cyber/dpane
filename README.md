@@ -99,8 +99,8 @@ cd dpane
 
 ### 開発版のXfceメニュー登録
 
-リポジトリを配置した場所から `python3 desktop_registration.py install` を実行すると、ユーザー用アプリメニューにDpaneを登録します。削除は同じ場所から `python3 desktop_registration.py uninstall` を実行します。既存の同名登録は上書きせず、変更された登録は削除しません。既定ファイラーやフォルダの関連付けは変更しません。登録後にリポジトリを移動する場合は先に削除してから再登録してください。
-開発用登録のIDは `io.github.tuyomori_cyber.Dpane.Development.desktop` です。従来のIDで登録した項目は、自動移行せず `python3 desktop_registration.py uninstall-legacy` で削除できます。現在の開発ツリーに対応する旧登録と内容が完全一致しない場合は削除しません。正式版の同名登録や変更された登録は上書き・削除しません。
+リポジトリを配置した場所から `python3 src/desktop_registration.py install` を実行すると、ユーザー用アプリメニューにDpaneを登録します。削除は同じ場所から `python3 src/desktop_registration.py uninstall` を実行します。既存の同名登録は上書きせず、変更された登録は削除しません。既定ファイラーやフォルダの関連付けは変更しません。登録後にリポジトリを移動する場合は先に削除してから再登録してください。
+開発用登録のIDは `io.github.tuyomori_cyber.Dpane.Development.desktop` です。従来のIDで登録した項目は、自動移行せず `python3 src/desktop_registration.py uninstall-legacy` で削除できます。現在の開発ツリーに対応する旧登録と内容が完全一致しない場合は削除しません。正式版の同名登録や変更された登録は上書き・削除しません。
 
 空白・日本語を含むパスを使用できます。パスに制御文字、`=`、`%`、バックスラッシュ、二重引用符、バッククォート、`$` がある場合は登録できません。旧登録のXfceメニューからの起動・削除は記録された条件で実機確認済みです。新しい開発用IDの登録は隔離試験済みで、実機では未確認です。詳しくは[試験手順と結果](tests/段階1_アプリ登録.md)を参照してください。
 
@@ -167,7 +167,7 @@ cd dpane
 - [起動時間の計測手順](specification/起動時間計測手順.md)
 - [ドキュメントサイトのローカル生成](website/README.md)
 
-旧称は `dir-group-webUI` です。開発ツリーの起動スクリプトはシステムのPythonから `app.py` を呼び出します。配布版の基本導入では `~/.local/bin/dpane` を配置します。
+旧称は `dir-group-webUI` です。開発ツリーの起動スクリプトはシステムのPythonから `src/app.py` を呼び出します。配布版の基本導入では `~/.local/bin/dpane` を配置します。開発ツリーの単体テストは、リポジトリのルートから `PYTHONPATH=src /usr/bin/python3 -m unittest discover -s tests` で実行します。
 
 ## ライセンス
 

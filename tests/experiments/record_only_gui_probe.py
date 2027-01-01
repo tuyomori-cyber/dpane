@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "src"))
 import installation_foundation as foundation
 import installation_paths as paths
 import installation_registry as registry
@@ -39,7 +39,7 @@ def main():
                          "import runpy, sys\n"
                          "from pathlib import Path\n"
                          "from types import SimpleNamespace\n"
-                         f"sys.path.insert(0, {str(ROOT)!r})\n"
+                         f"sys.path.insert(0, {str(ROOT / "src")!r})\n"
                          "import installation_paths as paths\n"
                          f"paths.pwd.getpwuid = lambda uid: SimpleNamespace(pw_dir={str(home)!r})\n"
                          "from tests.experiments.record_only_installation import RecordOnly\n"

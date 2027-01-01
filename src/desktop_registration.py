@@ -7,6 +7,8 @@ from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parent
+if ROOT.name == "src" and (ROOT.parent / "dpane").is_file():
+    ROOT = ROOT.parent
 ENTRY_NAME = "io.github.tuyomori_cyber.Dpane.Development.desktop"
 LEGACY_ENTRY_NAME = "io.github.tuyomori_cyber.Dpane.desktop"
 

@@ -16,7 +16,7 @@ FILES = ("dpane", "app.py", "application_profile.py", "bookmarks.py", "error_log
 def copy_runtime(source: Path, destination: Path) -> None:
     destination.mkdir()
     for name in FILES:
-        shutil.copy2(source / name, destination / name)
+        shutil.copy2((source / "src" / name) if source == ROOT else (source / name), destination / name)
     for name in ("ui", "icon"):
         shutil.copytree(source / name, destination / name, ignore=shutil.ignore_patterns("__pycache__"))
 
@@ -27,7 +27,7 @@ def main() -> None:
         source = base / "開発 tree"
         source.mkdir()
         for name in FILES:
-            shutil.copy2(ROOT / name, source / name)
+            shutil.copy2(ROOT / "src" / name, source / name)
         for name in ("ui", "icon"):
             shutil.copytree(ROOT / name, source / name)
         installed = base / "設置 tree"

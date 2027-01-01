@@ -83,6 +83,13 @@ def copy_archive_documents(destination, *, source_root=ROOT):
                 os.chmod(target, 0o600)
 
 
+def source_path(name):
+    """Map a release inventory name to its development-tree source."""
+    if name == 'dpane' or name.endswith('.py') or name.startswith('dpane_rebind/'):
+        return 'src/' + name
+    return name
+
+
 def build_admin_candidate(destination, *, source_root=ROOT):
     """Build an independent read-only diagnostic candidate in a new directory."""
     source_root = Path(source_root)
@@ -93,7 +100,7 @@ def build_admin_candidate(destination, *, source_root=ROOT):
         files = []
         for source_name, output_name in [
             ('packaging/release/admin.py', 'dpane-admin'),
-            *((('packaging/release/formal_entry.py' if name == 'rebind_entry_template.py' else name), name)
+            *((('packaging/release/formal_entry.py' if name == 'rebind_entry_template.py' else source_path(name)), name)
               for name in ADMIN_SUPPORT),
         ]:
             parent = os.dup(root)
@@ -153,7 +160,7 @@ def build_entry_candidate(destination, install_destination, *, source_root=ROOT,
             ('packaging/release/joint_entry.py' if joint else
              ('packaging/release/formal_entry.py' if formal else 'packaging/release/fixed_entry.py'),
              'dpane-entry'),
-            *((name, name) for name in ENTRY_SUPPORT),
+            *((source_path(name), name) for name in ENTRY_SUPPORT),
         ]:
             parent = os.dup(root)
             try:
@@ -255,7 +262,7 @@ def build_payload(destination, *, source_root=ROOT, config_directory=None):
         sources = []
         for name in RUNTIME_FILES:
             relative = ('packaging/release/application_profile.py'
-                        if name == 'application_profile.py' else name)
+                        if name == 'application_profile.py' else source_path(name))
             parts = Path(relative).parts
             parent_fd = os.dup(root_fd)
             try:

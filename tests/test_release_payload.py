@@ -439,7 +439,7 @@ class ReleasePayloadTests(unittest.TestCase):
                                  if isinstance(n, ast.ImportFrom) and n.level == 0 and n.module}
                 local_imports.update(alias.name.split('.')[0] for n in ast.walk(tree)
                                      if isinstance(n, ast.Import) for alias in n.names)
-                local_modules = {p.stem for p in ROOT.glob('*.py')}
+                local_modules = {p.stem for p in (ROOT / 'src').glob('*.py')}
                 self.assertFalse((local_imports & local_modules)
                                  - {Path(p).stem for p in builder.ENTRY_SUPPORT})
             self.assertEqual((bundle / 'dpane-entry').stat().st_mode & 0o777, 0o700)
@@ -499,10 +499,10 @@ class ReleasePayloadTests(unittest.TestCase):
             shutil.copyfile(ROOT / 'packaging/release/fixed_entry.py',
                             source / 'packaging/release/fixed_entry.py')
             for name in builder.ENTRY_SUPPORT:
-                (source / name).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(ROOT / name, source / name)
-            (source / builder.ENTRY_SUPPORT[0]).unlink()
-            (source / builder.ENTRY_SUPPORT[0]).symlink_to(ROOT / builder.ENTRY_SUPPORT[0])
+                (source / builder.source_path(name)).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / builder.source_path(name), source / builder.source_path(name))
+            (source / builder.source_path(builder.ENTRY_SUPPORT[0])).unlink()
+            (source / builder.source_path(builder.ENTRY_SUPPORT[0])).symlink_to(ROOT / builder.source_path(builder.ENTRY_SUPPORT[0]))
             with self.assertRaises(OSError):
                 builder.build_entry_candidate(base / 'new', base / 'install', source_root=source)
             self.assertFalse((base / 'new').exists())
@@ -547,13 +547,13 @@ class ReleasePayloadTests(unittest.TestCase):
             self.assertFalse((bundle / '__pycache__').exists())
 
     def test_inventory_includes_local_python_imports(self):
-        local_modules = {path.stem for path in ROOT.glob('*.py')}
+        local_modules = {path.stem for path in (ROOT / 'src').glob('*.py')}
         included = {Path(name).stem for name in builder.RUNTIME_FILES if name.endswith('.py')}
         for name in builder.RUNTIME_FILES:
             if not name.endswith('.py') and name != 'dpane':
                 continue
             source = (ROOT / 'packaging/release/application_profile.py'
-                      if name == 'application_profile.py' else ROOT / name)
+                      if name == 'application_profile.py' else ROOT / builder.source_path(name))
             tree = ast.parse(source.read_text(encoding='utf-8'), filename=name)
             imports = set()
             for node in ast.walk(tree):
@@ -644,7 +644,7 @@ class ReleasePayloadTests(unittest.TestCase):
             shutil.copytree(ROOT / 'ui', root / 'ui')
             for name in builder.RUNTIME_FILES:
                 source = ('packaging/release/application_profile.py'
-                          if name == 'application_profile.py' else name)
+                          if name == 'application_profile.py' else builder.source_path(name))
                 target = root / source
                 if not target.exists():
                     target.parent.mkdir(parents=True, exist_ok=True)
