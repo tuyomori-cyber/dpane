@@ -1,3 +1,9 @@
+## 2027-01-01 13:13 JST — Firefoxの起動経路の読取り調査
+
+- 利用者の指示でFirefoxのダウンロード対象をフォルダー内に表示する操作に絞り、[調査記録](../docs/launch-research/firefox-2027-01-01.md)に上流ソースのPortal・FileManager1・失敗時の親表示の分岐と、既存実機観測の限界を整理した。Firefoxの当時の版・配布形態・実際の呼出し経路は未確定。
+- ノートでFirefoxのパッケージ・ファイルを読取り、Snapの入口とcurrentリンクを確認したが、試験当時の実行プロセスやFirefox製品版数の証明ではない。`snap list` は応答せず中断。実機操作・新規の隔離試験・設定変更・実証・本体接続は行っていない。
+- [経路一覧](../docs/launch-research/routes.md)と研究TODOを更新。次は対象Firefoxと安全な隔離・観測・後処理を具体化し、隔離試験について別途承認を得る。
+
 ## 2027-01-01 13:08 JST — 起動経路の一覧と関係
 
 - 利用者の依頼で[起動経路の一覧](../docs/launch-research/routes.md)を作成し、MIME/GIO、FileManager1、Xfce helper、xdg-open、Portal、DE固有、直接指定の状態と、条件付き委譲・競合を既存の調査と受入記録への参照付きで整理した。Firefoxの実際の呼出し経路は未特定のまま。技術的な関係と製品採用に基づく分野間依存を区別する。
