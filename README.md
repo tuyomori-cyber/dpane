@@ -161,7 +161,7 @@ cd dpane
 
 - [リリースノート](release-notes.md)
 - [現行仕様書 v1.0.0](specification/specification_v1.0.0.md)
-- [v1.0.0ロードマップ](specification/roadmap.md)・[詳細設計](docs/design/README.md)・[受入試験仕様](tests/受入試験仕様_v1.0.0.md)
+- [未対応・未確認事項](specification/roadmap.md)・[詳細設計](docs/design/README.md)・[受入試験仕様](tests/受入試験仕様_v1.0.0.md)
 - [TODO](todo.md)・[作業報告](report/webUI-report.md)
 - [ファイル操作の安全性テスト](tests/file_operation_safety/実機テスト仕様書.md)
 - [起動時間の計測手順](specification/起動時間計測手順.md)
