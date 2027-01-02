@@ -29,6 +29,19 @@ class TrashIntegrationTests(unittest.TestCase):
         self.assertFalse(self.window.file_operation_busy)
         self.assertEqual(self.window.send_to_ui.call_args.args[1]['type'], 'error')
 
+    def test_old_confirmation_rejected_after_external_and_new_listing(self):
+        state = self.window.trash_state
+        old = state.invalidate()
+        state.publish(old, {'old': self.entry})
+        state.accept_external()
+        state.external_pending = False
+        current = state.invalidate()
+        state.publish(current, {'new': self.entry})
+        self.request({'action': 'restore', 'generation': old, 'ids': ['old']})
+        self.assertIsNone(state.operation)
+        self.assertEqual(list(state.entries), ['new'])
+        self.window.advance_trash.assert_not_called()
+
     def test_busy_existing_operation_rejects_restore(self):
         state = self.window.trash_state
         generation = state.invalidate()
