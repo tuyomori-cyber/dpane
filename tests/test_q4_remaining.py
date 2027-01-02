@@ -1,5 +1,6 @@
 """Q4 inventory gaps: focused tests, without repeating accepted cases."""
 import os
+import json
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -14,6 +15,29 @@ import external_targets
 class RemainingTrashTests(unittest.TestCase):
     def entry(self, name):
         return trash.Entry(Mock(), ('identity',), name, '', '')
+
+    def test_trash_uri_rejected_by_normal_operation_requests(self):
+        for action in ('copy', 'cut', 'rename', 'trash', 'drag_copy'):
+            with self.subTest(action=action):
+                window = Mock()
+                window.file_operation_busy = False
+                window.file_clipboard = None
+                result = Mock()
+                result.get_js_value.return_value.to_json.return_value = json.dumps({
+                    'paneId': '1', 'action': action, 'paths': ['trash:///item'], 'path': '/tmp'})
+                app.DirGroupWindow.on_file_operation_request(window, None, result)
+                self.assertIn('error', window.send_to_ui.call_args.args[1])
+                window.run_modal_dialog.assert_not_called()
+                window.start_file_operation.assert_not_called()
+                self.assertIsNone(window.file_clipboard)
+
+    def test_trash_uri_rejected_by_normal_open_and_execute(self):
+        window = Mock()
+        for method in (app.DirGroupWindow.open_file, app.DirGroupWindow.execute_file):
+            with self.subTest(method=method.__name__):
+                result = method(window, 'trash:///item', False)
+                self.assertIn('error', result)
+                window.choose_app.assert_not_called()
 
     def test_unaccepted_external_does_not_stop_batch(self):
         state = trash.TrashState()
@@ -105,6 +129,32 @@ class RemainingTrashTests(unittest.TestCase):
                     source.move.assert_not_called()
                     source.delete.assert_not_called()
                     self.assertEqual(os.listdir(root), [])
+
+    def test_restore_preflight_failures_report_reason_without_mutation(self):
+        identity = ('id', 'fs', 1, b'/parent/item', False, None)
+        cases = (
+            ('missing attributes', None, '属性なし', None, '属性なし'),
+            ('changed target', identity, '', ('different', 'fs', 1, b'/parent/item', False, None), '変更'),
+            ('missing parent', identity, '', identity, 'parent missing'),
+            ('access denied', identity, '', identity, 'permission denied'),
+            ('collision', identity, '', identity, 'collision'),
+        )
+        for name, saved, error, current, expected in cases:
+            with self.subTest(name=name):
+                source = Mock()
+                entry = trash.Entry(source, saved, 'item', '', '', error)
+                failure = None if name in ('missing attributes', 'changed target') else ValueError(expected)
+                with patch.object(trash, 'snapshot', return_value=current), \
+                     patch.object(trash, 'validate_destination', side_effect=failure), \
+                     patch.object(trash.os, 'mkdir') as mkdir, \
+                     patch.object(trash.os, 'makedirs') as makedirs:
+                    status, reason = trash.restore_one(entry)
+                self.assertEqual(status, 'failed')
+                self.assertIn(expected, reason)
+                source.move.assert_not_called()
+                source.delete.assert_not_called()
+                mkdir.assert_not_called()
+                makedirs.assert_not_called()
 
     def test_distinct_same_name_and_non_utf8_path_display(self):
         root = Mock()
