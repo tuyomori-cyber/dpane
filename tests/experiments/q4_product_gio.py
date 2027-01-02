@@ -78,3 +78,63 @@ assert trash.restore_one(link_entry)[0] == 'success'
 assert os.readlink(link) == 'missing-target'
 isolation.wait_count(0)
 print('PRODUCT_GIO broken link and collision preservation: PASS', flush=True)
+
+parent = work / 'parent'
+parent.mkdir()
+child = parent / 'item'
+child.write_bytes(b'parent-test')
+Gio.File.new_for_path(str(child)).trash(None)
+isolation.wait_count(1)
+entries, _ = trash.enumerate_trash()
+parent_entry = next(iter(entries.values()))
+parent.rmdir()
+assert trash.restore_one(parent_entry)[0] == 'failed'
+assert not parent.exists()
+ok, data, _ = parent_entry.file.load_contents(None)
+assert ok and data == b'parent-test'
+parent.mkdir()
+assert trash.restore_one(parent_entry)[0] == 'success'
+assert child.read_bytes() == b'parent-test'
+isolation.wait_count(0)
+
+same = work / 'same'
+same.write_bytes(b'first')
+Gio.File.new_for_path(str(same)).trash(None)
+isolation.wait_count(1)
+same.write_bytes(b'second')
+Gio.File.new_for_path(str(same)).trash(None)
+isolation.wait_count(2)
+entries, _ = trash.enumerate_trash()
+assert len(entries) == 2
+first, second = entries.values()
+assert first.identity != second.identity
+assert trash.restore_one(first)[0] == 'success'
+restored = same.read_bytes()
+assert trash.restore_one(second)[0] == 'failed'
+ok, other, _ = second.file.load_contents(None)
+assert ok and {restored, other} == {b'first', b'second'}
+print('PRODUCT_GIO missing parent and same original: PASS', flush=True)
+
+# Remove this fixture from trash to exercise a stale product entry.
+second.file.delete(None)
+assert trash.restore_one(second)[0] == 'failed'
+assert same.read_bytes() == restored
+isolation.wait_count(0)
+
+replace_parent = work / 'replace-parent'
+replace_parent.mkdir()
+replacement = replace_parent / 'item'
+replacement.write_bytes(b'protected')
+Gio.File.new_for_path(str(replacement)).trash(None)
+isolation.wait_count(1)
+entries, _ = trash.enumerate_trash()
+replacement_entry = next(iter(entries.values()))
+replace_parent.rmdir()
+target = work / 'link-target'
+target.mkdir()
+replace_parent.symlink_to(target, target_is_directory=True)
+assert trash.restore_one(replacement_entry)[0] == 'failed'
+assert not (target / 'item').exists()
+ok, data, _ = replacement_entry.file.load_contents(None)
+assert ok and data == b'protected'
+print('PRODUCT_GIO disappeared target and symlink parent: PASS', flush=True)

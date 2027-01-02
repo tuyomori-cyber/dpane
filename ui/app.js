@@ -1650,6 +1650,8 @@
       lastExternalAccepted = Math.max(lastExternalAccepted, sequence);
       if (trashMode) {
         trashConfirm = false;
+        trashSelected.clear();
+        trashEntries = [];
         trashGeneration = null;
         trashRequest += 1;
         renderTrash(trashRunning ? "実行中の項目を待ち、外部要求を保留中です。" : "外部要求を保留中です。");

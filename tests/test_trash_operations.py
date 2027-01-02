@@ -47,6 +47,29 @@ class TrashOperationsTests(unittest.TestCase):
             self.assertEqual(trash.restore_one(entry)[0], 'failed')
         file.move.assert_not_called()
 
+    def test_missing_target_or_attributes_never_moves(self):
+        file = Mock()
+        entry = trash.Entry(file, ('expected',), 'name', '', '')
+        file.query_info.side_effect = FileNotFoundError('gone')
+        self.assertEqual(trash.restore_one(entry)[0], 'failed')
+        file.move.assert_not_called()
+        missing = trash.Entry(file, None, 'name', '', '', 'missing attributes')
+        self.assertEqual(trash.restore_one(missing), ('failed', 'missing attributes'))
+        file.move.assert_not_called()
+
+    def test_missing_parent_and_denied_access_never_move(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.fsencode(os.path.join(root, 'missing', 'item'))
+            identity = ('id', 'fs', 1, path, False, None)
+            file = Mock()
+            entry = trash.Entry(file, identity, 'name', '', '')
+            with patch.object(trash, 'snapshot', return_value=identity):
+                self.assertEqual(trash.restore_one(entry)[0], 'failed')
+                with patch.object(trash.os, 'lstat', side_effect=PermissionError('denied')):
+                    self.assertEqual(trash.restore_one(entry)[0], 'failed')
+            file.move.assert_not_called()
+            self.assertFalse(os.path.exists(os.path.join(root, 'missing')))
+
     def test_move_error_is_unknown(self):
         with tempfile.TemporaryDirectory() as root:
             path = os.fsencode(os.path.join(root, 'item'))
@@ -143,3 +166,13 @@ class TrashStateTests(unittest.TestCase):
             with self.subTest(ids=ids[:2]), self.assertRaises(ValueError):
                 state.begin(generation, ids)
             self.assertIsNone(state.operation)
+
+    def test_stop_before_first_item_and_reject_late_completion(self):
+        state = trash.TrashState()
+        generation = state.invalidate()
+        state.publish(generation, {'a': self.entry('a'), 'b': self.entry('b')})
+        operation = state.begin(generation, ['a', 'b'])
+        state.accept_external()
+        self.assertIsNone(state.start_next())
+        self.assertEqual([i['status'] for i in state.results[0]['items']], ['unstarted', 'unstarted'])
+        self.assertFalse(state.complete_one(operation, 'a', 'success', ''))

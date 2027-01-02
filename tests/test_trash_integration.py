@@ -60,6 +60,15 @@ class TrashIntegrationTests(unittest.TestCase):
         self.assertEqual(list(state.entries), ['new'])
         self.window.send_to_ui.assert_not_called()
 
+    def test_stale_listing_error_cannot_replace_new_listing(self):
+        state = self.window.trash_state
+        old = state.invalidate()
+        current = state.invalidate()
+        state.publish(current, {'new': self.entry})
+        app.DirGroupWindow.finish_trash_listing(self.window, 1, old, {}, False, 'late failure')
+        self.assertEqual(list(state.entries), ['new'])
+        self.window.send_to_ui.assert_not_called()
+
     def test_close_stops_without_closing_or_aborting_running_item(self):
         state = self.window.trash_state
         generation = state.invalidate()
@@ -70,6 +79,20 @@ class TrashIntegrationTests(unittest.TestCase):
         self.assertTrue(state.operation['stopping'])
         self.assertIsNotNone(state.operation['running'])
         self.window.destroy.assert_not_called()
+
+    def test_accepted_external_waits_for_running_item_and_stops_rest(self):
+        state = self.window.trash_state
+        generation = state.invalidate()
+        state.publish(generation, {'a': self.entry, 'b': self.entry})
+        operation = state.begin(generation, ['a', 'b'])
+        state.start_next()
+        state.accept_external()
+        self.window.trash_deferred_external = ('request', 'listing')
+        state.complete_one(operation, 'a', 'success', '')
+        app.DirGroupWindow.advance_trash(self.window)
+        self.assertEqual([i['status'] for i in state.results[0]['items']], ['success', 'unstarted'])
+        self.window.open_external_request.assert_called_once_with('request', 'listing')
+        self.assertFalse(self.window.file_operation_busy)
 
 
 if __name__ == '__main__':

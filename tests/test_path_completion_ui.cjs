@@ -1094,7 +1094,10 @@ buttons().find(button => button.textContent === "選択を元の場所に戻す"
 assert.ok(buttons().some(button => button.textContent === "復元する"));
 window.dirGroup.externalAccepted(2);
 assert.ok(!buttons().some(button => button.textContent === "復元する"));
-assert.equal(find(trashPanel, node => node.tag === "input")[0].checked, false);
+assert.equal(find(trashPanel, node => node.tag === "input").length, 0);
+window.dirGroup.receiveTrash({ type: "listing", requestId: trashListCall.requestId, generation: 7,
+  entries: [{ id: "opaque", name: "late", original: "/original", deleted: "" }] });
+assert.equal(find(trashPanel, node => node.tag === "input").length, 0);
 window.dirGroup.openExternalRequest({ sequence: 2, path: "/after-trash", listing: { path: "/after-trash", entries: [] } });
 assert.equal(trashPanel.hidden, true);
 assert.equal(firstSidebar.querySelector(".path").value, "/after-trash");
