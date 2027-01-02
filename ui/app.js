@@ -1684,7 +1684,7 @@
         trashRunning = !!response.running;
         renderTrashResults(response.results);
         if (response.refresh) {
-          panes.forEach(item => { if (item.kind === "normal" && !item.pendingDirectory) requestDirectory(item, item.path); });
+          panes.forEach(item => { if (item.kind === "normal" && !item.pendingDirectory) requestDirectory(item, item.path, "refresh"); });
           if (trashMode && lastExternalAccepted <= lastExternalCompleted) requestTrashList();
         }
         showExternalCandidate();
@@ -1730,9 +1730,11 @@
       const measuring = pendingInitialListings?.has(response.paneId);
       const renderStarted = measuring ? performance.now() : 0;
       if (measuring) reportStartup("list-receive", { paneId: response.paneId, readyState: document.readyState });
-      const preserveInput = document.activeElement === pane.view.input &&
-        (pending?.external ? pane.view.input.value !== (pane.hasLocation ? displayPath(pane.path) : "") :
-          (pane.submittingPath === undefined || pane.view.input.value !== pane.submittingPath));
+      const preserveInput = pending?.historyAction === "refresh"
+        ? pane.view.input.value !== (pane.hasLocation ? displayPath(pane.path) : "")
+        : document.activeElement === pane.view.input &&
+          (pending?.external ? pane.view.input.value !== (pane.hasLocation ? displayPath(pane.path) : "") :
+            (pane.submittingPath === undefined || pane.view.input.value !== pane.submittingPath));
       pane.submittingPath = undefined;
       if (response.error) {
         recordError("directory", pending?.path || pane.path, response.error);

@@ -1083,6 +1083,12 @@ assert.equal(externalCompleteCalls.length, beforeFirstCompletion + 1);
 
 // Opening trash waits while the external pane has an uncommitted path.
 firstSidebar.querySelector(".path").focus();
+firstSidebar.querySelector(".path").fire("compositionstart");
+const trashCallsBeforeIme = trashCalls.length;
+ids["#open-trash"].events.click.at(-1)();
+assert.equal(trashCalls.length, trashCallsBeforeIme);
+find(ids[".pane-bar-row"], node => node.tag === "button" && node.textContent === "キャンセル")[0].fire("click");
+firstSidebar.querySelector(".path").fire("compositionend");
 firstSidebar.querySelector(".path").value = "/unfinished";
 const trashCallsBeforePending = trashCalls.length;
 ids["#open-trash"].events.click.at(-1)();
@@ -1114,8 +1120,49 @@ assert.equal(find(trashPanel, node => node.tag === "input").length, 0);
 window.dirGroup.openExternalRequest({ sequence: 2, path: "/after-trash", listing: { path: "/after-trash", entries: [] } });
 assert.equal(trashPanel.hidden, true);
 assert.equal(firstSidebar.querySelector(".path").value, "/after-trash");
+
+// A late listing or error must not replace the most recent listing.
+ids["#open-trash"].events.click.at(-1)();
+const listingA = trashCalls.at(-1);
+buttons().find(button => button.textContent === "更新").fire("click");
+const listingB = trashCalls.at(-1);
+window.dirGroup.receiveTrash({type:"listing", requestId:listingB.requestId, generation:9,
+  entries:[{id:"new", name:"new", original:"/new", deleted:""}]});
+window.dirGroup.receiveTrash({type:"listing", requestId:listingA.requestId, generation:8,
+  entries:[], error:"late error"});
+assert.ok(find(trashPanel, node => node.textContent === "new — /new ").length);
+assert.ok(!find(trashPanel, node => String(node.textContent || "").includes("late error")).length);
+window.dirGroup.receiveTrash({type:"listing", requestId:listingB.requestId, generation:9,
+  entries:Array.from({length:100}, (_, i) => ({id:String(i), name:String(i), original:"/x", deleted:""}))});
+buttons().find(button => button.textContent === "表示中を全選択").fire("click");
+buttons().find(button => button.textContent === "選択を元の場所に戻す").fire("click");
+buttons().find(button => button.textContent === "復元する").fire("click");
+assert.equal(trashCalls.at(-1).ids.length, 100);
+window.dirGroup.receiveTrash({type:"started", id:10});
+buttons().find(button => button.textContent === "戻る／閉じる").fire("click");
+assert.equal(trashCalls.at(-1).action, "invalidate");
+assert.equal(trashPanel.hidden, false);
+window.dirGroup.receiveTrash({type:"results", results:[], running:false});
+assert.equal(trashPanel.hidden, false);
 ids["#open-trash"].events.click.at(-1)();
 assert.equal(trashPanel.hidden, false);
 buttons().find(button => button.textContent === "戻る／閉じる").fire("click");
 assert.equal(trashPanel.hidden, true);
 assert.equal(firstSidebar.querySelector(".path").value, "/after-trash");
+
+// A background refresh retains a normal pane's dirty input and selection,
+// including when an external request arrives and a stale response is delivered.
+const q4Normal = find(workspace, node => node.className === "pane" && node.dataset.paneId === "1")[0];
+window.dirGroup.receiveDirectory({paneId:"1", path:"/home/test", entries:[{name:"keep", directory:false}]});
+q4Normal.querySelector(".entry-list").children[0].fire("click");
+q4Normal.querySelector(".path").value = "/unfinished-normal";
+firstSidebar.querySelector(".path").focus();
+window.dirGroup.receiveTrash({type:"results", results:[], running:false, refresh:true});
+const q4Refresh = directoryCalls.filter(call => call.paneId === "1").at(-1);
+window.dirGroup.externalAccepted(3);
+window.dirGroup.receiveDirectory({paneId:"1", requestId:q4Refresh.requestId - 1,
+  path:"/stale", entries:[]});
+window.dirGroup.receiveDirectory({paneId:"1", requestId:q4Refresh.requestId,
+  path:"/home/test", entries:[{name:"keep", directory:false}]});
+assert.equal(q4Normal.querySelector(".path").value, "/unfinished-normal");
+assert.equal(q4Normal.querySelector(".selected-name").textContent, "keep");

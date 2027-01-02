@@ -158,6 +158,20 @@ class TrashStateTests(unittest.TestCase):
         state.acknowledge(operation)
         self.assertEqual([r['id'] for r in state.results], [second])
 
+    def test_collision_continues_but_unknown_cancels_remaining(self):
+        state = trash.TrashState()
+        generation = state.invalidate()
+        entries = {name: self.entry(name) for name in ('collision', 'unknown', 'last')}
+        state.publish(generation, entries)
+        operation = state.begin(generation, list(entries))
+        state.start_next()
+        state.complete_one(operation, 'collision', 'failed', 'collision')
+        self.assertEqual(state.start_next()[1], 'unknown')
+        state.complete_one(operation, 'unknown', 'unknown', 'cannot verify')
+        self.assertIsNone(state.start_next())
+        self.assertEqual([i['status'] for i in state.results[0]['items']], ['failed', 'unknown', 'unstarted'])
+        self.assertEqual([i['reason'] for i in state.results[0]['items']], ['collision', 'cannot verify', ''])
+
     def test_invalid_identifiers_and_oversize_never_reserve(self):
         state = trash.TrashState()
         generation = state.invalidate()
@@ -190,3 +204,18 @@ class TrashStateTests(unittest.TestCase):
         state.complete_one(operation, '0', 'success', '')
         self.assertIsNone(state.start_next())
         self.assertEqual([i['status'] for i in state.results[0]['items']], ['success'] + ['unstarted'] * 99)
+
+    def test_external_after_next_item_starts_waits_for_that_item(self):
+        state = trash.TrashState()
+        generation = state.invalidate()
+        entries = {name: self.entry(name) for name in ('a', 'b', 'c')}
+        state.publish(generation, entries)
+        operation = state.begin(generation, list(entries))
+        state.start_next()
+        state.complete_one(operation, 'a', 'success', '')
+        self.assertEqual(state.start_next()[1], 'b')
+        state.accept_external()
+        self.assertIsNone(state.start_next())
+        self.assertTrue(state.complete_one(operation, 'b', 'failed', 'collision'))
+        self.assertIsNone(state.start_next())
+        self.assertEqual([i['status'] for i in state.results[0]['items']], ['success', 'failed', 'unstarted'])

@@ -160,3 +160,40 @@ assert race.read_bytes() == b'concurrent-target'
 ok, data, _ = race_entry.file.load_contents(None)
 assert ok and data == b'trash-source'
 print('PRODUCT_GIO target created after validation: PASS (both preserved, result unknown)', flush=True)
+
+denied_parent = work / 'denied'
+denied_parent.mkdir()
+denied = denied_parent / 'item'
+denied.write_bytes(b'permission-test')
+Gio.File.new_for_path(str(denied)).trash(None)
+isolation.wait_count(3)
+entries, _ = trash.enumerate_trash()
+denied_entry = next(item for item in entries.values() if item.identity[3] == os.fsencode(denied))
+denied_parent.chmod(0o500)
+try:
+    status, reason = trash.restore_one(denied_entry)
+    assert status in ('failed', 'unknown'), (status, reason)
+    assert not denied.exists()
+    ok, data, _ = denied_entry.file.load_contents(None)
+    assert ok and data == b'permission-test'
+finally:
+    denied_parent.chmod(0o700)
+print('PRODUCT_GIO permission denied and source preserved: PASS', flush=True)
+
+replace = work / 'replacement'
+replace.write_bytes(b'original-object')
+Gio.File.new_for_path(str(replace)).trash(None)
+isolation.wait_count(4)
+entries, _ = trash.enumerate_trash()
+replace_entry = next(item for item in entries.values() if item.identity[3] == os.fsencode(replace))
+stored = isolation.DATA / 'Trash' / 'files' / replace_entry.file.get_basename()
+assert stored.is_file() and stored.read_bytes() == b'original-object'
+saved = work / 'saved-original'
+stored.rename(saved)
+stored.write_bytes(b'replacement-object')
+status, reason = trash.restore_one(replace_entry)
+assert status == 'failed', (status, reason)
+assert not replace.exists()
+assert saved.read_bytes() == b'original-object'
+assert stored.read_bytes() == b'replacement-object'
+print('PRODUCT_GIO changed trash identity rejected: PASS', flush=True)

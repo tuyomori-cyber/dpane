@@ -64,6 +64,10 @@ class TrashIntegrationTests(unittest.TestCase):
                 self.assertFalse(self.window.file_operation_busy)
                 self.assertEqual(self.window.send_to_ui.call_args.args[1]['type'], 'error')
 
+    def test_trash_uri_is_not_a_normal_file_selection(self):
+        with self.assertRaises(ValueError):
+            app.selected_entries(['trash:///item'])
+
     def test_stale_listing_cannot_publish(self):
         state = self.window.trash_state
         old = state.invalidate()
@@ -91,6 +95,19 @@ class TrashIntegrationTests(unittest.TestCase):
         self.assertTrue(app.DirGroupWindow.on_window_delete(self.window, None, None))
         self.assertTrue(state.operation['stopping'])
         self.assertIsNotNone(state.operation['running'])
+        self.window.destroy.assert_not_called()
+
+    def test_window_close_during_hundred_item_restore_does_not_close(self):
+        state = self.window.trash_state
+        generation = state.invalidate()
+        entries = {str(i): self.entry for i in range(100)}
+        state.publish(generation, entries)
+        operation = state.begin(generation, list(entries))
+        state.start_next()
+        self.assertTrue(app.DirGroupWindow.on_window_delete(self.window, None, None))
+        self.assertTrue(state.complete_one(operation, '0', 'success', ''))
+        self.assertIsNone(state.start_next())
+        self.assertEqual([i['status'] for i in state.results[0]['items']], ['success'] + ['unstarted'] * 99)
         self.window.destroy.assert_not_called()
 
     def test_accepted_external_waits_for_running_item_and_stops_rest(self):
