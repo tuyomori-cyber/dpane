@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 RUNTIME_FILES = (
     'dpane', 'app.py', 'application_profile.py', 'bookmarks.py', 'error_log.py',
     'external_batch_validation.py', 'external_cli.py', 'external_requests.py',
-    'external_targets.py', 'file_icons.py', 'file_operations.py', 'keybindings.py',
+    'external_targets.py', 'file_icons.py', 'file_operations.py', 'trash_operations.py', 'keybindings.py',
     'path_completion.py', 'validation_slots.py', 'validation_worker.py', 'desktop_launch.py',
     'ui/index.html', 'ui/startup-minimal.html', 'ui/style.css', 'ui/app.js',
     'ui/icons/archive.svg', 'ui/icons/audio.svg', 'ui/icons/broken-link.svg',

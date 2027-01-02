@@ -1,0 +1,63 @@
+import json
+import unittest
+from unittest.mock import Mock
+
+import app
+import trash_operations as trash
+
+
+class TrashIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.window = Mock()
+        self.window.trash_state = trash.TrashState()
+        self.window.file_operation_busy = False
+        self.window.trash_deferred_external = None
+        self.entry = trash.Entry(Mock(), ('identity',), 'one', '/original', '')
+
+    def request(self, payload):
+        result = Mock()
+        result.get_js_value.return_value.to_json.return_value = json.dumps(payload)
+        app.DirGroupWindow.on_trash_request(self.window, None, result)
+
+    def test_external_acceptance_rejects_late_confirmation(self):
+        state = self.window.trash_state
+        generation = state.invalidate()
+        state.publish(generation, {'id': self.entry})
+        state.accept_external()
+        self.request({'action': 'restore', 'generation': generation, 'ids': ['id']})
+        self.window.advance_trash.assert_not_called()
+        self.assertFalse(self.window.file_operation_busy)
+        self.assertEqual(self.window.send_to_ui.call_args.args[1]['type'], 'error')
+
+    def test_busy_existing_operation_rejects_restore(self):
+        state = self.window.trash_state
+        generation = state.invalidate()
+        state.publish(generation, {'id': self.entry})
+        self.window.file_operation_busy = True
+        self.request({'action': 'restore', 'generation': generation, 'ids': ['id']})
+        self.window.advance_trash.assert_not_called()
+        self.assertIsNone(state.operation)
+
+    def test_stale_listing_cannot_publish(self):
+        state = self.window.trash_state
+        old = state.invalidate()
+        current = state.invalidate()
+        state.publish(current, {'new': self.entry})
+        app.DirGroupWindow.finish_trash_listing(self.window, 1, old, {'old': self.entry}, False, None)
+        self.assertEqual(list(state.entries), ['new'])
+        self.window.send_to_ui.assert_not_called()
+
+    def test_close_stops_without_closing_or_aborting_running_item(self):
+        state = self.window.trash_state
+        generation = state.invalidate()
+        state.publish(generation, {'id': self.entry})
+        state.begin(generation, ['id'])
+        state.start_next()
+        self.assertTrue(app.DirGroupWindow.on_window_delete(self.window, None, None))
+        self.assertTrue(state.operation['stopping'])
+        self.assertIsNotNone(state.operation['running'])
+        self.window.destroy.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()

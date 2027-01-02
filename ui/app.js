@@ -115,6 +115,28 @@
   let externalCandidate = null;
   let lastExternalCompleted = 0;
   let lastExternalAccepted = 0;
+  let trashMode = false;
+  let trashWasHidden = false;
+  let trashPending = false;
+  let trashRunning = false;
+  let trashConfirm = false;
+  let trashRequest = 0;
+  let trashGeneration = null;
+  let trashEntries = [];
+  const trashSelected = new Set();
+  const trashPanel = document.createElement("section");
+  trashPanel.className = "trash-panel";
+  trashPanel.tabIndex = -1;
+  trashPanel.hidden = true;
+  trashPanel.setAttribute("aria-label", "ゴミ箱");
+  const trashResults = document.createElement("section");
+  trashResults.className = "trash-results";
+  trashResults.setAttribute("aria-live", "polite");
+  document.querySelector(".pane-bar-row").append(trashResults);
+  const trashPendingNotice = document.createElement("span");
+  trashPendingNotice.setAttribute("role", "status");
+  document.querySelector(".pane-bar-row").append(trashPendingNotice);
+  const trashSend = data => window.webkit.messageHandlers.trashOperation.postMessage(data);
 
   function updateExternalNotice() {
     if (sidebarPane?.view?.externalNotice) {
@@ -127,13 +149,16 @@
 
   function externalDisplayBlocked() {
     const pane = sidebarPane;
+    if (trashMode) return trashRunning;
     return paneReplacementOpen || !!paneDrag || !!(pane?.view &&
       (pane.composingPath || pane.view.input.value !== (pane.hasLocation ? displayPath(pane.path) : "") ||
        pane.pendingDirectory || pane.pendingActions));
   }
 
   function showExternalCandidate() {
-    if (!externalCandidate || externalDisplayBlocked()) return;
+    if (!externalCandidate) { maybeOpenTrash(); return; }
+    if (externalDisplayBlocked()) return;
+    if (trashMode) leaveTrashForExternal();
     const request = externalCandidate;
     externalCandidate = null;
     if (request.listing.error) {
@@ -147,6 +172,7 @@
     lastExternalCompleted = request.sequence;
     updateExternalNotice();
     window.webkit.messageHandlers.externalRequestComplete.postMessage({ sequence: request.sequence, generation: request.generation });
+    setTimeout(maybeOpenTrash, 0);
   }
   const initialPaneIds = new Set(Array.from({ length: initialPaneCount }, (_value, index) => String(index + 1)));
   const pendingInitialListings = window.dpaneStartupTiming ? new Set(initialPaneIds) : null;
@@ -1205,6 +1231,7 @@
   }
 
   function handlePaneKeydown(event) {
+    if (trashMode && trashPanel.contains(event.target)) return;
     if (paneReplacementOpen) return;
     if (!shortcutPage.hidden) {
       if (!event.isComposing && (event.key === "Escape" || matchesShortcut(event, "showShortcuts"))) {
@@ -1500,10 +1527,133 @@
     if (!pane.view.searchBox.hidden) updateIncrementalSearch(pane);
   }
 
+  function trashButton(label, callback) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.addEventListener("click", callback);
+    return button;
+  }
+
+  function requestTrashList() {
+    trashSelected.clear();
+    trashGeneration = null;
+    trashEntries = [];
+    trashRequest += 1;
+    renderTrash("ゴミ箱を読み込み中…");
+    trashSend({ action: "list", requestId: trashRequest });
+  }
+
+  function renderTrash(message = "") {
+    if (!trashMode) return;
+    trashPanel.replaceChildren();
+    const title = document.createElement("h2");
+    title.textContent = "ゴミ箱";
+    const controls = document.createElement("div");
+    controls.append(trashButton("戻る／閉じる", closeTrash),
+      trashButton("更新", () => { if (!trashRunning && !trashConfirm) requestTrashList(); }),
+      trashButton("表示中を全選択", () => { if (!trashRunning && !trashConfirm) { trashEntries.forEach(item => trashSelected.add(item.id)); renderTrash(); } }),
+      trashButton("選択解除", () => { if (!trashRunning && !trashConfirm) { trashSelected.clear(); renderTrash(); } }),
+      trashButton("選択を元の場所に戻す", () => { if (!trashRunning && trashGeneration !== null && trashSelected.size) { trashConfirm = true; renderTrash(); } }));
+    trashPanel.append(title, controls);
+    if (trashConfirm) {
+      const confirm = document.createElement("div");
+      confirm.setAttribute("role", "alert");
+      confirm.append(document.createTextNode(`${trashSelected.size} 件を元の場所に戻しますか？ `),
+        trashButton("キャンセル", () => { trashConfirm = false; trashSend({ action: "invalidate" }); requestTrashList(); }),
+        trashButton("復元する", () => { trashConfirm = false; trashRunning = true; trashSend({ action: "restore", generation: trashGeneration, ids: [...trashSelected] }); renderTrash("復元を開始しています…"); }));
+      trashPanel.append(confirm);
+    }
+    const status = document.createElement("p");
+    status.setAttribute("role", "status");
+    status.textContent = message || (trashRunning ? "復元中です…" : `${trashEntries.length} 件表示（全選択は表示中のみ）`);
+    trashPanel.append(status);
+    const list = document.createElement("div");
+    list.className = "trash-list";
+    for (const item of trashEntries) {
+      const label = document.createElement("label");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = trashSelected.has(item.id);
+      checkbox.disabled = trashRunning || trashConfirm;
+      checkbox.addEventListener("change", () => checkbox.checked ? trashSelected.add(item.id) : trashSelected.delete(item.id));
+      const text = document.createElement("span");
+      text.textContent = `${item.name} — ${item.original || "元の場所不明"} ${item.deleted || ""}${item.error ? ` (${item.error})` : ""}`;
+      label.append(checkbox, text);
+      list.append(label);
+    }
+    trashPanel.append(list);
+  }
+
+  function maybeOpenTrash() {
+    if (!trashPending || trashMode || externalCandidate || lastExternalAccepted > lastExternalCompleted || externalDisplayBlocked()) return;
+    trashPending = false;
+    trashPendingNotice.replaceChildren();
+    trashWasHidden = sidebar.hidden;
+    showSidebar(false, false);
+    trashMode = true;
+    sidebarPane.view.element.hidden = true;
+    sidebar.append(trashPanel);
+    trashPanel.hidden = false;
+    requestTrashList();
+    trashPanel.focus();
+  }
+
+  function openTrash() {
+    if (trashMode) { trashPanel.focus(); return; }
+    trashPending = true;
+    maybeOpenTrash();
+    if (trashPending) {
+      trashPendingNotice.replaceChildren(document.createTextNode("ゴミ箱の表示を保留中 "), trashButton("キャンセル", () => { trashPending = false; trashPendingNotice.replaceChildren(); }));
+    }
+  }
+
+  function leaveTrashForExternal() {
+    trashMode = false;
+    trashConfirm = false;
+    trashRequest += 1;
+    trashSelected.clear();
+    trashPanel.hidden = true;
+    sidebarPane.view.element.hidden = false;
+  }
+
+  function closeTrash() {
+    if (trashRunning) { trashSend({ action: "invalidate" }); renderTrash("実行中の項目を待ち、残りを中止します。"); return; }
+    trashSend({ action: "invalidate" });
+    leaveTrashForExternal();
+    if (trashWasHidden) {
+      sidebar.hidden = true;
+      sidebarResizer.hidden = true;
+      sidebarButton.setAttribute("aria-expanded", "false");
+      if (activePane === sidebarPane) { const next = visiblePanes()[0]; if (next) focusPane(next); else setActivePane(null); }
+    } else focusPane(sidebarPane);
+  }
+
+  function renderTrashResults(results) {
+    trashResults.replaceChildren();
+    for (const result of results || []) {
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      const counts = { success: 0, failed: 0, unknown: 0, unstarted: 0 };
+      result.items.forEach(item => { counts[item.status] += 1; });
+      summary.textContent = `復元結果: 成功 ${counts.success} / 失敗 ${counts.failed} / 不明 ${counts.unknown} / 未着手 ${counts.unstarted}`;
+      details.append(summary);
+      result.items.forEach(item => { const p = document.createElement("p"); p.textContent = `${item.name} (${item.original}) — ${ {success: "成功", failed: "失敗", unknown: "結果不明", unstarted: "未着手"}[item.status] }: ${item.reason}`; details.append(p); });
+      details.append(trashButton("確認済み", () => trashSend({ action: "acknowledge", id: result.id })));
+      trashResults.append(details);
+    }
+  }
+
   window.dirGroup = {
     externalAccepted(sequence) {
       if (!Number.isSafeInteger(sequence) || sequence <= lastExternalCompleted) return;
       lastExternalAccepted = Math.max(lastExternalAccepted, sequence);
+      if (trashMode) {
+        trashConfirm = false;
+        trashGeneration = null;
+        trashRequest += 1;
+        renderTrash(trashRunning ? "実行中の項目を待ち、外部要求を保留中です。" : "外部要求を保留中です。");
+      }
       showSidebar(false, false);
       updateExternalNotice();
     },
@@ -1515,6 +1665,32 @@
       updateExternalNotice();
       externalCandidate = request;
       showExternalCandidate();
+    },
+    receiveTrash(response) {
+      if (!response) return;
+      if (response.type === "listing") {
+        if (!trashMode || response.requestId !== trashRequest) return;
+        trashGeneration = response.error ? null : response.generation;
+        trashEntries = response.entries || [];
+        renderTrash(response.error ? `一覧取得に失敗しました: ${response.error}` : (response.more ? "1,000件まで表示しています。全選択は表示中のみです。" : ""));
+      } else if (response.type === "started") {
+        trashRunning = true;
+        renderTrash();
+      } else if (response.type === "stopping") {
+        renderTrash("実行中の項目を待ち、残りを中止します。");
+      } else if (response.type === "results") {
+        trashRunning = !!response.running;
+        renderTrashResults(response.results);
+        if (response.refresh) {
+          panes.forEach(item => { if (item.kind === "normal" && !item.pendingDirectory) requestDirectory(item, item.path); });
+          if (trashMode && lastExternalAccepted <= lastExternalCompleted) requestTrashList();
+        }
+        showExternalCandidate();
+      } else if (response.type === "error") {
+        trashRunning = !!response.running;
+        renderTrash(response.message);
+        showExternalCandidate();
+      }
     },
     openExternalPaths(paths) {
       if (!Array.isArray(paths)) return;
@@ -1694,6 +1870,8 @@
   };
 
   function hideSidebar() {
+    if (trashMode && trashRunning) { trashSend({ action: "invalidate" }); renderTrash("実行中の項目を待ち、残りを中止します。"); return; }
+    if (trashMode) { trashSend({ action: "invalidate" }); leaveTrashForExternal(); }
     if (!normalPanes().length) {
       window.webkit.messageHandlers.closeWindow.postMessage({});
       return;
@@ -1720,6 +1898,7 @@
   }
 
   sidebarButton.addEventListener("click", () => sidebar.hidden ? showSidebar() : hideSidebar());
+  document.querySelector("#open-trash").addEventListener("click", openTrash);
   function addNormalAt(path) {
     const visible = visiblePanes();
     const source = activePane?.kind === "normal" && visible.includes(activePane) ? activePane : visible[0];
@@ -1727,7 +1906,7 @@
   }
   addNormalButton.addEventListener("click", () => addNormalAt("~"));
   openSidebarNormalButton.addEventListener("click", () => {
-    if (sidebarPane?.hasLocation) addNormalAt(sidebarPane.path);
+    if (!trashMode && sidebarPane?.hasLocation) addNormalAt(sidebarPane.path);
   });
   sidebarResizer.addEventListener("pointerdown", event => {
     if (event.button !== 0) return;
@@ -1850,4 +2029,5 @@
     });
     saveViewSettings();
   });
+  trashSend({ action: "results" });
 })();

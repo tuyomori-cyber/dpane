@@ -26,6 +26,7 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, JavaScriptCore, WebKit2  # noqa: E402
 
 import file_operations  # noqa: E402
+import trash_operations  # noqa: E402
 import path_completion  # noqa: E402
 from application_profile import PROFILE  # noqa: E402
 import bookmarks  # noqa: E402
@@ -340,6 +341,8 @@ class DirGroupWindow(Gtk.ApplicationWindow):
         apply_window_icon(self)
         self.file_clipboard = None
         self.file_operation_busy = False
+        self.trash_state = trash_operations.TrashState()
+        self.trash_deferred_external = None
         self.completion_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="path-completion")
         self.initial_listing_ids = set()
         self.startup_script_traced = set()
@@ -393,6 +396,8 @@ class DirGroupWindow(Gtk.ApplicationWindow):
         manager.connect("script-message-received::closeWindow", self.on_close_request)
         manager.register_script_message_handler("fileOperation")
         manager.connect("script-message-received::fileOperation", self.on_file_operation_request)
+        manager.register_script_message_handler("trashOperation")
+        manager.connect("script-message-received::trashOperation", self.on_trash_request)
         manager.register_script_message_handler("pathCompletion")
         manager.connect("script-message-received::pathCompletion", self.on_path_completion_request)
         manager.register_script_message_handler("saveViewSettings")
@@ -432,6 +437,9 @@ class DirGroupWindow(Gtk.ApplicationWindow):
             self.send_external_to_ui("openExternalPaths", paths)
 
     def open_external_request(self, request: external_requests.Request, listing: dict[str, object]) -> None:
+        if self.trash_state.operation is not None:
+            self.trash_deferred_external = (request, listing)
+            return
         payload = {"sequence": request.sequence, "path": request.path, "listing": listing}
         self.external_ui_inflight = payload
         self.send_external_to_ui("openExternalRequest", payload)
@@ -450,6 +458,8 @@ class DirGroupWindow(Gtk.ApplicationWindow):
             self.external_ui_inflight = None
             self.external_ui_sent_generation = None
             self.get_application().finish_external_request(sequence)
+            if not self.get_application().external_requests.pending_count():
+                self.trash_state.external_pending = False
         except (TypeError, ValueError, AttributeError):
             return
 
@@ -477,6 +487,7 @@ class DirGroupWindow(Gtk.ApplicationWindow):
 
     def on_external_ui_load_changed(self, _view, event) -> None:
         if event == WebKit2.LoadEvent.STARTED:
+            self.trash_state.invalidate()
             self.external_ui_ready = False
             self.external_ui_failed = False
             self.external_ui_generation += 1
@@ -899,6 +910,10 @@ class DirGroupWindow(Gtk.ApplicationWindow):
         self.close()
 
     def on_window_delete(self, _window, _event) -> bool:
+        if self.trash_state.operation is not None:
+            self.trash_state.stop()
+            self.send_to_ui("receiveTrash", {"type": "stopping"})
+            return True
         if self.file_operation_busy:
             dialog = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.INFO,
                                        buttons=Gtk.ButtonsType.OK, text="ファイル操作が完了するまでお待ちください。")
@@ -920,6 +935,87 @@ class DirGroupWindow(Gtk.ApplicationWindow):
             dialog.show_all()
             GLib.timeout_add(200, self.update_shutdown_wait)
         return True
+
+    def on_trash_request(self, _manager, result) -> None:
+        action = None
+        try:
+            request = json.loads(result.get_js_value().to_json(0))
+            action = request.get("action")
+            state = self.trash_state
+            if action == "list":
+                request_id = request.get("requestId")
+                if type(request_id) is not int or state.operation is not None or state.external_pending:
+                    raise ValueError("現在はゴミ箱を取得できません。")
+                generation = state.invalidate()
+                def list_worker():
+                    try:
+                        entries, more = trash_operations.enumerate_trash()
+                        error = None
+                    except Exception as exc:
+                        entries, more, error = {}, False, trash_operations.display(str(exc))
+                    GLib.idle_add(self.finish_trash_listing, request_id, generation, entries, more, error)
+                threading.Thread(target=list_worker, daemon=True).start()
+            elif action == "invalidate":
+                state.stop()
+                self.send_to_ui("receiveTrash", {"type": "invalidated", "requestId": request.get("requestId")})
+            elif action == "restore":
+                if self.file_operation_busy:
+                    raise ValueError("別のファイル操作が進行中です。")
+                operation_id = state.begin(request.get("generation"), request.get("ids"))
+                self.file_operation_busy = True
+                self.send_to_ui("receiveTrash", {"type": "started", "id": operation_id})
+                self.advance_trash()
+            elif action == "results":
+                self.send_to_ui("receiveTrash", {"type": "results", "results": state.results,
+                                                  "running": state.operation is not None})
+            elif action == "acknowledge" and type(request.get("id")) is int:
+                state.acknowledge(request["id"])
+                self.send_to_ui("receiveTrash", {"type": "results", "results": state.results,
+                                                  "running": state.operation is not None})
+            else:
+                raise ValueError("不明なゴミ箱操作です。")
+        except Exception as exc:
+            self.send_to_ui("receiveTrash", {"type": "error", "action": action,
+                                              "running": self.trash_state.operation is not None,
+                                              "message": trash_operations.display(str(exc))})
+
+    def finish_trash_listing(self, request_id, generation, entries, more, error):
+        if generation != self.trash_state.generation:
+            return False
+        if not error:
+            self.trash_state.publish(generation, entries)
+        rows = [{"id": key, "name": entry.name, "original": entry.original,
+                 "deleted": entry.deleted, "error": entry.error} for key, entry in entries.items()]
+        self.send_to_ui("receiveTrash", {"type": "listing", "requestId": request_id,
+                                          "generation": generation, "entries": rows,
+                                          "more": more, "error": error})
+        return False
+
+    def advance_trash(self):
+        next_item = self.trash_state.start_next()
+        if next_item is None:
+            if self.trash_state.operation is None:
+                self.file_operation_busy = False
+                self.send_to_ui("receiveTrash", {"type": "results", "results": self.trash_state.results,
+                                                  "running": False, "refresh": True})
+                if self.trash_deferred_external is not None:
+                    request, listing = self.trash_deferred_external
+                    self.trash_deferred_external = None
+                    self.open_external_request(request, listing)
+            return
+        operation_id, identifier, entry = next_item
+        def worker():
+            try:
+                status, reason = trash_operations.restore_one(entry)
+            except Exception as exc:
+                status, reason = "unknown", trash_operations.display(str(exc))
+            GLib.idle_add(self.finish_trash_item, operation_id, identifier, status, reason)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def finish_trash_item(self, operation_id, identifier, status, reason):
+        if self.trash_state.complete_one(operation_id, identifier, status, reason):
+            self.advance_trash()
+        return False
 
     def update_shutdown_wait(self) -> bool:
         if self.shutdown_dialog is None:
@@ -1367,6 +1463,7 @@ class DirGroupApplication(Gtk.Application):
         command_line.set_exit_status(1 if rejected else 0)
         accepted = [request.sequence for request in registrations if request is not None]
         if accepted:
+            window.trash_state.accept_external()
             window.send_external_to_ui("externalAccepted", max(accepted))
         self.start_external_requests()
 

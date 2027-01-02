@@ -10,6 +10,7 @@ import external_targets
 class ExternalUiStartupTests(unittest.TestCase):
     def test_requests_and_errors_wait_for_page_and_keep_order(self):
         window = Mock()
+        window.trash_state = app.trash_operations.TrashState()
         window.external_ui_generation = 0
         window.external_ui_inflight = None
         window.external_ui_sent_generation = None
@@ -87,6 +88,7 @@ class ExternalUiStartupTests(unittest.TestCase):
 
     def test_reload_replays_only_unacknowledged_request_and_ignores_old_page_ack(self):
         window = Mock()
+        window.trash_state = app.trash_operations.TrashState()
         window.external_ui_generation = 0
         window.external_ui_inflight = None
         window.external_ui_sent_generation = None

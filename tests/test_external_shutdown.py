@@ -13,6 +13,7 @@ class ExternalShutdownTests(unittest.TestCase):
         application.shutting_down = False
         window.get_application.return_value = application
         window.file_operation_busy = False
+        window.trash_state = app.trash_operations.TrashState()
         window.shutdown_dialog = None
         window.shutdown_confirmation = False
         window.update_shutdown_wait.side_effect = lambda: app.DirGroupWindow.update_shutdown_wait(window)

@@ -40,6 +40,7 @@ button:disabled:hover { background: #303746; border-color: #4b566a; }
 .split-child { display: flex; min-width: 0; min-height: 0; overflow: hidden; }
 .split-child > .pane, #workspace > .pane { flex: 1 1 0; }
 .pane { position: relative; min-width: 0; min-height: 0; display: grid; grid-template-rows: auto auto 1fr; border: 1px solid #3e4859; border-radius: 5px; overflow: hidden; background: #20252e; outline: none; }
+.pane[hidden] { display: none; }
 .pane.focused { border-color: #76aee9; box-shadow: inset 0 0 0 1px #76aee9; }
 .pane-header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px; min-width: 0; overflow: hidden; background: #2b323e; border-bottom: 1px solid #3e4859; }
 .pane-header .split-horizontal, .pane-header .split-vertical, .pane-header .close-pane { flex: 0 0 auto; min-width: 30px; padding: 4px 5px; }
@@ -143,3 +144,9 @@ button:disabled:hover { background: #303746; border-color: #4b566a; }
 #sidebar-resizer[hidden] { display: none; }
 .external-pending-notice { position: absolute; right: 8px; bottom: 8px; z-index: 4; padding: 5px 8px; border: 1px solid #8bc2fa; border-radius: 4px; background: #243c57; color: #fff; }
 .external-pending-notice[hidden] { display: none; }
+.trash-panel { flex: 1 1 0; min-width: 0; padding: 0.7rem; overflow: auto; height: 100%; box-sizing: border-box; }
+.trash-panel h2 { margin: 0 0 0.5rem; font-size: 1rem; }
+.trash-panel button { margin: 0 0.3rem 0.3rem 0; }
+.trash-list label { display: flex; gap: 0.4rem; padding: 0.3rem; overflow-wrap: anywhere; }
+.trash-results { position: relative; max-width: 34rem; overflow-wrap: anywhere; }
+.trash-results details { background: #252a34; padding: 0.3rem; }

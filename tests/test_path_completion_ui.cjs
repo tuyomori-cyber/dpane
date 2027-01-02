@@ -52,6 +52,8 @@ class Element {
 
 const workspace = new Element("main");
 const ids = { "#workspace": workspace, "#external-sidebar": new Element(), "#sidebar-resizer": new Element(), "#add-normal-pane": new Element(), "#open-sidebar-normal": new Element(), "#toggle-external-sidebar": new Element(), "#ui-scale": new Element(), "#ui-scale-value": new Element(), "#show-hidden-entries": new Element(), "#show-shortcut-hints": new Element(), "#show-all-errors": new Element(), "#startup-pane-count": new Element(), "#max-visible-panes": new Element(), "#pane-bar": new Element(), "#error-log-button": new Element(), "#error-log-panel": new Element(), "#minimized-button": new Element(), "#minimized-list": new Element(), ".view-menu": new Element(), ".help-menu": new Element(), ".settings-menu": new Element(), "#reset-keybindings": new Element(), "#shortcut-menu-key": new Element(), "#shortcut-page": new Element(), "#open-shortcuts": new Element(), "#close-shortcuts": new Element(), "#bookmark-menu-button": new Element(), "#bookmark-popup": new Element() };
+ids[".pane-bar-row"] = new Element();
+ids["#open-trash"] = new Element();
 ids["#external-sidebar"].hidden = true;
 ids["#bookmark-popup"].hidden = true;
 ids["#minimized-list"].hidden = true;
@@ -64,6 +66,7 @@ ids["#startup-pane-count"].value = "3";
 ids["#max-visible-panes"].value = "0";
 ids["#shortcut-page"].hidden = true;
 const document = { body: new Element("body"), activeElement: null, events: {}, readyState: "loading", pointTarget: null, querySelector: id => ids[id], querySelectorAll: () => [], createElement: tag => new Element(tag), elementFromPoint() { return this.pointTarget; }, addEventListener(name, fn) { (this.events[name] ||= []).push(fn); } };
+document.createTextNode = text => { const node = new Element("text"); node.textContent = text; return node; };
 const calls = [], directoryCalls = [], closeCalls = [], scaleCalls = [], operationCalls = [], settingsCalls = [], paintCalls = [], detailCalls = [];
 const bookmarkCalls = [], resetCalls = [];
 const alerts = [];
@@ -71,6 +74,8 @@ const window = { alert: message => alerts.push(message), dpaneKeybindings: { spl
 const errorLogCalls = [];
 const externalCompleteCalls = [];
 window.webkit.messageHandlers.externalRequestComplete = { postMessage: value => externalCompleteCalls.push(value) };
+const trashCalls = [];
+window.webkit.messageHandlers.trashOperation = { postMessage: value => trashCalls.push(value) };
 window.webkit.messageHandlers.errorLog = { postMessage: value => errorLogCalls.push(value) };
 const openCalls = [];
 window.webkit.messageHandlers.resetKeybindings = { postMessage: value => resetCalls.push(value) };
@@ -1075,3 +1080,20 @@ firstSidebar.querySelector(".path").fire("keydown", { key: "Escape" });
 flush();
 assert.equal(firstSidebar.querySelector(".path").value, "/first");
 assert.equal(externalCompleteCalls.length, beforeFirstCompletion + 1);
+
+// Trash uses its own controls and an accepted external request cancels confirmation.
+ids["#open-trash"].events.click.at(-1)();
+const trashListCall = trashCalls.at(-1);
+assert.equal(trashListCall.action, "list");
+window.dirGroup.receiveTrash({ type: "listing", requestId: trashListCall.requestId, generation: 7,
+  entries: [{ id: "opaque", name: "item", original: "/original", deleted: "" }] });
+let trashPanel = ids["#external-sidebar"].children.find(child => child.className === "trash-panel");
+const buttons = () => find(trashPanel, node => node.tag === "button");
+buttons().find(button => button.textContent === "表示中を全選択").fire("click");
+buttons().find(button => button.textContent === "選択を元の場所に戻す").fire("click");
+assert.ok(buttons().some(button => button.textContent === "復元する"));
+window.dirGroup.externalAccepted(2);
+assert.ok(!buttons().some(button => button.textContent === "復元する"));
+window.dirGroup.openExternalRequest({ sequence: 2, path: "/after-trash", listing: { path: "/after-trash", entries: [] } });
+assert.equal(trashPanel.hidden, true);
+assert.equal(firstSidebar.querySelector(".path").value, "/after-trash");
