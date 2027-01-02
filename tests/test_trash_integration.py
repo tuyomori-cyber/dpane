@@ -38,6 +38,19 @@ class TrashIntegrationTests(unittest.TestCase):
         self.window.advance_trash.assert_not_called()
         self.assertIsNone(state.operation)
 
+    def test_restore_rejects_client_destination_and_uri(self):
+        state = self.window.trash_state
+        generation = state.invalidate()
+        state.publish(generation, {'id': self.entry})
+        for key in ('path', 'uri', 'destination'):
+            with self.subTest(key=key):
+                self.request({'action': 'restore', 'generation': generation,
+                              'ids': ['id'], key: '/client/chosen'})
+                self.window.advance_trash.assert_not_called()
+                self.assertIsNone(state.operation)
+                self.assertFalse(self.window.file_operation_busy)
+                self.assertEqual(self.window.send_to_ui.call_args.args[1]['type'], 'error')
+
     def test_stale_listing_cannot_publish(self):
         state = self.window.trash_state
         old = state.invalidate()

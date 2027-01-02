@@ -7,6 +7,24 @@ import trash_operations as trash
 
 
 class TrashOperationsTests(unittest.TestCase):
+    def test_enumeration_limit_and_missing_identity(self):
+        for count in (0, 1000, 1001):
+            with self.subTest(count=count):
+                info = Mock()
+                info.get_name.return_value = 'same'
+                info.get_display_name.return_value = 'same'
+                info.get_attribute_string.return_value = None
+                enumerator = Mock()
+                enumerator.next_file.side_effect = [info] * count + [None]
+                root = Mock()
+                root.enumerate_children.return_value = enumerator
+                with patch.object(trash.Gio.File, 'new_for_uri', return_value=root):
+                    entries, more = trash.enumerate_trash()
+                self.assertEqual(len(entries), min(count, 1000))
+                self.assertEqual(more, count > 1000)
+                self.assertTrue(all(entry.identity is None for entry in entries.values()))
+                enumerator.close.assert_called_once()
+
     def test_destination_rejects_collision_and_symlink_parent(self):
         with tempfile.TemporaryDirectory() as root:
             directory = os.fsencode(root)
@@ -96,3 +114,32 @@ class TrashStateTests(unittest.TestCase):
         self.assertTrue(state.complete_one(operation, 'a', 'unknown', 'error'))
         self.assertIsNone(state.start_next())
         self.assertEqual([item['status'] for item in state.results[0]['items']], ['unknown', 'unstarted'])
+
+    def test_failure_continues_and_results_are_individually_acknowledged(self):
+        state = trash.TrashState()
+        generation = state.invalidate()
+        state.publish(generation, {'a': self.entry('a'), 'b': self.entry('b')})
+        operation = state.begin(generation, ['a', 'b'])
+        state.start_next()
+        state.complete_one(operation, 'a', 'failed', 'collision')
+        self.assertEqual(state.start_next()[1], 'b')
+        state.complete_one(operation, 'b', 'success', '')
+        self.assertIsNone(state.start_next())
+        self.assertEqual([i['status'] for i in state.results[0]['items']], ['failed', 'success'])
+        generation = state.invalidate()
+        state.publish(generation, {'c': self.entry('c')})
+        second = state.begin(generation, ['c'])
+        state.start_next()
+        state.complete_one(second, 'c', 'success', '')
+        state.start_next()
+        state.acknowledge(operation)
+        self.assertEqual([r['id'] for r in state.results], [second])
+
+    def test_invalid_identifiers_and_oversize_never_reserve(self):
+        state = trash.TrashState()
+        generation = state.invalidate()
+        state.publish(generation, {'a': self.entry('a')})
+        for ids in ([], ['missing'], ['a', 'a'], ['a'] * 1001, ['/client/uri']):
+            with self.subTest(ids=ids[:2]), self.assertRaises(ValueError):
+                state.begin(generation, ids)
+            self.assertIsNone(state.operation)

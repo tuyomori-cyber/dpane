@@ -959,6 +959,8 @@ class DirGroupWindow(Gtk.ApplicationWindow):
                 state.stop()
                 self.send_to_ui("receiveTrash", {"type": "invalidated", "requestId": request.get("requestId")})
             elif action == "restore":
+                if set(request) != {"action", "generation", "ids"}:
+                    raise ValueError("復元要求に不正な項目があります。")
                 if self.file_operation_busy:
                     raise ValueError("別のファイル操作が進行中です。")
                 operation_id = state.begin(request.get("generation"), request.get("ids"))

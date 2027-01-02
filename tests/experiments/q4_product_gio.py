@@ -32,3 +32,49 @@ assert path.read_bytes() == b'occupied'
 ok, data, _ = entry.file.load_contents(None)
 assert ok and data == b'original'
 print('PRODUCT_GIO single restore and collision preservation: PASS', flush=True)
+
+# Remove only the dedicated destination, then restore the original trash item.
+path.unlink()
+assert trash.restore_one(entry)[0] == 'success'
+assert path.read_bytes() == b'original'
+isolation.wait_count(0)
+
+folder = work / 'folder'
+folder.mkdir()
+(folder / 'child').write_bytes(b'child')
+Gio.File.new_for_path(str(folder)).trash(None)
+isolation.wait_count(1)
+entries, _ = trash.enumerate_trash()
+assert trash.restore_one(next(iter(entries.values())))[0] == 'success'
+assert (folder / 'child').read_bytes() == b'child'
+isolation.wait_count(0)
+
+byte_path = os.fsencode(work) + b'/nonutf-\xff'
+with open(byte_path, 'wb') as stream:
+    stream.write(b'bytes')
+Gio.File.new_for_path(os.fsdecode(byte_path)).trash(None)
+isolation.wait_count(1)
+entries, _ = trash.enumerate_trash()
+byte_entry = next(iter(entries.values()))
+assert byte_entry.identity[3] == byte_path
+assert trash.restore_one(byte_entry)[0] == 'success'
+with open(byte_path, 'rb') as stream:
+    assert stream.read() == b'bytes'
+isolation.wait_count(0)
+print('PRODUCT_GIO directory and byte path: PASS', flush=True)
+
+link = work / 'broken'
+link.symlink_to('missing-target')
+Gio.File.new_for_path(str(link)).trash(None)
+isolation.wait_count(1)
+entries, _ = trash.enumerate_trash()
+link_entry = next(iter(entries.values()))
+link.symlink_to('occupied-target')
+assert trash.restore_one(link_entry)[0] == 'failed'
+assert os.readlink(link) == 'occupied-target'
+assert link_entry.file.query_info(trash.ATTRIBUTES, Gio.FileQueryInfoFlags.NOFOLLOW_SYMLINKS, None).get_symlink_target() == 'missing-target'
+link.unlink()
+assert trash.restore_one(link_entry)[0] == 'success'
+assert os.readlink(link) == 'missing-target'
+isolation.wait_count(0)
+print('PRODUCT_GIO broken link and collision preservation: PASS', flush=True)
