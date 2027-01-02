@@ -148,5 +148,7 @@ button:disabled:hover { background: #303746; border-color: #4b566a; }
 .trash-panel h2 { margin: 0 0 0.5rem; font-size: 1rem; }
 .trash-panel button { margin: 0 0.3rem 0.3rem 0; }
 .trash-list label { display: flex; gap: 0.4rem; padding: 0.3rem; overflow-wrap: anywhere; }
-.trash-results { position: relative; max-width: 34rem; overflow-wrap: anywhere; }
-.trash-results details { background: #252a34; padding: 0.3rem; }
+.trash-results { position: relative; display: flex; min-width: 0; max-width: 34rem; overflow-wrap: anywhere; }
+.trash-results details { position: relative; flex: 0 1 auto; min-width: 0; background: #252a34; padding: 0.3rem; }
+.trash-results summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trash-result-body { position: absolute; z-index: 25; top: 100%; right: 0; width: min(34rem, 90vw); max-height: 60vh; overflow: auto; box-sizing: border-box; padding: 0.6rem; background: #252a34; border: 1px solid #596579; box-shadow: 0 4px 12px #0009; }

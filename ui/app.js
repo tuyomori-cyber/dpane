@@ -1637,9 +1637,14 @@
       const counts = { success: 0, failed: 0, unknown: 0, unstarted: 0 };
       result.items.forEach(item => { counts[item.status] += 1; });
       summary.textContent = `復元結果: 成功 ${counts.success} / 失敗 ${counts.failed} / 不明 ${counts.unknown} / 未着手 ${counts.unstarted}`;
+      summary.title = summary.textContent;
       details.append(summary);
-      result.items.forEach(item => { const p = document.createElement("p"); p.textContent = `${item.name} (${item.original}) — ${ {success: "成功", failed: "失敗", unknown: "結果不明", unstarted: "未着手"}[item.status] }: ${item.reason}`; details.append(p); });
-      details.append(trashButton("確認済み", () => trashSend({ action: "acknowledge", id: result.id })));
+      const body = document.createElement("div");
+      body.className = "trash-result-body";
+      result.items.forEach(item => { const p = document.createElement("p"); p.textContent = `${item.name} (${item.original}) — ${ {success: "成功", failed: "失敗", unknown: "結果不明", unstarted: "未着手"}[item.status] }: ${item.reason}`; body.append(p); });
+      body.append(trashButton("閉じる", () => { details.open = false; summary.focus(); }),
+        trashButton("確認済み", () => trashSend({ action: "acknowledge", id: result.id })));
+      details.append(body);
       trashResults.append(details);
     }
   }

@@ -43,6 +43,12 @@ const resultArea = find(ids[".pane-bar-row"], node => node.className === "trash-
 assert.ok(find(resultArea, node => String(node.textContent || "").includes("collision")).length);
 assert.ok(find(resultArea, node => String(node.textContent || "").includes("結果不明")).length);
 assert.ok(find(resultArea, node => String(node.textContent || "").includes("未着手")).length);
+const resultDetail = find(resultArea, node => node.tag === "details")[0];
+resultDetail.open = true;
+const beforeCloseResult = trashCalls.length;
+find(resultDetail, node => node.tag === "button" && node.textContent === "閉じる")[0].fire("click");
+assert.equal(resultDetail.open, false);
+assert.equal(trashCalls.length, beforeCloseResult);
 window.dirGroup.externalAccepted(2);
 window.dirGroup.openExternalRequest({sequence:1, generation:1, path:"/first", listing:{path:"/first", entries:[]}});
 window.dirGroup.openExternalRequest({sequence:2, generation:1, path:"/second", listing:{path:"/second", entries:[]}});
