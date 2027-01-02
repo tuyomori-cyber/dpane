@@ -3,6 +3,7 @@ import os
 import json
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import trash_operations as trash
@@ -10,6 +11,7 @@ import app
 import external_batch_validation
 import external_requests
 import external_targets
+import file_operations
 
 
 class RemainingTrashTests(unittest.TestCase):
@@ -38,6 +40,30 @@ class RemainingTrashTests(unittest.TestCase):
                 result = method(window, 'trash:///item', False)
                 self.assertIn('error', result)
                 window.choose_app.assert_not_called()
+
+    def test_trash_uri_rejected_as_normal_directory_and_destination(self):
+        self.assertIn('error', app.list_directory('trash:///item'))
+        with tempfile.TemporaryDirectory() as root:
+            source = os.path.join(root, 'source')
+            with open(source, 'wb') as stream:
+                stream.write(b'dedicated')
+            with self.assertRaises(ValueError):
+                file_operations.create_entry('trash:///', 'new', False)
+            with self.assertRaises(ValueError):
+                file_operations.paste_target(Path(source), 'trash:///')
+            with open(source, 'rb') as stream:
+                self.assertEqual(stream.read(), b'dedicated')
+            self.assertEqual(os.listdir(root), ['source'])
+
+    def test_close_waits_for_unrelated_file_operation(self):
+        window = Mock()
+        window.trash_state = trash.TrashState()
+        window.file_operation_busy = True
+        with patch.object(app.Gtk, 'MessageDialog') as dialog:
+            self.assertTrue(app.DirGroupWindow.on_window_delete(window, None, None))
+        window.run_modal_dialog.assert_called_once_with(dialog.return_value)
+        dialog.return_value.destroy.assert_called_once()
+        window.destroy.assert_not_called()
 
     def test_unaccepted_external_does_not_stop_batch(self):
         state = trash.TrashState()
@@ -155,6 +181,36 @@ class RemainingTrashTests(unittest.TestCase):
                 source.delete.assert_not_called()
                 mkdir.assert_not_called()
                 makedirs.assert_not_called()
+
+    def test_actual_validation_failures_report_reason_and_preserve_dedicated_data(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Mock()
+            target = os.path.join(root, 'existing')
+            with open(target, 'wb') as stream:
+                stream.write(b'keep')
+            for path, expected in ((os.path.join(root, 'missing', 'item'), 'missing'),
+                                   (target, '同名')):
+                with self.subTest(path=path):
+                    identity = ('id', 'fs', 1, os.fsencode(path), False, None)
+                    with patch.object(trash, 'snapshot', return_value=identity):
+                        status, reason = trash.restore_one(trash.Entry(source, identity, 'item', '', ''))
+                    self.assertEqual(status, 'failed')
+                    self.assertIn(expected, reason)
+            identity = ('id', 'fs', 1, os.fsencode(os.path.join(root, 'new')), False, None)
+            with patch.object(trash, 'snapshot', return_value=identity), \
+                 patch.object(trash.os, 'lstat', side_effect=PermissionError('dedicated access denied')):
+                status, reason = trash.restore_one(trash.Entry(source, identity, 'item', '', ''))
+            self.assertEqual(status, 'failed')
+            self.assertIn('dedicated access denied', reason)
+            source.query_info.side_effect = FileNotFoundError('dedicated source gone')
+            status, reason = trash.restore_one(trash.Entry(source, identity, 'item', '', ''))
+            self.assertEqual(status, 'failed')
+            self.assertIn('dedicated source gone', reason)
+            source.move.assert_not_called()
+            source.delete.assert_not_called()
+            with open(target, 'rb') as stream:
+                self.assertEqual(stream.read(), b'keep')
+            self.assertEqual(os.listdir(root), ['existing'])
 
     def test_distinct_same_name_and_non_utf8_path_display(self):
         root = Mock()

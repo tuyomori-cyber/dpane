@@ -146,6 +146,13 @@ console.log("Q4 return/history checks passed.");
 `;
 vm.runInNewContext(harness + '\n' + returnCases, {require, process, performance, console});
 const restrictedCases = String.raw`
+const normal = find(workspace, node => node.className === "pane")[0];
+const normalId = normal.dataset.paneId;
+window.dirGroup.receiveDirectory({paneId:normalId,path:"/normal",entries:[{name:"selected",directory:false}]});
+normal.fire("pointerdown");
+normal.querySelector(".entry-list").children[0].fire("click");
+const executeCalls = [];
+window.webkit.messageHandlers.fileExecute = {postMessage: value => executeCalls.push(value)};
 ids["#open-trash"].events.click.at(-1)();
 let request = trashCalls.at(-1);
 const panel = ids["#external-sidebar"].children.find(node => node.className === "trash-panel");
@@ -155,11 +162,16 @@ window.dirGroup.receiveTrash({type:"listing",requestId:request.requestId,generat
 const checkbox = find(panel, node => node.tag === "input")[0];
 checkbox.focus();
 const beforeOps = operationCalls.length, beforeOpen = openCalls.length;
-for (const key of ["Delete", "Enter", "c", "x", "v"]) {
-  for (const handler of document.events.keydown || []) handler({target:checkbox,key,ctrlKey:true,preventDefault(){},stopImmediatePropagation(){}});
+const beforeDirectories = directoryCalls.length;
+for (const [key, ctrlKey, shiftKey] of [["Delete",false,false],["Enter",false,false],
+  ["Backspace",false,false],["F2",false,false],["F5",false,false],
+  ["c",true,false],["x",true,false],["v",true,false],["o",true,true],["e",true,true]]) {
+  for (const handler of document.events.keydown || []) handler({target:checkbox,key,ctrlKey,shiftKey,preventDefault(){},stopImmediatePropagation(){}});
 }
 assert.equal(operationCalls.length, beforeOps);
 assert.equal(openCalls.length, beforeOpen);
+assert.equal(executeCalls.length, 0);
+assert.equal(directoryCalls.length, beforeDirectories);
 assert.equal((checkbox.events.dragstart || []).length, 0);
 assert.equal((checkbox.events.contextmenu || []).length, 0);
 buttons().find(button => button.textContent === "表示中を全選択").fire("click");
@@ -333,3 +345,32 @@ assert.equal(normal.querySelector(".path").value, "/normal-edit");
 console.log("Q4 pending operation and external requests checks passed.");
 `;
 vm.runInNewContext(harness + '\n' + pendingOperationCases, {require, process, performance, console});
+const pendingDialogCases = String.raw`
+window.dirGroup.externalAccepted(1);
+window.dirGroup.openExternalRequest({sequence:1,path:"/a",listing:{path:"/a",entries:[]}});
+const sidebar = ids["#external-sidebar"].children[0];
+ids["#max-visible-panes"].value = "1";
+ids["#max-visible-panes"].fire("change");
+const minimized = ids["#pane-bar"].children.find(button => button.className === "pane-bar-minimized");
+assert.ok(minimized);
+minimized.fire("click");
+const dialog = find(document.body, node => node.className === "pane-replacement")[0];
+assert.ok(dialog);
+const before = trashCalls.length;
+ids["#open-trash"].events.click.at(-1)();
+window.dirGroup.externalAccepted(3);
+window.dirGroup.openExternalRequest({sequence:2,path:"/b",listing:{path:"/b",entries:[]}});
+assert.equal(trashCalls.length, before);
+assert.equal(sidebar.querySelector(".path").value, "/a");
+assert.equal(find(document.body, node => node.className === "pane-replacement").length, 1);
+find(dialog, node => node.tag === "button" && node.textContent === "キャンセル")[0].fire("click");
+flush();
+assert.equal(externalCompleteCalls.at(-1).sequence, 2);
+assert.equal(trashCalls.length, before);
+window.dirGroup.openExternalRequest({sequence:3,path:"/c",listing:{path:"/c",entries:[]}});
+flush();
+assert.deepEqual(externalCompleteCalls.slice(-3).map(call => call.sequence), [1,2,3]);
+assert.equal(trashCalls.at(-1).action, "list");
+console.log("Q4 pending confirmation dialog and external requests checks passed.");
+`;
+vm.runInNewContext(harness + '\n' + pendingDialogCases, {require, process, performance, console});
