@@ -1,7 +1,9 @@
 """Product trash operations in the Q2a disposable namespace only."""
 import os
 import pathlib
+import subprocess
 import sys
+from unittest.mock import patch
 
 sys.path.insert(0, '/probe')
 sys.path.insert(0, '/src')
@@ -138,3 +140,23 @@ assert not (target / 'item').exists()
 ok, data, _ = replacement_entry.file.load_contents(None)
 assert ok and data == b'protected'
 print('PRODUCT_GIO disappeared target and symlink parent: PASS', flush=True)
+
+race = work / 'race'
+race.write_bytes(b'trash-source')
+Gio.File.new_for_path(str(race)).trash(None)
+isolation.wait_count(2)
+entries, _ = trash.enumerate_trash()
+race_entry = next(item for item in entries.values() if item.identity[3] == os.fsencode(race))
+validate = trash.validate_destination
+def create_after_validation(path):
+    validate(path)
+    subprocess.run(['/usr/bin/python3', '-c',
+                    "import sys; open(sys.argv[1], 'xb').write(b'concurrent-target')",
+                    os.fsdecode(path)], check=True)
+with patch.object(trash, 'validate_destination', side_effect=create_after_validation):
+    status, reason = trash.restore_one(race_entry)
+assert status == 'unknown', (status, reason)
+assert race.read_bytes() == b'concurrent-target'
+ok, data, _ = race_entry.file.load_contents(None)
+assert ok and data == b'trash-source'
+print('PRODUCT_GIO target created after validation: PASS (both preserved, result unknown)', flush=True)

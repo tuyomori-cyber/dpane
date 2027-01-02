@@ -1081,6 +1081,19 @@ flush();
 assert.equal(firstSidebar.querySelector(".path").value, "/first");
 assert.equal(externalCompleteCalls.length, beforeFirstCompletion + 1);
 
+// Opening trash waits while the external pane has an uncommitted path.
+firstSidebar.querySelector(".path").focus();
+firstSidebar.querySelector(".path").value = "/unfinished";
+const trashCallsBeforePending = trashCalls.length;
+ids["#open-trash"].events.click.at(-1)();
+assert.equal(trashCalls.length, trashCallsBeforePending);
+assert.equal(firstSidebar.querySelector(".path").value, "/unfinished");
+const pendingCancel = find(ids[".pane-bar-row"], node => node.tag === "button" && node.textContent === "キャンセル");
+assert.ok(pendingCancel.length);
+pendingCancel[0].fire("click");
+firstSidebar.querySelector(".path").fire("keydown", { key: "Escape" });
+flush();
+
 // Trash uses its own controls and an accepted external request cancels confirmation.
 ids["#open-trash"].events.click.at(-1)();
 const trashListCall = trashCalls.at(-1);
@@ -1099,5 +1112,10 @@ window.dirGroup.receiveTrash({ type: "listing", requestId: trashListCall.request
   entries: [{ id: "opaque", name: "late", original: "/original", deleted: "" }] });
 assert.equal(find(trashPanel, node => node.tag === "input").length, 0);
 window.dirGroup.openExternalRequest({ sequence: 2, path: "/after-trash", listing: { path: "/after-trash", entries: [] } });
+assert.equal(trashPanel.hidden, true);
+assert.equal(firstSidebar.querySelector(".path").value, "/after-trash");
+ids["#open-trash"].events.click.at(-1)();
+assert.equal(trashPanel.hidden, false);
+buttons().find(button => button.textContent === "戻る／閉じる").fire("click");
 assert.equal(trashPanel.hidden, true);
 assert.equal(firstSidebar.querySelector(".path").value, "/after-trash");

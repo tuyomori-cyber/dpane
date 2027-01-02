@@ -176,3 +176,17 @@ class TrashStateTests(unittest.TestCase):
         self.assertIsNone(state.start_next())
         self.assertEqual([i['status'] for i in state.results[0]['items']], ['unstarted', 'unstarted'])
         self.assertFalse(state.complete_one(operation, 'a', 'success', ''))
+
+    def test_stop_during_hundred_item_batch_preserves_running_result(self):
+        state = trash.TrashState()
+        generation = state.invalidate()
+        entries = {str(i): self.entry(str(i)) for i in range(100)}
+        state.publish(generation, entries)
+        operation = state.begin(generation, list(entries))
+        self.assertEqual(state.start_next()[1], '0')
+        state.stop()
+        self.assertIsNone(state.start_next())  # Still running, not yet finished.
+        self.assertEqual(state.results, [])
+        state.complete_one(operation, '0', 'success', '')
+        self.assertIsNone(state.start_next())
+        self.assertEqual([i['status'] for i in state.results[0]['items']], ['success'] + ['unstarted'] * 99)
