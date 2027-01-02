@@ -1,0 +1,134 @@
+"""Q4 inventory gaps: focused tests, without repeating accepted cases."""
+import os
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import trash_operations as trash
+import app
+import external_batch_validation
+import external_requests
+import external_targets
+
+
+class RemainingTrashTests(unittest.TestCase):
+    def entry(self, name):
+        return trash.Entry(Mock(), ('identity',), name, '', '')
+
+    def test_unaccepted_external_does_not_stop_batch(self):
+        state = trash.TrashState()
+        generation = state.invalidate()
+        state.publish(generation, {'a': self.entry('a'), 'b': self.entry('b')})
+        operation = state.begin(generation, ['a', 'b'])
+        state.start_next()
+        application = Mock()
+        application.props.active_window.trash_state = state
+        command = Mock()
+        batch = external_batch_validation.ValidatedBatch([], error='rejected')
+        app.DirGroupApplication.finish_external_batch(application, command, batch)
+        command.set_exit_status.assert_called_once_with(1)
+        self.assertFalse(state.operation['stopping'])
+        self.assertTrue(state.complete_one(operation, 'a', 'success', ''))
+        self.assertEqual(state.start_next()[1], 'b')
+
+    def test_accepted_batch_stops_before_delayed_external_listing(self):
+        state = trash.TrashState()
+        generation = state.invalidate()
+        state.publish(generation, {'a': self.entry('a'), 'b': self.entry('b')})
+        operation = state.begin(generation, ['a', 'b'])
+        state.start_next()
+        application = Mock()
+        application.external_requests = external_requests.ExternalRequests(3, 1)
+        window = application.props.active_window
+        window.trash_state = state
+        window.file_operation_busy = True
+        window.trash_deferred_external = None
+        batch = external_batch_validation.ValidatedBatch([
+            external_targets.TargetResult('first', '/first', None),
+            external_targets.TargetResult('second', '/second', None)])
+        app.DirGroupApplication.finish_external_batch(application, Mock(), batch)
+        self.assertTrue(state.operation['stopping'])
+        self.assertTrue(state.complete_one(operation, 'a', 'success', ''))
+        # Listing delivery is deliberately absent here; stopping cannot wait for it.
+        app.DirGroupWindow.advance_trash(window)
+        self.assertEqual([i['status'] for i in state.results[0]['items']], ['success', 'unstarted'])
+        self.assertFalse(window.file_operation_busy)
+        first = application.external_requests.start_next()
+        self.assertEqual(first.path, '/first')
+        application.external_requests.finish(first.sequence, None)
+        second = application.external_requests.start_next()
+        self.assertEqual(second.path, '/second')
+
+    def test_operation_limit_independent_of_duplicates(self):
+        state = trash.TrashState()
+        generation = state.invalidate()
+        entries = {str(i): self.entry(str(i)) for i in range(1001)}
+        state.publish(generation, entries)
+        with self.assertRaises(ValueError):
+            state.begin(generation, list(entries))
+        self.assertIsNone(state.operation)
+        self.assertEqual(len(state.entries), 1001)
+
+    def test_id_expiration_does_not_drop_running_completion(self):
+        for action in ('refresh', 'leave', 'operation'):
+            with self.subTest(action=action):
+                state = trash.TrashState()
+                old = state.invalidate()
+                state.publish(old, {'a': self.entry('a'), 'b': self.entry('b')})
+                if action == 'operation':
+                    operation = state.begin(old, ['a', 'b'])
+                    state.start_next()
+                    state.stop()
+                    self.assertTrue(state.complete_one(operation, 'a', 'success', ''))
+                    state.start_next()
+                    self.assertEqual([i['status'] for i in state.results[0]['items']],
+                                     ['success', 'unstarted'])
+                else:
+                    state.invalidate() if action == 'refresh' else state.stop()
+                with self.assertRaises(ValueError):
+                    state.begin(old, ['a'])
+                if action == 'operation':
+                    with self.assertRaises(ValueError):
+                        state.begin(state.generation, ['b'])
+
+    def test_invalid_original_paths_rejected_before_move(self):
+        with tempfile.TemporaryDirectory() as root:
+            for path in (b'', b'relative', b'/', b'/a/../b', b'/a\0b'):
+                with self.subTest(path=path):
+                    identity = ('id', 'fs', 1, path, False, None)
+                    source = Mock()
+                    entry = trash.Entry(source, identity, 'item', '', '')
+                    with patch.object(trash, 'snapshot', return_value=identity):
+                        status, reason = trash.restore_one(entry)
+                    self.assertEqual(status, 'failed')
+                    self.assertTrue(reason)
+                    source.move.assert_not_called()
+                    source.delete.assert_not_called()
+                    self.assertEqual(os.listdir(root), [])
+
+    def test_distinct_same_name_and_non_utf8_path_display(self):
+        root = Mock()
+        enumerator = root.enumerate_children.return_value
+        infos = []
+        for file_id, path in (('first', b'/tmp/name-\xff'), ('second', b'/tmp/name-\xff')):
+            info = Mock()
+            info.get_name.return_value = file_id
+            info.get_display_name.return_value = os.fsdecode(b'name-\xfe')
+            info.get_attribute_string.side_effect = lambda key, value=file_id: value if key == 'id::file' else ('fs' if key == 'id::filesystem' else None)
+            info.get_attribute_file_path.return_value = os.fsdecode(path)
+            info.get_file_type.return_value = trash.Gio.FileType.REGULAR
+            info.get_is_symlink.return_value = False
+            infos.append(info)
+        enumerator.next_file.side_effect = infos + [None]
+        with patch.object(trash.Gio.File, 'new_for_uri', return_value=root):
+            entries, more = trash.enumerate_trash()
+        self.assertFalse(more)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual({entry.identity[0] for entry in entries.values()}, {'first', 'second'})
+        self.assertEqual({entry.identity[3] for entry in entries.values()}, {b'/tmp/name-\xff'})
+        self.assertEqual({entry.name for entry in entries.values()}, {r'name-\udcfe'})
+        self.assertEqual({entry.original for entry in entries.values()}, {r'/tmp/name-\udcff'})
+
+
+if __name__ == '__main__':
+    unittest.main()
